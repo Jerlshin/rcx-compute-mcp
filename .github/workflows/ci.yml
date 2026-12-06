@@ -25,6 +25,9 @@ jobs:
           uv venv --python 3.12 venv
           uv pip sync --python venv/bin/python requirements.lock
           uv pip install --python venv/bin/python "pytest>=8"
+          # tests/fake_colab.py (the fake Colab CLI and VM) runs via `python3` from PATH: use the 3.12 venv,
+          # as Colab runtimes do, not the runner image's system Python
+          echo "$PWD/venv/bin" >> "$GITHUB_PATH"
       - name: Test suite
         run: venv/bin/python -m pytest -q -p no:cacheprovider tests
   lint-and-privacy:
