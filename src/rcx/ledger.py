@@ -106,6 +106,21 @@ def last_availability(account: str, accelerator: str) -> sqlite3.Row | None:
             (account, accelerator.upper())).fetchone()
 
 
+def availability_streak(account: str, accelerator: str, hours: float = 24) -> dict:
+    """Consecutive most-recent allocation outcomes of one kind within `hours`: {'ok', 'count', 'since'}."""
+    with connect() as con:
+        rows = con.execute("SELECT ts, ok FROM availability WHERE account=? AND accelerator=? AND ts>=? "
+                           "ORDER BY ts DESC", (account, accelerator.upper(), time.time() - hours * 3600)).fetchall()
+    if not rows:
+        return {"ok": None, "count": 0, "since": None}
+    n = 0
+    for r in rows:
+        if r["ok"] != rows[0]["ok"]:
+            break
+        n += 1
+    return {"ok": bool(rows[0]["ok"]), "count": n, "since": rows[n - 1]["ts"]}
+
+
 def record_gpu(account: str, accelerator: str, gpu: dict) -> None:
     with connect() as con:
         con.execute("INSERT INTO gpu_observations VALUES(?,?,?,?,?,?,?)",

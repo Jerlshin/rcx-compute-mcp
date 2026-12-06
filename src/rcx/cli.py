@@ -34,6 +34,9 @@ def _job_args(p: argparse.ArgumentParser, sweep: bool = False) -> None:
     g.add_argument("--gpu", "--accelerator", dest="accelerator", default="auto",
                    help="auto | T4 | L4 | A100 | G4 | H100 | V5E1 | V6E1 | CPU")
     g.add_argument("--fallback-gpu", action="append", default=[], help="also acceptable, same account")
+    g.add_argument("--capacity-wait", type=float, default=None, metavar="MIN",
+                   help="when Colab has no capacity (HTTP 503), keep retrying for up to MIN minutes "
+                        "(default [capacity] wait_minutes; 0 = give up at once)")
     g.add_argument("--account", default=None, help="primary (default) | secondary - never chosen automatically")
     g.add_argument("--max-hours", type=float, default=None, help="wall-clock ceiling enforced on the VM")
     g.add_argument("--budget-cu", type=float, default=None, help="per-job compute-unit ceiling")
@@ -101,7 +104,7 @@ def _spec_from(args, runs: list[dict]):
         keep_frameworks=args.keep_frameworks, setup=args.setup, datasets=args.data, experiment=args.experiment,
         keep_runtime=args.keep_runtime, fetch_checkpoints=args.fetch_checkpoints,
         require_drive=args.require_drive, use_drive=args.use_drive, secret_env=args.secret_env,
-        fallback_accelerators=[a.upper() for a in args.fallback_gpu], stage_hf_cache=hf in ("stage", "both"),
+        fallback_accelerators=[a.upper() for a in args.fallback_gpu], capacity_wait_minutes=args.capacity_wait, stage_hf_cache=hf in ("stage", "both"),
         persist_hf_cache=hf in ("persist", "both"), params_b=args.params_b, method=args.method,
         precision=args.precision, vram_gb=args.vram_gb, ram_gb=args.ram_gb, needs_cuda=args.needs_cuda,
         stop_on_failure=not args.continue_on_failure)
@@ -274,7 +277,10 @@ def cmd_gpus(args) -> int:
         for name in config.accounts():
             a = ledger.last_availability(name, acc)
             if a:
-                avail.append(f"{name}:{'ok' if a['ok'] else 'NO'}@{util.iso(a['ts'])[5:]}")
+                st = ledger.availability_streak(name, acc)
+                streak = (f" ({st['count']}x since {util.iso(st['since'])[11:16]})"
+                          if st["count"] > 1 and not st["ok"] else "")
+                avail.append(f"{name}:{'ok' if a['ok'] else 'NO'}@{util.iso(a['ts'])[5:]}{streak}")
         el_txt = " ".join(f"{n}:{'yes' if v else ('NO' if v is False else '?')}" for n, v in el.items())
         rows.append([acc, info["kind"], f"{info['mem_gb']:g}" + (f" ({obs['mem_mb']//1024} seen)" if obs else ""),
                      el_txt, f"{r.cu_per_hour:.2f}", r.source[:42], " ".join(avail) or "never tried"])

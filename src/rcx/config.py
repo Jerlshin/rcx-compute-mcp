@@ -81,6 +81,16 @@ dataset_sync_wait_minutes = 30 # wait this long for a dataset upload to finish b
 persist_verify_minutes = 5     # before release, wait up to this long (and the job budget) for Google Drive
                                # to hold every run file with the runtime's sha256
 
+[capacity]
+# Colab answers HTTP 503 when it has no free runtime of a kind (seen for G4 and L4 for hours at a time).
+# Instead of failing, a job keeps its place: it retries every retry_minutes until wait_minutes have passed
+# (no runtime exists while it waits, so waiting costs nothing). `--capacity-wait MIN` overrides per job.
+wait_minutes = 180
+retry_minutes = 10
+# A GPU chosen by rcx (--gpu auto) also falls back to the other accelerators that fit the job's memory,
+# cheapest first, on the same account; GPUs that failed this many times in a row recently are tried last.
+deprioritise_after_failures = 2
+
 [autonomy]
 # Google asks for a browser consent click on every new Colab runtime that mounts Drive. Unattended jobs
 # (approval mode "auto", or a grant) never ask for it: they try the mount silently once, and without it rcx

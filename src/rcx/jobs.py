@@ -33,7 +33,7 @@ from rcx import (accounts, approval, budget, colabcli, config, ledger, paths, ro
                  storage, util)
 
 REMOTE_ROOT = f"{paths.VM_CONTENT}/rcx"
-ACTIVE = ("approved", "provisioning", "uploading", "launching", "running", "finishing", "fetching")
+ACTIVE = ("approved", "waiting", "provisioning", "uploading", "launching", "running", "finishing", "fetching")
 TERMINAL = ("succeeded", "failed", "timeout", "stopped", "error", "lost", "unavailable", "aborted",
             "rejected", "refused")
 POLL_S = float(os.environ.get("RCX_POLL_S", "45"))
@@ -63,6 +63,8 @@ class JobSpec:
     use_drive: bool = True
     secret_env: list[str] = field(default_factory=list)
     fallback_accelerators: list[str] = field(default_factory=list)
+    auto_fallbacks: list[str] = field(default_factory=list)   # set by rcx for --gpu auto: other fitting GPUs
+    capacity_wait_minutes: float | None = None               # None = [capacity] wait_minutes
     stage_hf_cache: bool = False
     persist_hf_cache: bool = False
     resume_from: str | None = None
@@ -114,6 +116,24 @@ def plan(spec: JobSpec, *, build_snapshot: bool = True) -> dict:
     hours = spec.max_hours or d.hours
     chk, est, rate = budget.check_job(acct, d.accelerator, hours, budget_cu=spec.budget_cu)
     p.update(hours=hours, est_cu=est, rate=asdict(rate), check=asdict(chk))
+    avail = {}
+    for acc in dict.fromkeys([d.accelerator, *spec.fallback_accelerators, *d.alternatives]):
+        st = ledger.availability_streak(acct, acc, hours=24)
+        if st["ok"] is False:
+            avail[acc] = st
+            chk.warnings.append(f"{acc} on {acct}: last {st['count']} allocation attempt(s) failed (since "
+                                f"{util.iso(st['since'])}); rcx waits up to the capacity limit"
+                                + ("" if str(spec.accelerator).lower() == "auto"
+                                   else " - consider --gpu auto or --fallback-gpu"))
+    p["recent_unavailable"] = avail
+    auto = str(spec.accelerator or "auto").lower() == "auto"
+    order = try_order(acct, d.accelerator, spec.fallback_accelerators, d.alternatives, auto=auto)
+    p["allocation_order"] = order
+    if len(order) > 1:
+        costs = ", ".join(f"{a} {budget.rate_for(a).cu_per_hour * hours:.1f} CU" for a in order)
+        chk.facts.append(f"allocation order on {acct} (same account only): {costs} worst case; each is "
+                         "checked against the budget before it is tried")
+    p["check"] = asdict(chk)
     if spec.repo:
         p["repo_authorized"] = approval.repo_status(spec.repo) is not None
         if build_snapshot:
@@ -121,6 +141,22 @@ def plan(spec: JobSpec, *, build_snapshot: bool = True) -> dict:
             p["snapshot"] = {"summary": snap.summary(), "hash": snap.hash, "blocked": snap.blocked,
                              "files": len(snap.files), "bytes": snap.total_bytes}
     return p
+
+
+def try_order(acct: str, first: str, fallbacks: list[str], auto_fallbacks: list[str], *, auto: bool) -> list[str]:
+    """Allocation order: the job's accelerator, its --fallback-gpu list, then (for --gpu auto) the other
+    accelerators that fit, cheapest first. For --gpu auto, accelerators that just failed several times in a row
+    go last; an explicitly requested accelerator always stays first."""
+    order = list(dict.fromkeys([first, *fallbacks, *(auto_fallbacks if auto else [])]))
+    if auto:
+        limit = int((config.load().get("capacity") or {}).get("deprioritise_after_failures", 2))
+
+        def cold(a: str) -> bool:
+            st = ledger.availability_streak(acct, a, hours=6)
+            return st["ok"] is False and st["count"] >= limit
+        rank = {a: i for i, a in enumerate(order)}
+        order.sort(key=lambda a: (cold(a), rank[a]))
+    return order
 
 
 def format_plan(p: dict) -> str:
@@ -310,6 +346,13 @@ def submit(specs: list[JobSpec], *, dry_run: bool = False, wait: bool = False) -
                 storage.dataset_add(r["path"], r["name"], classification=r["classification"], manifest=r["manifest"],
                                     note=f"auto-registered by {j['id']}")
         spec.datasets = [e["ref"] for e in j["ds_plan"]]
+        if str(spec.accelerator or "auto").lower() == "auto":
+            spec.auto_fallbacks = [a for a in d.alternatives if a not in spec.fallback_accelerators]
+        if appr.get("method") == "grant":   # a grant bounds the accelerators a fallback may use
+            allowed = approval.grant_accelerators(appr.get("grant"))
+            if allowed is not None:
+                spec.fallback_accelerators = [a for a in spec.fallback_accelerators if a in allowed]
+                spec.auto_fallbacks = [a for a in spec.auto_fallbacks if a in allowed]
         unattended = appr.get("method") in ("grant", "auto")
         if unattended and spec.use_drive and _unattended_drive() == "relay":
             spec.require_drive = False      # durability through the laptop relay if nobody grants Drive consent
@@ -615,25 +658,35 @@ class Engine:
         ledger.update_job(self.id, result=self.result)
         return True
 
-    def provision(self) -> bool:
-        self.phase("provisioning", "provisioning")
-        tries = [self.job["accelerator"]] + list(self.spec.get("fallback_accelerators") or [])
-        hours = float(self.job["max_hours"])
-        # Check-then-allocate under a per-account lock with fresh provider numbers, so concurrent
-        # submissions cannot all pass the concurrency/reserve checks before any runtime exists.
+    _TRANSIENT = re.compile(r"HTTP 503|HTTP 429|capacity|temporarily unavailable|precondition failed|"
+                            r"too many active sessions|rate limit|timed out", re.I)
+
+    def _accelerator_order(self) -> list[str]:
+        return try_order(self.acct, self.job["accelerator"], self.spec.get("fallback_accelerators") or [],
+                         self.spec.get("auto_fallbacks") or [],
+                         auto=str(self.spec.get("accelerator") or "auto").lower() == "auto")
+
+    def _allocate_round(self, tries: list[str], hours: float):
+        """One pass over the acceptable accelerators. Returns ('ok', acc, before, after), ('refused', ...),
+        ('busy', ...) when at least one failure looked like missing capacity, or ('none', ...)."""
+        transient = False
+        self._round_reasons = []
         with util.provision_lock(self.acct):
             before = budget.balance(self.acct, max_age_s=0)
-            got = None
             for acc in tries:
                 chk, est, _ = budget.check_job(self.acct, acc, hours, budget_cu=float(self.job["budget_cu"]),
                                                usage=before)
                 if not chk.ok:
                     self.log(f"{acc} refused at allocation time: {'; '.join(chk.violations)}", "warn")
-                    if any("already active" in v or "reserve" in v or "no compute units" in v
-                           or "monthly cap" in v for v in chk.violations):
+                    if any("already active" in v for v in chk.violations):
+                        transient = True       # the account's runtime slots are taken: wait for one
+                        self._round_reasons.append(next(v for v in chk.violations if "already active" in v))
+                        continue
+                    if any("reserve" in v or "no compute units" in v or "monthly cap" in v
+                           for v in chk.violations):
                         self.phase("refused", "refused", error="; ".join(chk.violations))
                         util.notify("rcx: job not started", f"{self.id}: {chk.violations[0]}")
-                        return False
+                        return "refused", None, None, None
                     continue
                 args = ["new", "-s", self.session]
                 if acc in ("V5E1", "V6E1"):
@@ -647,19 +700,68 @@ class Engine:
                 if res.returncode == 0:
                     ledger.record_availability(self.acct, acc, True)
                     if acc != self.job["accelerator"]:
+                        self.log(f"using {acc} instead of {self.job['accelerator']} (same account)")
                         ledger.update_job(self.id, accelerator=acc)
                         self.job["accelerator"] = acc
-                    got = acc
-                    break
+                    after = colabcli.usage(self.acct)
+                    ledger.record_usage(self.acct, after.balance, after.rate_hourly, after.assignments)
+                    return "ok", acc, before, after
                 detail = colabcli._tail(res.stderr or res.stdout)
                 ledger.record_availability(self.acct, acc, False, detail)
+                transient = transient or bool(self._TRANSIENT.search(detail))
+                self._round_reasons.append(f"{acc}: " + ("HTTP 503 (no capacity)" if "HTTP 503" in detail
+                                                         else detail[:120]))
                 self.log(f"{acc} not available on {self.acct}: {detail}", "warn")
-            if got is None:
-                self.phase("unavailable", "unavailable", error="no approved accelerator could be allocated")
-                util.notify("rcx: job not started", f"{self.id}: no approved accelerator available on {self.acct}")
+        return ("busy" if transient else "none"), None, None, None
+
+    def _sleep_unless_stopped(self, seconds: float) -> bool:
+        end = time.time() + seconds
+        while time.time() < end:
+            if (ledger.get_job(self.id) or {}).get("state") == "stopped":
                 return False
-            after = colabcli.usage(self.acct)
-            ledger.record_usage(self.acct, after.balance, after.rate_hourly, after.assignments)
+            time.sleep(min(15.0, max(end - time.time(), 0.05)))
+        return (ledger.get_job(self.id) or {}).get("state") != "stopped"
+
+    def provision(self) -> bool:
+        self.phase("provisioning", "provisioning")
+        tries = self._accelerator_order()
+        hours = float(self.job["max_hours"])
+        cap = config.load().get("capacity") or {}
+        wait_min = self.spec.get("capacity_wait_minutes")
+        wait_min = float(cap.get("wait_minutes", 180) if wait_min is None else wait_min)
+        retry_s = max(float(cap.get("retry_minutes", 10)) * 60, 1.0)
+        started = float(self.result.get("capacity_wait_started") or time.time())   # survives engine restarts
+        deadline = started + wait_min * 60
+        attempt = int(self.result.get("capacity_attempts") or 0)
+        while True:
+            attempt += 1
+            outcome, got, before, after = self._allocate_round(tries, hours)
+            if outcome == "ok":
+                break
+            if outcome == "refused":
+                return False
+            if outcome == "busy" and time.time() + retry_s <= deadline:
+                self.phase("waiting", "waiting", capacity_wait_started=started, capacity_attempts=attempt,
+                           next_try=time.time() + retry_s, waiting_for=tries)
+                self.log(f"no capacity for {', '.join(tries)} on {self.acct} (round {attempt}: "
+                         f"{'; '.join(dict.fromkeys(self._round_reasons))}); retrying every "
+                         f"{retry_s / 60:g} min until {util.iso(deadline)}. Nothing is allocated or billed while "
+                         f"waiting; `rcx stop {self.id}` cancels")
+                if not self._sleep_unless_stopped(retry_s):
+                    self.log("stopped while waiting for capacity; nothing was allocated")
+                    self.phase("stopped", "stopped")
+                    return False
+                self.phase("provisioning", "provisioning")
+                continue
+            last = "; ".join(dict.fromkeys(self._round_reasons)) or "budget"
+            why = (f"no capacity for {', '.join(tries)} on {self.acct} after {attempt} round(s) over "
+                   f"{(time.time() - started) / 60:.0f} min ({last})" if outcome == "busy"
+                   else f"no acceptable accelerator could be allocated ({last})")
+            self.phase("unavailable", "unavailable", error=why, capacity_attempts=attempt)
+            self.log(why, "error")
+            util.notify("rcx: job not started", f"{self.id}: {why[:150]}")
+            return False
+        self.result.pop("next_try", None)
         self.endpoint = colabcli.session_endpoint(self.acct, self.session)
         delta = after.rate_hourly - before.rate_hourly
         if after.assignments == before.assignments + 1 and delta > 0:
@@ -1215,7 +1317,7 @@ class Engine:
                 if not self.prepare_datasets():
                     return 1
                 phase = "approved"
-            if phase in ("approved", "provisioning"):
+            if phase in ("approved", "provisioning", "waiting"):
                 if not self.provision():
                     return 1
                 phase = "provisioned"
@@ -1244,7 +1346,7 @@ class Engine:
             final = "error"
             self.result["error"] = str(e)
         finally:
-            if self.result.get("phase") not in ("unavailable", "aborted", "refused"):
+            if self.result.get("phase") not in ("unavailable", "aborted", "refused", "stopped"):
                 keep = self.spec.get("keep_runtime") and final in ("succeeded", "failed")
                 if not keep:
                     self.release()
@@ -1270,6 +1372,10 @@ def stop(job_id: str, *, now: bool = False) -> None:
         raise SystemExit(f"rcx: unknown job {job_id}")
     if job["target"] != "colab" or job["state"] in TERMINAL:
         print(f"{job['id']} is {job['state']}; nothing to stop")
+        return
+    if job["state"] == "waiting":
+        ledger.update_job(job["id"], state="stopped")   # nothing allocated yet; the engine sees this and exits
+        print(f"{job['id']}: stopped before any runtime was allocated")
         return
     eng = Engine(job["id"])
     if now:

@@ -244,7 +244,8 @@ Run it manually with `rcx reap --dry-run`. Logs go to `state/logs/reaper.*.log`.
 | `not signed in` (exit 4) | `rcx auth login <account>` in a terminal |
 | exit 77 `NOT APPROVED` | dialog denied or timed out; or no GUI and an agent context. Approve, or create a grant. |
 | `budget policy refused` | read the listed violation; lower `--max-hours`, use a cheaper accelerator, wait for runtimes to end |
-| `unavailable` | Google had no capacity for that accelerator on that account right now. Try later or another accelerator on the **same** account (`--fallback-gpu`). Never switch accounts to get around this. |
+| `waiting` | Colab answered HTTP 503 (no capacity) or the account's runtime slots are taken. Nothing is allocated or billed. rcx retries every `[capacity] retry_minutes` (10) for up to `wait_minutes` (180), or `--capacity-wait MIN`. `--gpu auto` jobs also try the other GPUs that fit, cheapest first; GPUs with repeated recent failures go last. `rcx stop JOB` cancels. Observed 2026-12-06: G4 answered 503 on every attempt from 15:28 to 19:31 UTC and has never been allocated; L4 alternated between 503 and success. |
+| `unavailable` | Still no capacity at the deadline, or a non-capacity allocation error. Try later or another accelerator on the **same** account (`--fallback-gpu`, or `--gpu auto`). Never switch accounts to get around this. |
 | `snapshot blocked` | a credential-looking string is in a tracked file; remove it, or exclude the file in `.rcxignore` |
 | `lost` | Colab reclaimed the runtime; `rcx resume JOB` restores from Drive checkpoints |
 | 401/403 from the CLI | `rcx auth status`; then `rcx auth login <account> --force` |

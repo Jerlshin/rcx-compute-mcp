@@ -6,6 +6,7 @@ Environment:
   RCX_VM_CONTENT     local directory that plays the VM's /content
   RCX_COLAB_PROFILE  account profile (set by rcx)
   FAKE_UNAVAILABLE   comma list of accelerators that fail to allocate
+  FAKE_503           e.g. G4=99,L4=2: answer HTTP 503 (no capacity) for the first N attempts
   FAKE_RATES         e.g. "T4=1.5,L4=2.2" provider burn rates per accelerator
   FAKE_NO_DRIVE      if set, drivemount fails
   FAKE_EMAIL_<PROFILE> email reported by whoami
@@ -70,6 +71,15 @@ elif sub == "usage":
 elif sub == "new":
     name = opt(rest, "-s")
     acc = (opt(rest, "--gpu") or opt(rest, "--tpu") or "NONE").upper()
+    for kv in filter(None, os.environ.get("FAKE_503", "").upper().split(",")):   # e.g. G4=99,L4=2
+        busy_acc, _, times = kv.partition("=")
+        counter = Path(os.environ["FAKE_COLAB_STATE"]) / f"503-{busy_acc}"
+        n = int(counter.read_text()) if counter.exists() else 0
+        if busy_acc == acc and n < int(times or 10**9):
+            counter.write_text(str(n + 1))
+            print(f"[colab] Backend returned HTTP 503 while allocating {acc}. Otherwise, capacity for this "
+                  "runtime may be temporarily unavailable; wait and retry.", file=sys.stderr)
+            sys.exit(1)
     if acc in os.environ.get("FAKE_UNAVAILABLE", "").upper().split(","):
         print("[colab] 412: requested accelerator is not available", file=sys.stderr)
         sys.exit(1)

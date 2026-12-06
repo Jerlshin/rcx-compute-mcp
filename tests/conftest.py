@@ -45,6 +45,9 @@ max_concurrent_per_account = 2
 checkpoint_sync_minutes = 0.02
 [approval]
 mode = "ask"
+[capacity]
+wait_minutes = 0.05
+retry_minutes = 0.01
 [storage]
 dataset_sync_wait_minutes = 0.01
 persist_verify_minutes = 0.01

@@ -105,7 +105,8 @@ def test_runner_refuses_unsafe_archive_members(tmp_path):
 # ---------------------------------------------------- budget race / locks ----
 
 def test_concurrent_provisioning_cannot_exceed_the_concurrency_limit(repo, monkeypatch):
-    """Three jobs approved together, provisioned at the same moment, limit 2 -> exactly 2 runtimes."""
+    """Three jobs approved together, provisioned at the same moment, limit 2 -> exactly 2 runtimes. The third
+    waits for a free slot (here: until its short capacity deadline) instead of exceeding the limit."""
     from rcx import accounts, approval, jobs, ledger
 
     monkeypatch.setattr(accounts, "require_verified", lambda a, live=True: None)
@@ -123,8 +124,8 @@ def test_concurrent_provisioning_cannot_exceed_the_concurrency_limit(repo, monke
         t.join(60)
     assert sorted(results.values()) == [False, True, True]
     assert len(_server()["sessions"]) == 2
-    refused = [i for i in ids if ledger.get_job(i)["state"] == "refused"]
-    assert len(refused) == 1 and "already active" in ledger.get_job(refused[0])["result"]["error"]
+    queued = [i for i in ids if ledger.get_job(i)["state"] == "unavailable"]
+    assert len(queued) == 1 and "already active" in ledger.get_job(queued[0])["result"]["error"]
     for e in engines:
         if results[e.id]:
             e.release()
@@ -512,3 +513,91 @@ def test_auto_mode_runs_everything_without_any_human_step(repo, inline, monkeypa
     assert (archive / "r0" / "checkpoints" / "c.bin").read_bytes() == b"y" * 1000
     assert j["result"]["persistence"]["verified"] is True
     assert j["result"]["release"]["verified"]
+
+
+REAL_RATES = "T4=1.32,L4=2.73,G4=9,A100=15"
+
+
+def _gpu_calls(acc):
+    log = Path(os.environ["FAKE_COLAB_STATE"]) / "calls.log"
+    lines = log.read_text().splitlines() if log.exists() else []
+    return sum(1 for line in lines if '"new"' in line and f'"{acc}"' in line)
+
+
+def test_no_capacity_waits_and_retries_instead_of_failing(repo, inline, monkeypatch):
+    """Colab's HTTP 503 (no free G4) no longer ends the job: it waits, retries the requested GPU and starts
+    when capacity appears. Nothing is allocated while it waits."""
+    from rcx import approval, config, jobs, ledger
+
+    approval.authorize_repo(str(repo), "research")
+    monkeypatch.setenv("FAKE_RATES", REAL_RATES)
+    monkeypatch.setitem(config.load()["capacity"], "retry_minutes", 0.005)
+    monkeypatch.setenv("FAKE_503", "G4=2")
+    (Path(os.environ["FAKE_COLAB_STATE"]) / "503-G4").unlink(missing_ok=True)
+    jid = jobs.submit([_spec(repo, "python src/train.py", acc="G4", budget_cu=20)])[0]
+    j = ledger.get_job(jid)
+    assert j["state"] == "succeeded" and j["accelerator"] == "G4", j["result"]
+    assert j["result"]["capacity_attempts"] == 2 and "waiting" in j["result"]["timeline"]
+    assert ledger.availability_streak("primary", "G4")["ok"] is True
+
+
+def test_no_capacity_gives_up_at_the_deadline(repo, inline, monkeypatch):
+    from rcx import approval, config, jobs, ledger
+
+    approval.authorize_repo(str(repo), "research")
+    monkeypatch.setenv("FAKE_RATES", REAL_RATES)
+    monkeypatch.setitem(config.load()["capacity"], "retry_minutes", 0.005)
+    monkeypatch.setenv("FAKE_503", "G4")
+    jid = jobs.submit([_spec(repo, "python src/train.py", acc="G4", budget_cu=20, capacity_wait_minutes=0.02)])[0]
+    j = ledger.get_job(jid)
+    assert j["state"] == "unavailable" and "no capacity for G4" in j["result"]["error"]
+    assert j["result"]["capacity_attempts"] >= 2
+    assert ledger.availability_streak("primary", "G4")["count"] >= 2
+
+
+def test_auto_gpu_falls_back_to_other_fitting_gpus_and_skips_ones_that_keep_failing(repo, inline, monkeypatch):
+    """--gpu auto: when the cheapest fitting GPU (G4 for ~30 GB) has no capacity, the next fitting one (A100) on
+    the SAME account is used. After repeated failures G4 is tried last, so the next job starts straight away."""
+    from rcx import approval, config, jobs, ledger
+
+    approval.authorize_repo(str(repo), "research")
+    monkeypatch.setenv("FAKE_RATES", REAL_RATES)
+    monkeypatch.setitem(config.load()["capacity"], "retry_minutes", 0.005)
+    monkeypatch.setenv("FAKE_503", "G4")
+    from rcx import budget, router
+
+    rates = {"T4": 1.3, "L4": 2.7, "G4": 9.0, "A100": 15.0}
+    fake = lambda a: budget.Rate(a.upper(), rates.get(a.upper(), 18.0), "test")   # noqa: E731
+    monkeypatch.setattr(budget, "rate_for", fake)
+    monkeypatch.setattr(router.budget, "rate_for", fake)
+    for _ in range(2):
+        jid = jobs.submit([_spec(repo, "python src/train.py", acc="auto", vram_gb=30, budget_cu=40)])[0]
+        j = ledger.get_job(jid)
+        assert j["state"] == "succeeded" and j["accelerator"] == "A100" and j["account"] == "primary", j["result"]
+        assert j["spec"]["auto_fallbacks"][:1] == ["A100"]
+    before = _gpu_calls("G4")
+    jid = jobs.submit([_spec(repo, "python src/train.py", acc="auto", vram_gb=30, budget_cu=40)])[0]
+    assert ledger.get_job(jid)["accelerator"] == "A100" and _gpu_calls("G4") == before   # G4 not even tried
+
+
+def test_stopping_a_job_that_waits_for_capacity(repo, inline, monkeypatch):
+    from rcx import approval, config, jobs, ledger
+
+    approval.authorize_repo(str(repo), "research")
+    monkeypatch.setenv("FAKE_RATES", REAL_RATES)
+    monkeypatch.setitem(config.load()["capacity"], "retry_minutes", 0.02)
+    monkeypatch.setenv("FAKE_503", "G4")
+
+    def stop_when_waiting():
+        for _ in range(400):
+            w = [j for j in ledger.list_jobs(states=("waiting",))]
+            if w:
+                jobs.stop(w[0]["id"])
+                return
+            time.sleep(0.05)
+
+    threading.Thread(target=stop_when_waiting, daemon=True).start()
+    jid = jobs.submit([_spec(repo, "python src/train.py", acc="G4", budget_cu=20)])[0]
+    j = ledger.get_job(jid)
+    assert j["state"] == "stopped", j["result"]
+    assert all(r["job_id"] != jid for r in ledger.open_runtimes("primary"))      # nothing was ever allocated

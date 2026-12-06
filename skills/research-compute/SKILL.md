@@ -65,15 +65,23 @@ rcx resume JOB          # new job, same snapshot, restores checkpoints from Driv
 - The only human steps that remain are Google sign-ins that Google requires in a browser
   (`rcx auth login ACCOUNT` if a Colab sign-in has expired). Tell the user only if a job fails
   with an authentication error.
-- Job states: `refused` = a fresh budget/concurrency re-check failed at provisioning (nothing was
-  allocated); `RELEASE NOT VERIFIED` in a job log = tell the user immediately and run `rcx reap`.
+- **No capacity (HTTP 503):** Colab often has no free G4 (and sometimes no L4) for hours. A job then
+  goes to state `waiting`: nothing is allocated or billed, and rcx retries every 10 min for up to
+  3 h (`--capacity-wait MIN` per job, 0 = give up at once). With `--gpu auto` (give `--vram-gb` or
+  `--params-b`), rcx also tries the other GPUs that fit, cheapest first, and puts GPUs that keep
+  failing last. With an explicit `--gpu G4`, add `--fallback-gpu A100` etc. if another GPU is
+  acceptable. `rcx plan` warns when a GPU has been failing (`rcx gpus` shows the streaks). Never
+  switch accounts because of it. Meanwhile, keep working locally or on other jobs.
+- Job states: `waiting` = no capacity yet, retrying (cancel with `rcx stop JOB`); `unavailable` =
+  still no capacity at the deadline; `refused` = the budget re-check failed at provisioning (nothing
+  was allocated); `RELEASE NOT VERIFIED` in a job log = tell the user immediately and run `rcx reap`.
 Precision (measured live 2026-12-05): on **T4** use fp16 autocast with `torch.amp.GradScaler`, never
 bf16. The T4 has no bf16 tensor cores: bf16 matmul ran at 2.8 vs 21.9 TFLOP/s for fp16, even though
 `torch.cuda.is_bf16_supported()` returns True. bf16 is fine on L4/A100/G4/H100 and on MPS/MLX.
 A T4 was only 2–3× the local M5 on small-model training (1.32 CU/h measured), so prefer local for
 short runs that fit in 17 GB.
 Useful options: `--kind test|debug|eval|inference|train|finetune`, `--gpu auto|T4|L4|A100|G4|H100|V5E1|V6E1`,
-`--fallback-gpu L4` (same account only), `--max-hours 2` (enforced on the VM), `--budget-cu 10`,
+`--fallback-gpu L4` (same account only), `--capacity-wait 60`, `--max-hours 2` (enforced on the VM), `--budget-cu 10`,
 `--params-b 8 --method qlora|lora|full|inference` (VRAM estimate → cheapest fitting GPU the
 provider reports as eligible for the account; `rcx gpus` shows eligibility),
 `--needs-cuda`, `--high-mem`, `--snapshot worktree` (include uncommitted edits to tracked files),
