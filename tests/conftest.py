@@ -18,6 +18,7 @@ os.environ.update({
     "FAKE_COLAB_STATE": str(TMP / "fake"),
     "RCX_POLL_S": "0.4",
     "RCX_NO_GUI": "1",
+    "RCX_VM_FAKE_INSTALL": "1",          # the fake VM records dependency installs instead of running them
     "RCX_RELEASE_WAIT_S": "0.05",
     "FAKE_EMAIL_PRIMARY": "p@example.com",
     "FAKE_EMAIL_SECONDARY": "s@example.com",

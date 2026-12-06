@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -392,6 +393,8 @@ class Runner:
                 self.event("installing dependencies")
                 cmd = (f"(uv pip install --system -r {filtered} || {sys.executable} -m pip install -q -r {filtered})"
                        f" >> {setup_log} 2>&1")
+                if os.environ.get("RCX_VM_FAKE_INSTALL"):   # test harness only: record, never install
+                    cmd = f"echo would run: {shlex.quote(cmd)} >> {setup_log}"
                 if subprocess.run(["bash", "-lc", cmd], cwd=self.src).returncode != 0:
                     raise RuntimeError(f"dependency installation failed; see {setup_log}")
         for cmd in self.job.get("setup", []):
