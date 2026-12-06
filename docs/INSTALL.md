@@ -86,16 +86,10 @@ account's client and token in the Keychain and refuses to reuse one account's cl
 
 `rcx skills status` lists every link. To add an agent, append its skills directory to
 `[agents] skill_dirs` and run `rcx skills install`. Agents then find the `research-compute` skill on
-their own. The skill tells them to plan with `rcx plan`, work inside your grant without asking,
-and never sign in, approve or switch accounts themselves.
-
-To let agents train and do research **without asking you**, authorise a folder of repositories and
-create one long-lived grant ([RUNBOOK §3a](RUNBOOK.md#3a-fully-autonomous-agents)):
-```bash
-rcx repo authorize ~/research --tree --classification research
-rcx approve --accounts primary --gpus T4,L4,A100 --max-jobs 40 --max-cu 120 --max-hours 6 \
-            --valid-hours 336 --repo ~/research --note "autonomous research"
-```
+their own. By default (`[approval] mode = "auto"`) they plan with `rcx plan` and run without
+asking you; the `[budget]` limits in `config.toml` are the only gate, so set them to what you are
+willing to spend. Set `mode = "ask"` for a dialog or grant per run
+([RUNBOOK §3](RUNBOOK.md#3-approvals)).
 
 ## 7. Optional: reaper
 

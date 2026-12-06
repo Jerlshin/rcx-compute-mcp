@@ -105,10 +105,11 @@ rcx through their shell tool, guided by the skill.
 
 ## Security boundaries
 
-- **Approval before spend, autonomy inside it.** Every runtime needs a human approval: a native
-  macOS dialog, or a signed, scoped, expiring grant that you create once so agents can work
-  unattended ([RUNBOOK §3a](docs/RUNBOOK.md#3a-fully-autonomous-agents)). Agents are never shown a
-  dialog: outside their grant they get exit 77 at once, and they can't create or widen grants.
+- **Autonomous by default, bounded by budget.** With `[approval] mode = "auto"` (the default) nobody
+  is asked: runs, sweeps and repositories are approved automatically and logged, and jobs never wait
+  for Google's per-runtime Drive consent ([RUNBOOK §3](docs/RUNBOOK.md#3-approvals)). The budget
+  limits gate every allocation. `mode = "ask"` restores per-run approval: a macOS dialog, or a
+  signed, scoped, expiring grant.
 - **Budget.** Before every allocation rcx reads the provider-reported compute-unit balance,
   burn rate and active runtimes, then enforces reserve, per-job, per-hour and concurrency limits.
   It never buys compute units and refuses `colab pay`.
@@ -161,7 +162,8 @@ Every sign-in is a one-time browser consent by you. Agents can't do it.
 ```bash
 rcx auth login primary          # Colab CLI token → Keychain profile "primary"
 rcx auth login secondary
-# Drive API (automatic dataset sharing): one Personal-mode OAuth client per account
+# Optional. Not needed by default (jobs get their data from the laptop): Drive API for Drive-mounted
+# secondary jobs and API checksums. One Personal-mode OAuth client per account.
 rcx drive setup primary --client-json ~/Downloads/client_secret_….json && rcx drive login primary
 rcx drive setup secondary --client-json ~/Downloads/client_secret_….json && rcx drive login secondary
 rcx doctor --live
@@ -216,10 +218,10 @@ needs no secrets and can't allocate compute.
 ## Known limitations
 
 - macOS only (login Keychain, `osascript` dialogs, Drive for desktop paths).
-- Google asks for Drive consent in the browser on every new Colab runtime that mounts Drive. Jobs
-  you approve wait up to 10 minutes for it. Grant-approved (unattended) jobs wait 2 minutes, then
-  run without the mount and stay durable through the laptop relay, which needs the laptop awake.
-  The relay was tested against the fake runtime only; it has not yet run on a live Colab runtime.
+- Google asks for Drive consent in the browser on every new Colab runtime that mounts Drive. rcx
+  does not ask for it by default: jobs run without the mount and stay durable through the laptop
+  relay, which needs the laptop awake while a job runs. In mode `ask`, jobs you approve wait up to
+  10 minutes for the click.
 - Colab reports the compute-unit balance only as an integer. Sub-unit costs are measured from the
   burn rate and wall time, not from the balance.
 - The monthly allocation and renewal date are not exposed by Google; you declare them in config.

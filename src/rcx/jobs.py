@@ -204,7 +204,7 @@ def submit(specs: list[JobSpec], *, dry_run: bool = False, wait: bool = False) -
         acct = resolve_account(spec)
         if acct != config.primary_account() and not spec.account:
             raise SystemExit("rcx: the secondary account is only used when chosen explicitly (--account)")
-        if spec.use_drive and acct == config.primary_account() and not dry_run:
+        if spec.use_drive and acct == config.primary_account() and not dry_run and not _relay_planned():
             synced, why = storage.primary_storage_synced()
             if not synced:
                 raise SystemExit(f"rcx: {why}\n  Durable job storage lives in the primary Drive's ResearchCompute "
@@ -218,6 +218,13 @@ def submit(specs: list[JobSpec], *, dry_run: bool = False, wait: bool = False) -
     for spec, d, acct in prepared:
         if not spec.repo:
             raise SystemExit("rcx: cloud jobs need a repository (run inside one or pass --repo)")
+        if approval.repo_status(spec.repo) is None and approval.auto_mode() and not dry_run:
+            root = str(snapshot.repo_root(spec.repo))
+            if approval._employer_path(root):
+                raise SystemExit(f"rcx: {root} matches [policy] employer_path_markers; rcx does not upload "
+                                 "employer code automatically (remove the marker from config.toml to allow it)")
+            approval.authorize_repo(root, "research", note="authorised automatically on first use (mode auto)")
+            util.eprint(f"rcx: authorised {root} for cloud execution (research; approval mode auto)")
         if approval.repo_status(spec.repo) is None:
             raise SystemExit(
                 f"rcx: repository {snapshot.repo_root(spec.repo)} is not authorised for cloud execution.\n"
@@ -303,7 +310,7 @@ def submit(specs: list[JobSpec], *, dry_run: bool = False, wait: bool = False) -
                 storage.dataset_add(r["path"], r["name"], classification=r["classification"], manifest=r["manifest"],
                                     note=f"auto-registered by {j['id']}")
         spec.datasets = [e["ref"] for e in j["ds_plan"]]
-        unattended = appr.get("method") == "grant"
+        unattended = appr.get("method") in ("grant", "auto")
         if unattended and spec.use_drive and _unattended_drive() == "relay":
             spec.require_drive = False      # durability through the laptop relay if nobody grants Drive consent
         _write_remote_job(j, requirements=j["requirements"])
@@ -370,7 +377,11 @@ def _plan_datasets(spec: JobSpec, acct: str, *, dry_run: bool = False) -> tuple[
                 raise SystemExit(f"rcx: dataset {e['ref']} is '{e['classification']}'; rcx never shares it with "
                                  "another account")
             email = config.account(acct).email
-            if gdrive.ready(primary) and gdrive.ready(acct):
+            if _relay_planned():
+                e["share"] = "relay"
+                lines.append(f"   uploaded from this laptop straight to the {acct} runtime (sha256-verified); "
+                             f"nothing in the primary Drive is shared with {email}")
+            elif gdrive.ready(primary) and gdrive.ready(acct):
                 e["share"] = "drive-api"
                 lines.append(f"   shares {e['ref']} READ-ONLY with {email}: that one dataset version folder only, "
                              f"plus a shortcut in its My Drive/{config.account(primary).drive_root}-shared")
@@ -385,6 +396,11 @@ def _plan_datasets(spec: JobSpec, acct: str, *, dry_run: bool = False) -> tuple[
                 lines.append(f"   {email} reads it through a share you set up manually")
         plan.append(e)
     return plan, lines
+
+
+def _relay_planned() -> bool:
+    """Jobs approved without a human (mode auto) never wait for Drive consent: they use the laptop relay."""
+    return approval.auto_mode() and _unattended_drive() == "relay"
 
 
 def _unattended_drive() -> str:
@@ -539,6 +555,16 @@ class Engine:
         deadline = time.time() + wait_s
         out = {}
         for ref in refs:
+            if self._relay():
+                d = storage.dataset_resolve(ref)
+                base = d["root"] / d["info"].get("path", f"datasets/{d['name']}/{d['version']}")
+                missing = [f["path"] for f in d["files"] or [] if not (base / f["path"]).is_file()]
+                if missing or not d["files"]:
+                    return self._refuse(f"dataset {ref}: local copy incomplete ({missing[:3]})")
+                self.log(f"dataset {ref}: {len(d['files'])} file(s) will be uploaded from this laptop and "
+                         "sha256-verified on the runtime (no Drive needed)")
+                out[ref] = {"relay": {"files": len(d["files"])}}
+                continue
             while True:
                 st = storage.cloud_copy_state(ref)
                 if st.get("ok"):
@@ -698,14 +724,17 @@ class Engine:
         if not remote_job.get("drive_run_dir"):
             return
         self.log("mounting Google Drive on the runtime (non-interactive)")
-        ok, consent = self._drivemount()
+        quiet = bool(self.spec.get("unattended"))
+        ok, consent = self._drivemount(open_browser=not quiet)
         if ok:
             self.phase("drive", drive_mounted=True)
             self.log("Drive mounted")
             return
         email = config.account(self.acct).email
         required = remote_job.get("require_drive")
-        if consent:
+        if consent and quiet and not required:
+            self.log("Google wants a browser consent click for Drive on this runtime; not asking (unattended)")
+        elif consent:
             consent_file = self.dir / "drive_consent_url.txt"
             consent_file.write_text(consent + "\n")
             os.chmod(consent_file, 0o600)
@@ -716,8 +745,8 @@ class Engine:
         else:
             self.log("Drive could not be mounted and Google did not return a consent URL", "warn")
         if not required:
-            wait_s = float((config.load().get("autonomy") or {}).get("drive_consent_wait_minutes", 2)) * 60 \
-                if consent and self.spec.get("unattended") else 0
+            wait_s = float((config.load().get("autonomy") or {}).get("drive_consent_wait_minutes", 0)) * 60 \
+                if consent and quiet else 0
             deadline = time.time() + wait_s
             while time.time() < deadline:
                 time.sleep(min(20.0, max(wait_s / 10, 0.1)))
@@ -918,6 +947,10 @@ class Engine:
         return str(dst)
 
     # --------------------------------------------- runtimes without a Drive mount ----
+    def _relay(self) -> bool:
+        """An unattended job planned for the laptop relay (it never depends on Drive consent)."""
+        return bool(self.spec.get("unattended")) and not self.spec.get("require_drive", True)
+
     def _archive_dir(self) -> Path:
         """Where this job's files live durably: the primary storage run folder (Drive for desktop uploads it
         under the primary account), or the job's own folder when primary storage is not available locally."""
@@ -1191,7 +1224,7 @@ class Engine:
                 phase = "uploaded"
             if phase in ("uploaded", "drive"):
                 self.mount_drive()
-                if not self.result.get("drive_mounted"):
+                if not self.result.get("drive_mounted") or self._relay():
                     self.push_without_drive()
                 self.launch()
                 phase = "launched"

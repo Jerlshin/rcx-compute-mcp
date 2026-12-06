@@ -139,8 +139,17 @@ def _tty(req: Request) -> tuple[bool, str]:
     return (ans == "approve"), ("tty" if ans == "approve" else "declined at terminal")
 
 
+def auto_mode() -> bool:
+    """[approval] mode = "auto": nobody is asked; the budget limits are the only gate."""
+    return str(config.load()["approval"].get("mode", "auto")).lower() == "auto"
+
+
 def human(req: Request) -> dict:
-    """Ask a human. Raises NotApproved when no human approves."""
+    """Ask a human (mode "ask"), or approve automatically (mode "auto"). Raises NotApproved when denied."""
+    if auto_mode():
+        ledger.event("approval", f"{req.action} APPROVED automatically ([approval] mode = auto)",
+                     account=req.account, data=asdict(req))
+        return {"method": "auto", "ts": time.time()}
     timeout = int(config.load()["approval"].get("dialog_timeout_s", 300))
     agent = agent_context()
     # Setting up autonomy (grants, repository authorisation) always needs the human's own click.

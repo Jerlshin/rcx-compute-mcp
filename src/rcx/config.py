@@ -58,6 +58,10 @@ primary = 0
 secondary = 0
 
 [approval]
+# "auto" (default): nobody is asked. Every run, sweep, resume, raw `colab new`, dataset share and repository
+# authorisation is approved automatically and logged; the [budget] limits below are the only gate.
+# "ask": a signed grant (`rcx approve`) or a macOS dialog / terminal prompt approves each runtime.
+mode = "auto"
 dialog_timeout_s = 300         # macOS approval dialog auto-denies after this
 grant_default_hours = 24
 
@@ -78,14 +82,14 @@ persist_verify_minutes = 5     # before release, wait up to this long (and the j
                                # to hold every run file with the runtime's sha256
 
 [autonomy]
-# Agents run without asking while a signed grant covers the job (`rcx approve ...`, created once by a human).
-# Google asks for Drive consent on every new Colab runtime; an unattended (grant-approved) job waits this long
-# for that optional click, then runs without the Drive mount: the laptop pulls new checkpoints and outputs
-# every checkpoint_sync_minutes, verifies their sha256 and archives them into the primary storage.
-unattended_drive = "relay"     # "relay" (above) or "wait" (require Drive like an attended job)
-drive_consent_wait_minutes = 2
-# When no grant covers an agent's request: false = deny at once (exit 77) and notify you; true = show the
-# approval dialog and let the agent wait for it.
+# Google asks for a browser consent click on every new Colab runtime that mounts Drive. Unattended jobs
+# (approval mode "auto", or a grant) never ask for it: they try the mount silently once, and without it rcx
+# uploads datasets/checkpoints from the laptop and pulls new checkpoints and outputs back every
+# checkpoint_sync_minutes (sha256-verified) into the primary storage ("laptop relay").
+unattended_drive = "relay"     # "relay" (above) or "wait" (require Drive and wait for the consent click)
+drive_consent_wait_minutes = 0 # optional wait for a consent click before falling back to the relay
+# Mode "ask" only: when no grant covers an agent's request, false = deny at once (exit 77) and notify you;
+# true = show the approval dialog and let the agent wait for it.
 agent_dialogs = false
 
 [policy]

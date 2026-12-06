@@ -146,6 +146,7 @@ added in Phase III, one per audited failure:
 | silent restart on resume | `test_resume_without_checkpoints_fails_loudly_instead_of_restarting` | TEST |
 | resume restores checkpoints | `test_resume_restores_checkpoints_and_signals_resume` | TEST |
 | unattended job, no Drive consent | `test_unattended_grant_job_runs_without_drive_consent_and_relays_checkpoints`: grant-approved job runs without the mount; dataset uploaded and staged; checkpoint and output relayed into primary storage with matching sha256; persistence verified; release verified | TEST (fake runtime; not yet live) |
+| default mode `auto`: no human step at all | `test_auto_mode_runs_everything_without_any_human_step`: unauthorised repo authorised on first use; secondary job with a dataset and no Drive API/share; no consent page opened; checkpoint relayed into primary storage; persistence and release verified | TEST |
 | agent waiting on a dialog | `test_agents_never_wait_on_a_dialog_but_setup_steps_still_need_the_human` | TEST |
 | folder-tree repo authorisation | `test_folder_tree_authorisation_covers_new_repos_but_not_employer_paths` | TEST |
 | machine-readable output | `test_json_output_is_clean_on_stdout` | TEST |
@@ -307,34 +308,36 @@ rcx-level checks:
 
 ## 9. Live acceptance (§5–§7)
 
-All runs were approved by the account owner in the RCX dialog (method `dialog`; no grants). Each wall-clock
+A and B were approved by the account owner in the RCX dialog (method `dialog`; no grants). C ran in the default mode `auto`, with nobody asked. Each wall-clock
 column starts at provisioning. Commands are in `docs/LIVE_ACCEPTANCE.md`.
 
 | | A: primary end to end | B: resume on a new runtime | C: secondary |
 |---|---|---|---|
-| job | `j-20261205-215800-981cf6` | `j-20261205-220215-3442d1` (`resume_of` A) | **PENDING**: needs the secondary's one-time Drive API consent (§3a) |
-| approval | dialog, 21:58:05 | dialog, 22:02:43 | – |
-| runtime | T4, endpoint `<endpoint>` | T4, another endpoint (another machine) | – |
-| rate | 1.32 CU/h, provider burn-rate delta | 1.32 CU/h | – |
-| provisioned | +6.4 s | +7.9 s | – |
-| uploaded (5 files) | +12.1 s | +73.8 s (slow upload, cause unknown) | – |
-| Drive mounted | +63 s (browser consent: 46 s) | +156 s (consent again: 57 s) | – |
-| workload | 93 s: sysinfo, dataset staging + sha256, reference 200 steps, interrupt at 100, CUDA benchmarks | 51 s: dataset staging, restore 3 checkpoint files from A's Drive dir, steps 100–200, compare | – |
-| outputs | 10 files synced to Drive, read back and verified; fetched to the laptop and verified (0.2 MB) | 8 files, same checks | – |
-| release | +162.6 s; provider no longer lists the endpoint; account at 0 runtimes, 0.0 CU/h | +217.3 s; same | – |
-| CU (rcx, measured rate × time) | **0.055** | **0.073** | – |
-| budget / ceiling | 0.5 / 10.2 min | 0.5 / 6 min | – |
-| result | **PASS** (exit 0) | **PASS**: bit-identical resume (§7) | – |
+| job | `j-20261205-215800-981cf6` | `j-20261205-220215-3442d1` (`resume_of` A) | `j-20261206-211910-99946c` |
+| approval | dialog, 21:58:05 | dialog, 22:02:43 | **automatic** (mode `auto`), requested by an agent, no grant, no dialog, 2026-12-06 21:19:10 |
+| runtime | T4, endpoint `<endpoint>` | T4, another endpoint (another machine) | T4 (Tesla T4 15360 MB, driver 580.82.07, CUDA 13.0) on the secondary |
+| rate | 1.32 CU/h, provider burn-rate delta | 1.32 CU/h | 1.32 CU/h |
+| provisioned | +6.4 s | +7.9 s | +4 s |
+| uploaded (5 files) | +12.1 s | +73.8 s (slow upload, cause unknown) | +11 s |
+| Drive mounted | +63 s (browser consent: 46 s) | +156 s (consent again: 57 s) | **not asked**: Google wanted consent, rcx declined silently at +17 s (no browser tab, no notification); laptop relay. Dataset (12.6 MB) uploaded from the laptop and sha256-verified on the runtime by +25 s. No Drive API sign-in or share was used. |
+| workload | 93 s: sysinfo, dataset staging + sha256, reference 200 steps, interrupt at 100, CUDA benchmarks | 51 s: dataset staging, restore 3 checkpoint files from A's Drive dir, steps 100–200, compare | ≈ 47 s: sysinfo, dataset staging + sha256, reference run (benchmarks off) |
+| outputs | 10 files synced to Drive, read back and verified; fetched to the laptop and verified (0.2 MB) | 8 files, same checks | 9 files relayed in 1 bundle, sha256-verified, archived into the primary storage; persistence 9/9 against the runtime's manifest; fetched and verified (0.2 MB) |
+| release | +162.6 s; provider no longer lists the endpoint; account at 0 runtimes, 0.0 CU/h | +217.3 s; same | +80 s; same |
+| CU (rcx, measured rate × time) | **0.055** | **0.073** | **0.025** |
+| budget / ceiling | 0.5 / 10.2 min | 0.5 / 6 min | 0.22 / 7.2 min |
+| result | **PASS** (exit 0) | **PASS**: bit-identical resume (§7) | **PASS** (exit 0), with no human step at all |
 
-Totals so far: **0.128 CU of the primary's 600**, against the 0.25–0.3 CU expected. The secondary
-used 0. No runtime was left allocated (`rcx usage`: 0 runtimes, 0.00 CU/h on both accounts).
+Totals: **0.128 CU of the primary's 600** (A, B) and **0.025 CU of the secondary's 200** (C), against
+the 0.25–0.3 CU expected for A and B and the 0.22 CU cap for C. No runtime was left allocated (`rcx usage`: 0 runtimes, 0.00 CU/h on both accounts).
 
 Findings from the live runs:
 1. **Drive consent is needed on every new runtime**, not once per account. Google asked on both
    A and B. rcx handled it (notification, URL file, mount retried) and each consent cost about
    1 min of T4 time (≈ 0.02 CU). The log and docs no longer say "one-time". This makes a click
-   per Drive-backed runtime a provider-imposed human step for jobs you approve. Grant-approved
-   (unattended) jobs no longer depend on it: they fall back to the laptop relay (RUNBOOK §4).
+   per Drive-backed runtime a provider-imposed human step. Since 2026-12-06, rcx no longer asks for
+   it by default. Unattended jobs use the laptop relay (RUNBOOK §4); C verified this live. C ran for
+   about 1 min, so only the final relay bundle occurred. Periodic mid-run bundles
+   (every `checkpoint_sync_minutes`) are covered by tests on the fake runtime.
 2. **The provider balance did not move.** `currentBalance` stayed exactly `600` after ≈ 0.13 CU
    of measured burn, while `consumptionRateHourly` reported 1.32 during both runtimes. Either the
    debit is delayed or batched, or it is rounded to whole units. That is not determinable yet;
@@ -349,7 +352,7 @@ Findings from the live runs:
 
 ```bash
 uv run --no-project --python 3.12 --with pytest --with keyring --with packaging --with google-auth \
-  --with google-auth-oauthlib --with requests pytest -q tests                                # 69 passed
+  --with google-auth-oauthlib --with requests pytest -q tests                                # 70 passed
 cd ~/.research-compute/acceptance && uv run --with pytest pytest -q tests                # 4 passed
 rcx run --target mps --kind debug --experiment acceptance-local -- uv run -q --extra mlx bash acceptance.sh
 uv run python bench.py --devices mps --per-test-s 5 --out ../docs/evidence/bench-local-mps.json

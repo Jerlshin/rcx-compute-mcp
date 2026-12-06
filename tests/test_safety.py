@@ -478,3 +478,37 @@ def test_folder_tree_authorisation_covers_new_repos_but_not_employer_paths(tmp_p
     assert approval.repo_status(str(tmp_path / "elsewhere")) is None
     approval.revoke_repo(str(tree))
     assert approval.repo_status(str(tree / "proj-a")) is None
+
+
+def test_auto_mode_runs_everything_without_any_human_step(repo, inline, monkeypatch, tmp_path, no_keychain_no_dialog):
+    """Default approval mode "auto": nobody is asked anything. An unauthorised repo is authorised on first use, a
+    secondary-account job with a dataset runs without the Drive API or a share, Google's Drive consent is never
+    requested in a browser, and checkpoints still reach the primary storage, sha256-verified."""
+    from rcx import approval, config, jobs, ledger, storage
+
+    monkeypatch.setitem(config.load()["approval"], "mode", "auto")
+    monkeypatch.setattr(approval, "human", no_keychain_no_dialog["real_human"])   # the real one, in auto mode
+    monkeypatch.setattr(storage, "datasets_shared", lambda: (False, "no manual share exists"))
+    consent = tmp_path / "never-granted"
+    monkeypatch.setenv("FAKE_DRIVE_CONSENT_FILE", str(consent))
+    shutil.rmtree(Path(os.environ["RCX_VM_CONTENT"]) / "drive", ignore_errors=True)
+    src = tmp_path / "auto-ds"
+    src.mkdir()
+    (src / "y.bin").write_bytes(b"y" * 500)
+    storage.init("primary")
+    storage.dataset_add(str(src), "autods")
+    assert approval.repo_status(str(repo)) is None
+    cmd = ("python -c \"import os;d=open(os.environ['RCX_DATA_DIR']+'/autods/y.bin','rb').read();"
+           "p=os.environ['RCX_CKPT_DIR'];os.makedirs(p,exist_ok=True);open(p+'/c.bin','wb').write(d*2)\"")
+    jid = jobs.submit([_spec(repo, cmd, datasets=["autods"], account="secondary")])[0]
+    j = ledger.get_job(jid)
+    assert j["state"] == "succeeded", j["result"]
+    assert j["approval"]["method"] == "auto" and j["spec"]["dataset_share"] == {"autods": "relay"}
+    assert approval.repo_status(str(repo))["classification"] == "research"
+    assert no_keychain_no_dialog["human_calls"] == []
+    browsers = consent.with_suffix(".asked").read_text().split()
+    assert browsers and "default-browser" not in browsers          # never opened a consent page
+    archive = storage.local_root("primary") / "runs" / "myrepo" / "default" / jid
+    assert (archive / "r0" / "checkpoints" / "c.bin").read_bytes() == b"y" * 1000
+    assert j["result"]["persistence"]["verified"] is True
+    assert j["result"]["release"]["verified"]

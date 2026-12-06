@@ -469,8 +469,8 @@ class Runner:
         for ds in self.job.get("datasets", []):
             src = Path(ds["drive_path"])
             uploaded = self.base / "data-upload" / ds["name"]
-            if not src.exists() and uploaded.is_dir():
-                src = uploaded   # no Drive mount: the laptop uploaded the registered files
+            if uploaded.is_dir():
+                src = uploaded   # the laptop uploaded exactly the registered files (relay / no Drive mount)
             if not src.exists():
                 raise RuntimeError(f"dataset {ds['name']} not found at {src} (Drive mounted? still syncing?)")
             dst = data_root / ds["name"]
@@ -523,8 +523,8 @@ class Runner:
         resume = self.job.get("resume_from")
         if resume:
             rsrc = Path(resume)
-            if not rsrc.exists() and (self.base / "resume-upload").is_dir():
-                rsrc = self.base / "resume-upload"   # no Drive mount: checkpoints relayed by the laptop
+            if (self.base / "resume-upload").is_dir():
+                rsrc = self.base / "resume-upload"   # checkpoints uploaded by the laptop (relay / no Drive mount)
             if not rsrc.exists():
                 raise RuntimeError(f"resume source {rsrc} not found on Drive")
             restored = 0

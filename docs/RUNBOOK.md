@@ -42,7 +42,16 @@ renewal_day = 0             # day of month units arrive
 
 ## 3. Approvals
 
-Every runtime that consumes compute units needs one of the following, checked in this order:
+**Default: no approvals** (`[approval] mode = "auto"` in `config.toml`). Every runtime, sweep,
+resume, raw `colab new`, dataset share and repository authorisation is approved automatically and
+recorded in the ledger (`rcx` events: `APPROVED automatically`). Repositories are authorised on
+first cloud use as `research`. Paths matching `[policy] employer_path_markers` are refused instead.
+What still stops a run is the budget: account reserve, per-job CU cap, max hours, concurrency and
+optional monthly caps (`[budget]`), all checked against the provider-reported balance. Jobs never
+wait for Drive consent (§4).
+
+Set `mode = "ask"` to restore approvals. Then every runtime that consumes compute units needs one of
+the following, checked in this order:
 1. A **grant**: a pre-approved, bounded batch that you create:
    ```bash
    rcx approve --gpus T4,L4 --max-jobs 5 --max-cu 30 --max-hours 3 --valid-hours 24 --repo ~/path/to/repo
@@ -95,8 +104,9 @@ When you approved the job yourself, it waits up to 10 minutes. Without Drive it 
 and the runtime is released. To run anyway, accept the risk explicitly with `--drive-optional`, or
 use `--no-drive`.
 
-**Unattended (grant-approved) jobs** wait `[autonomy] drive_consent_wait_minutes` (default 2) for
-the optional click, then run without the mount. Durability then comes from the **laptop relay**:
+**Unattended jobs** (mode `auto`, or a grant) never ask: no browser tab and no notification. They
+try the mount silently once, wait `[autonomy] drive_consent_wait_minutes` (default 0), and run
+without it. Durability then comes from the **laptop relay**:
 - rcx uploads the job's registered datasets and, for `rcx resume`, the previous job's checkpoints
   from the primary storage, sha256-verified on the runtime;
 - every `checkpoint_sync_minutes`, the runner bundles new and changed run files. The engine
