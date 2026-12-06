@@ -145,6 +145,9 @@ added in Phase III, one per audited failure:
 | failed Drive mount / consent | `test_drive_consent_is_requested_once_then_mount_retries_silently` (and `test_drive_required_by_default_and_runtime_released`) | TEST |
 | silent restart on resume | `test_resume_without_checkpoints_fails_loudly_instead_of_restarting` | TEST |
 | resume restores checkpoints | `test_resume_restores_checkpoints_and_signals_resume` | TEST |
+| unattended job, no Drive consent | `test_unattended_grant_job_runs_without_drive_consent_and_relays_checkpoints`: grant-approved job runs without the mount; dataset uploaded and staged; checkpoint and output relayed into primary storage with matching sha256; persistence verified; release verified | TEST (fake runtime; not yet live) |
+| agent waiting on a dialog | `test_agents_never_wait_on_a_dialog_but_setup_steps_still_need_the_human` | TEST |
+| folder-tree repo authorisation | `test_folder_tree_authorisation_covers_new_repos_but_not_employer_paths` | TEST |
 | machine-readable output | `test_json_output_is_clean_on_stdout` | TEST |
 | agent with a different `$HOME` (agy2) | `test_token_presence_check_uses_real_home_and_never_reads_the_secret`, `test_rcx_runs_with_the_real_home_but_local_jobs_get_the_agents_home` | TEST + LIVE |
 | dataset integrity at staging | `test_registered_dataset_is_staged_to_the_ssd_and_hash_verified` (a same-size corrupted copy is refused) | TEST |
@@ -330,7 +333,8 @@ Findings from the live runs:
 1. **Drive consent is needed on every new runtime**, not once per account. Google asked on both
    A and B. rcx handled it (notification, URL file, mount retried) and each consent cost about
    1 min of T4 time (≈ 0.02 CU). The log and docs no longer say "one-time". This makes a click
-   per Drive-backed runtime a provider-imposed human step.
+   per Drive-backed runtime a provider-imposed human step for jobs you approve. Grant-approved
+   (unattended) jobs no longer depend on it: they fall back to the laptop relay (RUNBOOK §4).
 2. **The provider balance did not move.** `currentBalance` stayed exactly `600` after ≈ 0.13 CU
    of measured burn, while `consumptionRateHourly` reported 1.32 during both runtimes. Either the
    debit is delayed or batched, or it is rounded to whole units. That is not determinable yet;
@@ -345,7 +349,7 @@ Findings from the live runs:
 
 ```bash
 uv run --no-project --python 3.12 --with pytest --with keyring --with packaging --with google-auth \
-  --with google-auth-oauthlib --with requests pytest -q tests                                # 66 passed
+  --with google-auth-oauthlib --with requests pytest -q tests                                # 69 passed
 cd ~/.research-compute/acceptance && uv run --with pytest pytest -q tests                # 4 passed
 rcx run --target mps --kind debug --experiment acceptance-local -- uv run -q --extra mlx bash acceptance.sh
 uv run python bench.py --devices mps --per-test-s 5 --out ../docs/evidence/bench-local-mps.json

@@ -101,8 +101,9 @@ def no_keychain_no_dialog(monkeypatch):
             raise approval.NotApproved("denied in test")
         return {"method": "test-human"}
 
+    real_human = approval.human
     monkeypatch.setattr(approval, "human", fake_human)
-    yield {"human_calls": calls, "human": fake_human}
+    yield {"human_calls": calls, "human": fake_human, "real_human": real_human}
 
 
 @pytest.fixture

@@ -417,3 +417,64 @@ def test_rcx_runs_with_the_real_home_but_local_jobs_get_the_agents_home(repo, mo
     assert os.environ["HOME"] == str(paths.REAL_HOME) and os.environ["RCX_CALLER_HOME"] == "/tmp/agent-home-x"
     (new,) = set(paths.RUNS.glob("j-*")) - before
     assert (new / "run/r0/outputs/home.txt").read_text().strip() == "/tmp/agent-home-x"
+
+
+def test_unattended_grant_job_runs_without_drive_consent_and_relays_checkpoints(repo, inline, monkeypatch,
+                                                                                 tmp_path):
+    """Fully autonomous: a grant approves the job, nobody grants Drive consent, the job still runs; new run files
+    reach the primary storage through the laptop relay (sha256-verified) and the runtime is released."""
+    from rcx import approval, jobs, ledger, storage
+
+    approval.authorize_repo(str(repo), "research")
+    monkeypatch.setattr(approval, "consume_grant", lambda req: {"method": "grant", "grant": "g-test", "ts": 0})
+    monkeypatch.setenv("FAKE_DRIVE_CONSENT_FILE", str(tmp_path / "never-granted"))
+    shutil.rmtree(Path(os.environ["RCX_VM_CONTENT"]) / "drive", ignore_errors=True)
+    src = tmp_path / "relay-ds"
+    src.mkdir()
+    (src / "x.bin").write_bytes(b"x" * 1000)
+    storage.init("primary")
+    storage.dataset_add(str(src), "relayds")
+    cmd = ("python -c \"import os;d=open(os.environ['RCX_DATA_DIR']+'/relayds/x.bin','rb').read();"
+           "p=os.environ['RCX_CKPT_DIR'];os.makedirs(p,exist_ok=True);open(p+'/ckpt.bin','wb').write(d*3);"
+           "open(os.environ['RCX_OUTPUT_DIR']+'/n.txt','w').write(str(len(d)))\"")
+    jid = jobs.submit([_spec(repo, cmd, datasets=["relayds"])])[0]
+    j = ledger.get_job(jid)
+    assert j["state"] == "succeeded", j["result"]
+    assert j["spec"]["unattended"] and j["result"]["drive_mounted"] is False
+    archive = storage.local_root("primary") / "runs" / "myrepo" / "default" / jid
+    assert (archive / "r0" / "checkpoints" / "ckpt.bin").read_bytes() == b"x" * 3000
+    assert (archive / "r0" / "outputs" / "n.txt").read_text() == "1000"
+    pers = j["result"]["persistence"]
+    assert pers["verified"] is True and pers["method"].startswith("laptop relay"), pers
+    assert j["result"]["release"]["verified"]
+
+
+def test_agents_never_wait_on_a_dialog_but_setup_steps_still_need_the_human(monkeypatch, no_keychain_no_dialog):
+    from rcx import approval
+
+    monkeypatch.setenv("CLAUDECODE", "1")
+    shown = []
+    monkeypatch.setattr(approval, "_dialog", lambda req, t: shown.append(req.action) or (True, "dialog"))
+    monkeypatch.setattr(approval.util, "gui_available", lambda: True)
+    monkeypatch.setattr(approval.util, "notify", lambda *a, **k: None)
+    human = no_keychain_no_dialog["real_human"]
+    with pytest.raises(approval.NotApproved, match="no grant covers"):
+        human(approval.Request("run-job", "primary", "run something"))
+    assert shown == []
+    human(approval.Request("grant", "primary", "create a grant"))
+    assert shown == ["grant"]
+
+
+def test_folder_tree_authorisation_covers_new_repos_but_not_employer_paths(tmp_path, monkeypatch):
+    from rcx import approval, config
+
+    tree = tmp_path / "research"
+    (tree / "proj-a").mkdir(parents=True)
+    (tree / "IndustryWork" / "proj-b").mkdir(parents=True)
+    approval.authorize_repo(str(tree), "research", tree=True)
+    assert approval.repo_status(str(tree / "proj-a"))["classification"] == "research"
+    monkeypatch.setitem(config.load()["policy"], "employer_path_markers", ["/IndustryWork/"])
+    assert approval.repo_status(str(tree / "IndustryWork" / "proj-b")) is None
+    assert approval.repo_status(str(tmp_path / "elsewhere")) is None
+    approval.revoke_repo(str(tree))
+    assert approval.repo_status(str(tree / "proj-a")) is None

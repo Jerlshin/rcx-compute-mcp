@@ -105,9 +105,10 @@ rcx through their shell tool, guided by the skill.
 
 ## Security boundaries
 
-- **Approval before spend.** Every runtime needs a human approval (native macOS dialog or a
-  signed, scoped, expiring grant). Agents can't approve: in a non-interactive agent context with no
-  dialog, the answer is *deny*.
+- **Approval before spend, autonomy inside it.** Every runtime needs a human approval: a native
+  macOS dialog, or a signed, scoped, expiring grant that you create once so agents can work
+  unattended ([RUNBOOK §3a](docs/RUNBOOK.md#3a-fully-autonomous-agents)). Agents are never shown a
+  dialog: outside their grant they get exit 77 at once, and they can't create or widen grants.
 - **Budget.** Before every allocation rcx reads the provider-reported compute-unit balance,
   burn rate and active runtimes, then enforces reserve, per-job, per-hour and concurrency limits.
   It never buys compute units and refuses `colab pay`.
@@ -215,8 +216,10 @@ needs no secrets and can't allocate compute.
 ## Known limitations
 
 - macOS only (login Keychain, `osascript` dialogs, Drive for desktop paths).
-- Google asks for Drive consent in the browser on every new Colab runtime that mounts Drive; rcx
-  opens the URL and waits up to 10 minutes.
+- Google asks for Drive consent in the browser on every new Colab runtime that mounts Drive. Jobs
+  you approve wait up to 10 minutes for it. Grant-approved (unattended) jobs wait 2 minutes, then
+  run without the mount and stay durable through the laptop relay, which needs the laptop awake.
+  The relay was tested against the fake runtime only; it has not yet run on a live Colab runtime.
 - Colab reports the compute-unit balance only as an integer. Sub-unit costs are measured from the
   burn rate and wall time, not from the balance.
 - The monthly allocation and renewal date are not exposed by Google; you declare them in config.

@@ -51,14 +51,37 @@ Every runtime that consumes compute units needs one of the following, checked in
    ```
    Creating a grant opens the approval dialog itself. Grants are HMAC-signed with a key kept in your
    Keychain, so editing `state/grants.json` invalidates them.
-2. A **macOS dialog** (Approve / Deny). It times out after 5 minutes and counts as denied.
+2. A **macOS dialog** (Approve / Deny) when **you** run rcx. It times out after 5 minutes and
+   counts as denied.
 3. A **terminal prompt**, only when there is no GUI and the caller isn't an agent.
 
-There is no environment variable or flag that approves automatically. Exit code **77** means not approved.
+**Agents never get a dialog.** A request from Claude Code, Codex or Antigravity that no grant
+covers is denied at once (exit **77**) and you get a notification, so an agent never stalls
+waiting for a click. Set `[autonomy] agent_dialogs = true` in `config.toml` to have agents' requests
+open the dialog instead. Creating a grant and authorising repositories always need your own click,
+including when an agent starts the command. There is no environment variable or flag that approves
+automatically.
 
 **Repo authorisation**, once per repository: `rcx repo authorize PATH --classification
-research|personal|open-source`. `corporate` and `confidential` are refused. `rcx repo list` lists
-authorised repos and `rcx repo revoke PATH` removes one.
+research|personal|open-source`, or once for a whole folder: `rcx repo authorize ~/research --tree`
+(every repository below it, including ones created later; paths matching
+`[policy] employer_path_markers` are excluded and still need their own authorisation).
+`corporate` and `confidential` are refused. `rcx repo list` lists authorisations and
+`rcx repo revoke PATH [--tree]` removes one.
+
+### 3a. Fully autonomous agents
+
+Do this once, in your own terminal; agents then train, evaluate and iterate without asking:
+```bash
+rcx repo authorize ~/research --tree --classification research
+rcx approve --accounts primary --gpus T4,L4,A100 --max-jobs 40 --max-cu 120 --max-hours 6 \
+            --valid-hours 336 --repo ~/research --note "autonomous research"
+```
+The grant is the agents' spending limit. Every job, sweep, resume and raw `colab new` draws
+estimated CU and a job from it. The account reserve, per-job cap, concurrency limit, release
+verification and "no account switching" all still apply. A batch spanning both accounts always
+needs you. Check headroom with `rcx grants`, stop everything with `rcx grants --revoke ID`.
+Drive consent no longer blocks unattended jobs (§4).
 
 ## 4. Drive on the runtime
 
@@ -68,9 +91,24 @@ notification with the exact command:
 ```bash
 RCX_ACCOUNT=primary colab drivemount -s <session>
 ```
-The job waits up to 10 minutes. Without Drive it is **not started** and the runtime is released.
-To run anyway, accept the risk explicitly with `--drive-optional`, or use `--no-drive`. Outputs
-are then fetched only at the end.
+When you approved the job yourself, it waits up to 10 minutes. Without Drive it is **not started**
+and the runtime is released. To run anyway, accept the risk explicitly with `--drive-optional`, or
+use `--no-drive`.
+
+**Unattended (grant-approved) jobs** wait `[autonomy] drive_consent_wait_minutes` (default 2) for
+the optional click, then run without the mount. Durability then comes from the **laptop relay**:
+- rcx uploads the job's registered datasets and, for `rcx resume`, the previous job's checkpoints
+  from the primary storage, sha256-verified on the runtime;
+- every `checkpoint_sync_minutes`, the runner bundles new and changed run files. The engine
+  downloads each bundle, verifies the bundle and every file's sha256, archives the files into
+  `My Drive/ResearchCompute/runs/<repo>/<experiment>/<job>/` and acknowledges, so the runtime frees
+  the space;
+- after the run, persistence is verified against the runtime's `files.json`
+  (`persistence.method = laptop relay`).
+
+If the runtime is lost, everything up to the last relay cycle is safe and `rcx resume` restarts
+from it. The relay needs the laptop awake (the engine runs under `caffeinate`). Set
+`[autonomy] unattended_drive = "wait"` to make unattended jobs require Drive like attended ones.
 
 ## 5. Secondary account dataset access (automatic, least privilege)
 

@@ -142,6 +142,16 @@ def _tty(req: Request) -> tuple[bool, str]:
 def human(req: Request) -> dict:
     """Ask a human. Raises NotApproved when no human approves."""
     timeout = int(config.load()["approval"].get("dialog_timeout_s", 300))
+    agent = agent_context()
+    # Setting up autonomy (grants, repository authorisation) always needs the human's own click.
+    if agent and req.action not in ("grant", "repo-authorize") \
+            and not (config.load().get("autonomy") or {}).get("agent_dialogs", False):
+        how = (f"no grant covers this request from an agent ({agent}); not asking, so the agent never waits on "
+               "a dialog. Extend autonomy with `rcx approve ...` in your own terminal")
+        util.notify("rcx: agent request outside its grant", req.summary.splitlines()[0][:150])
+        ledger.event("approval", f"{req.action} DENIED via {how}", account=req.account, data=asdict(req),
+                     level="warn")
+        raise NotApproved(how)
     if util.gui_available():
         util.eprint(f"rcx: waiting up to {timeout}s for approval in a macOS dialog...")
         ok, how = _dialog(req, timeout)
@@ -269,30 +279,41 @@ def _load_repos() -> dict[str, dict]:
     return util.read_json(paths.REPOS, default={}) or {}
 
 
+def _employer_path(path: str) -> bool:
+    markers = config.load().get("policy", {}).get("employer_path_markers", [])
+    return any(m and m.lower() in path.lower() for m in markers)
+
+
 def repo_status(repo: str) -> dict | None:
-    rec = _load_repos().get(str(Path(repo).resolve()))
-    if rec and verify_sig(rec) and not rec.get("revoked"):
-        return rec
+    """The repository's own authorisation, or that of an authorised folder tree containing it."""
+    repos = _load_repos()
+    rp = Path(repo).resolve()
+    for cand in (rp, *rp.parents):
+        rec = repos.get(str(cand))
+        if rec and verify_sig(rec) and not rec.get("revoked") and (cand == rp or rec.get("tree")):
+            if cand != rp and _employer_path(str(rp)):
+                return None   # employer-looking repos below a tree still need their own decision
+            return rec
     return None
 
 
-def authorize_repo(repo: str, classification: str, note: str = "") -> dict:
+def authorize_repo(repo: str, classification: str, note: str = "", *, tree: bool = False) -> dict:
     rp = str(Path(repo).resolve())
     if classification not in ("personal", "research", "open-source"):
         raise SystemExit("rcx: only personal / research / open-source repos can be authorised for "
                          "cloud execution. Corporate, employer-owned or confidential code needs a "
                          "decision outside this tool.")
     warn = ""
-    markers = config.load().get("policy", {}).get("employer_path_markers", [])
-    if any(m and m.lower() in rp.lower() for m in markers):
+    if _employer_path(rp):
         warn = "\nWARNING: this path looks like INDUSTRY / employer work. Approve only if you own it."
-    summary = (f"Authorise repository for cloud (Colab) execution:\n  {rp}\n"
+    what = ("EVERY repository in this folder tree (present and future)" if tree else "repository")
+    summary = (f"Authorise {what} for cloud (Colab) execution:\n  {rp}\n"
                f"  classification: {classification}{warn}\n"
-               "Source snapshots of this repo (secrets, data and caches excluded) may then be "
-               "uploaded to Colab runtimes you approve.")
+               "Source snapshots (secrets, data and caches excluded) may then be uploaded to Colab "
+               "runtimes you approve or pre-approve with a grant.")
     human(Request("repo-authorize", config.primary_account(), summary, repo=rp))
     rec = {"path": rp, "classification": classification, "authorized": time.time(),
-           "note": note, "revoked": False}
+           "note": note, "revoked": False, "tree": bool(tree)}
     rec["sig"] = sign(rec)
     with _locked(paths.REPOS):
         repos = _load_repos()

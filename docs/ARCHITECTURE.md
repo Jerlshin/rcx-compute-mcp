@@ -24,7 +24,7 @@
 | `rcx_keyring` | keyring backend. It namespaces the CLI's Keychain entry per account and **fails closed** when no valid profile is set. |
 | `accounts.py` | auth manager. Sign-in runs in a TTY only and the identity is verified against the configured email. On a mismatch it signs out that profile only. It also reads the Drive quota. |
 | `guard.py` | the `colab` on PATH. Runtime-creating commands (`new`, `run`, `ssh` without a session) need a verified account, a budget check and an approval. `pay`, `--auth adc`, `-c` and `update --install` are refused. Everything else passes straight through. |
-| `approval.py` | approvals (in priority order): (1) a signed, scoped, expiring grant, (2) a macOS dialog, (3) a TTY prompt, which is used only when there is no GUI and the process isn't an agent. Otherwise the request is **denied** (exit 77). Also handles repo authorisation. |
+| `approval.py` | approvals (in priority order): (1) a signed, scoped, expiring grant, (2) a macOS dialog, (3) a TTY prompt, which is used only when there is no GUI and the process isn't an agent. Agents never get (2) or (3): outside a grant they are **denied** at once (exit 77) and you are notified (`[autonomy] agent_dialogs` restores the dialog). Creating grants and authorising repos always need your click. Also handles repo authorisation, per repository or per folder tree. |
 | `budget.py` | the provider-reported balance, burn rate and active runtimes (`colab usage`, read fresh for every decision). Local estimates are kept clearly labelled. Rate per accelerator comes from the observed burn-rate delta, falling back to a seed marked *unverified*. Checks: reserve, per-job cap, max hours, concurrency, optional monthly cap. |
 | `router.py` | routing: local vs Colab, cheapest accelerator that fits the VRAM estimate, CUDA-only library detection, MLX. |
 | `snapshot.py` | repo snapshot. Modes: committed (`git archive`), worktree, or explicit includes. Exclusion categories: secret-file, env/cache, data/weights, repo policy (`.rcxignore`, `.rcx.toml`), size. A content scan **blocks** on credentials. Output is a deterministic tar plus a manifest with sha256 and provenance (commit, dirty-diff hash, sanitized remote). |
@@ -98,7 +98,11 @@ Other agents' credentials (Antigravity's `~/.gemini`, Claude Code and Codex conf
    before). If max_hours × the real rate exceeds the job budget, it releases the runtime right away (`aborted`).
 3. **Upload.** The snapshot is split into 24 MB parts, plus `job.json`, `runner.py` and an
    optional secrets file that is deleted on the VM after it is read.
-4. **Drive.** `colab drivemount` runs non-interactively. If Google needs consent, the consent
+4. **Drive.** (Unattended grant-approved jobs: if nobody gives consent within
+   `[autonomy] drive_consent_wait_minutes`, the job runs without the mount. The engine uploads
+   datasets and resume checkpoints itself (`push_without_drive`), and every
+   `checkpoint_sync_minutes` it pulls the runner's relay bundles, verifies their sha256, archives
+   them into the primary storage and acknowledges them (`pull_relay`).) `colab drivemount` runs non-interactively. If Google needs consent, the consent
    URL goes to a notification and to `runs/<job>/drive_consent_url.txt` (0600). The browser opens
    once; the mount is retried for 10 min. If Drive is required and never mounts, the runtime is
    released. Primary Drive jobs are refused up front while Drive for desktop isn't syncing.

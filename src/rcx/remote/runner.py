@@ -243,6 +243,66 @@ class Runner:
         period = float(self.job.get("sync_minutes", 10)) * 60
         while not self.done.wait(period):
             self.sync_to_drive(final=False)
+            self.relay(final=False)
+
+    # ------------------------------------------------------- laptop relay ----
+    def relay(self, final: bool) -> None:
+        """Without a Drive mount, durability comes from the laptop: package every run file that changed since
+        the last bundle into relay/<seq> (split into parts, sha256 per file and per bundle). The engine
+        downloads, verifies and archives each bundle into the primary storage, then writes relay/ack; bundles
+        up to the acknowledged one are deleted here."""
+        if self.drive_ready() or not self.job.get("relay"):
+            return
+        rdir = self.base / "relay"
+        try:
+            rdir.mkdir(exist_ok=True)
+            idx_p = rdir / "index.json"
+            idx = json.loads(idx_p.read_text()) if idx_p.exists() else {"seq": 0, "bundles": [], "sent": {}}
+            ack = int((rdir / "ack").read_text().strip() or 0) if (rdir / "ack").exists() else 0
+            for b in [b for b in idx["bundles"] if b["seq"] <= ack]:
+                for part in b["parts"]:
+                    (rdir / part).unlink(missing_ok=True)
+            idx["bundles"] = [b for b in idx["bundles"] if b["seq"] > ack]
+            changed = []
+            for path in sorted(self.run_root.rglob("*")):
+                if not path.is_file() or path.name.endswith(".rcx-partial"):
+                    continue
+                st = path.stat()
+                if not final and _now() - st.st_mtime < 60:
+                    continue  # probably still being written
+                rel = str(path.relative_to(self.run_root))
+                sig = [st.st_size, int(st.st_mtime)]
+                if idx["sent"].get(rel) != sig:
+                    changed.append((path, rel, sig))
+            if changed:
+                seq = idx["seq"] + 1
+                tar = rdir / f"relay-{seq:05d}.tar"
+                files = {}
+                with tarfile.open(tar, "w") as tf:
+                    for path, rel, _ in changed:
+                        files[rel] = _sha256(path)
+                        tf.add(path, arcname=rel)
+                part = int(float(self.job.get("part_mb", 48)) * 1e6)
+                h, names, n = hashlib.sha256(), [], 0
+                with open(tar, "rb") as f:
+                    for i, chunk in enumerate(iter(lambda: f.read(part), b"")):
+                        name = f"relay-{seq:05d}.tar.{i:03d}"
+                        (rdir / name).write_bytes(chunk)
+                        h.update(chunk)
+                        n += len(chunk)
+                        names.append(name)
+                tar.unlink()
+                idx["bundles"].append({"seq": seq, "parts": names, "sha256": h.hexdigest(), "bytes": n,
+                                       "files": files})
+                idx["seq"] = seq
+                for _, rel, sig in changed:
+                    idx["sent"][rel] = sig
+                self.log(f"relay bundle {seq}: {len(changed)} file(s), {n / 1e6:.1f} MB for the laptop")
+            tmp = idx_p.with_name("index.json.tmp")
+            tmp.write_text(json.dumps(idx))
+            os.replace(tmp, idx_p)
+        except Exception as e:
+            self.log(f"relay error (job continues): {e}")
 
     def terminate(self, reason: str, detail: str) -> None:
         with self.lock:
@@ -408,6 +468,9 @@ class Runner:
         data_root = Path(self.job.get("data_root", "/content/rcx-data"))
         for ds in self.job.get("datasets", []):
             src = Path(ds["drive_path"])
+            uploaded = self.base / "data-upload" / ds["name"]
+            if not src.exists() and uploaded.is_dir():
+                src = uploaded   # no Drive mount: the laptop uploaded the registered files
             if not src.exists():
                 raise RuntimeError(f"dataset {ds['name']} not found at {src} (Drive mounted? still syncing?)")
             dst = data_root / ds["name"]
@@ -460,6 +523,8 @@ class Runner:
         resume = self.job.get("resume_from")
         if resume:
             rsrc = Path(resume)
+            if not rsrc.exists() and (self.base / "resume-upload").is_dir():
+                rsrc = self.base / "resume-upload"   # no Drive mount: checkpoints relayed by the laptop
             if not rsrc.exists():
                 raise RuntimeError(f"resume source {rsrc} not found on Drive")
             restored = 0
@@ -559,7 +624,7 @@ class Runner:
         art = self.base / "artifacts"
         art.mkdir(exist_ok=True)
         max_mb = float(self.job.get("max_fetch_mb", 200))
-        fetch_ckpt = bool(self.job.get("fetch_checkpoints"))
+        fetch_ckpt = bool(self.job.get("fetch_checkpoints")) or not self.drive_ready()
         skipped, total = [], 0
         tar_path = art / "artifacts.tar.gz"
         with tarfile.open(tar_path, "w:gz") as tf:
@@ -621,6 +686,7 @@ class Runner:
                 self.sync_to_drive(final=True)
                 self.integrity()
                 self.sync_to_drive(final=True)
+                self.relay(final=True)
                 self.package()
             except Exception as e:
                 self.event(f"finalize error: {e}")

@@ -13,11 +13,13 @@ experiments: it adds snapshots, budgets, monitoring, recovery and artifact retri
 ## Hard rules (the tool enforces most of them; never try to bypass them)
 1. **Keep cheap work local.** Tests, debugging, linting and small experiments run locally
    (`--kind test|debug|smoke` always stays local). Only go to Colab when the workload needs it.
-2. **Compute costs the user's compute units.** Before any cloud run, run `rcx plan ...` and show
-   the user the route, accelerator, max hours and worst-case CU. Provisioning opens a **macOS
-   approval dialog for the human**, unless a pre-approved batch (`rcx approve`, created by the
-   human) covers it. If you get exit code 77 (`NOT APPROVED`), stop and tell the user. Never
-   retry in a loop, never try to click the dialog yourself, and never edit `~/.research-compute/state/*`.
+2. **Compute costs the user's compute units; the user's grant is your budget.** Work autonomously
+   inside an active grant (see *Autonomous mode*): plan with `rcx plan`, then `rcx run` without
+   asking. rcx never shows an agent a dialog: a request outside every grant fails at once with exit
+   code 77 (`NOT APPROVED`) and the user is notified. On 77, change the request to fit the grant
+   (`rcx grants --json` shows what is left: GPUs, hours per job, jobs, CU, expiry) or continue
+   locally, and report it. Never retry the same request in a loop, never create or widen grants
+   yourself, and never edit `~/.research-compute/state/*`.
 3. **Accounts:** `primary` is the default. Use `rcx ... --account secondary` (raw CLI:
    `RCX_ACCOUNT=secondary colab ...`) **only when the user explicitly asks** for it. `rcx` refuses
    cloud jobs that only have `RCX_ACCOUNT=secondary` set: it needs the explicit flag. Never switch accounts because the primary ran
@@ -28,8 +30,9 @@ experiments: it adds snapshots, budgets, monitoring, recovery and artifact retri
    isn't signed in, ask the user to run `rcx auth login <account>` in their own terminal.
 5. **Data safety:** uploads are repo snapshots. Secrets, `.env*`, keys, venvs, caches, datasets
    and weights are excluded, and a snapshot containing a credential is **blocked**. A repo must be
-   authorised once (`rcx repo authorize <path> --classification research|personal|open-source`;
-   the human confirms in a dialog). Never authorise employer/corporate/confidential repos. Never
+   authorised once by the user, alone or as part of a folder tree (`rcx repo authorize ~/research
+   --tree`), which then covers every repository you create there. Never authorise repositories
+   yourself, and never move employer/corporate/confidential code into an authorised tree. Never
    use `--secret-env` unless the user asks (it passes a local env var to the VM in memory).
 6. **Local source stays authoritative:** results land in `~/.research-compute/runs/<job>/outputs/`
    and in the primary Google Drive. Never copy remote changes over repo files automatically.
@@ -47,13 +50,29 @@ rcx status JOB | rcx logs JOB -n 80 | rcx wait JOB --timeout 540   # wait return
 rcx stop JOB            # graceful: SIGTERM, final checkpoint sync, fetch, release (--now = immediate)
 rcx resume JOB          # new job, same snapshot, restores checkpoints from Drive
 ```
-What the human may have to do, and what you tell them (then wait; do not work around it):
-- **Approval dialog** (or exit 77): ask them to approve, or to create a batch with `rcx approve`.
-- **Drive consent** on every new Colab runtime (Google asks per runtime, not once per account):
-  rcx sends a notification "approve Drive access as <email>", the official CLI opens the page in
-  the default browser, and the URL is written to `~/.research-compute/runs/<job>/drive_consent_url.txt`.
-  The job waits up to 10 min and retries; each consent costs about a minute of runtime. Tell the
-  user right away so the runtime doesn't sit idle.
+## Autonomous mode (no human in the loop)
+The user sets it up once, in their own terminal; afterwards you train, evaluate and iterate alone:
+```bash
+rcx repo authorize ~/research --tree --classification research    # every repo under that folder
+rcx approve --accounts primary --gpus T4,L4,A100 --max-jobs 40 --max-cu 120 --max-hours 6 \
+            --valid-hours 336 --repo ~/research --note "autonomous research"
+```
+Inside that grant every `rcx run`/`rcx sweep`/`rcx resume` and raw `colab new` proceeds without a
+prompt. Each one draws on the grant's jobs and estimated CU; the account reserve, per-job cap,
+concurrency limit and release checks still apply. A batch that spans **both** accounts always
+needs the human, by design. Plan before you spend: `rcx grants --json` (headroom), `rcx usage`,
+`rcx plan --json`. Prefer the smallest GPU that fits, short `--max-hours`, checkpoints and
+`rcx resume` over long single runs, and local runs for anything small.
+**Drive consent:** Google asks for it on every new Colab runtime. A grant-approved job waits about
+2 min for that optional click, then runs without the Drive mount. rcx then uploads the datasets and
+resume checkpoints itself, and pulls new checkpoints and outputs to the primary storage every
+`checkpoint_sync_minutes`, verifying their sha256 (job log: `relay bundle N ... verified and
+archived`). Nothing is needed from you or the user. If the runtime is lost, the newest relayed
+checkpoint is what `rcx resume` restarts from.
+
+What the human may still have to do (tell them, then continue with other work):
+- **Exit 77** (no grant covers the request): fit the request into the grant, or tell the user it
+  needs a wider grant. Never try to approve it yourself.
 - **Secondary + `--data`**: rcx shares exactly that dataset version read-only with the secondary and
   creates its shortcut, through the Drive API, after the job's approval and before any GPU. It
   needs the one-time `rcx drive setup ACCOUNT --client-json FILE` / `rcx drive login ACCOUNT` per account

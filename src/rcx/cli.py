@@ -452,9 +452,20 @@ def cmd_repo(args) -> int:
                 for r in approval.list_repos()]
         print(util.table(rows, ["repository", "class", "authorised", "status"]))
         return 0
+    if args.action == "revoke" and args.tree:
+        root = Path(args.path or os.getcwd()).expanduser().resolve()
+        print("revoked" if approval.revoke_repo(str(root)) else "was not authorised")
+        return 0
+    if args.action == "authorize" and args.tree:
+        root = Path(args.path or os.getcwd()).expanduser().resolve()
+        if not root.is_dir():
+            raise SystemExit(f"rcx: {root} is not a directory")
+        approval.authorize_repo(str(root), args.classification, args.note, tree=True)
+        print(f"authorised every repository under {root} ({args.classification})")
+        return 0
     root = snapshot.repo_root(args.path or os.getcwd())
     if not root:
-        raise SystemExit("rcx: not a git repository")
+        raise SystemExit("rcx: not a git repository (use --tree to authorise a folder of repositories)")
     if args.action == "authorize":
         approval.authorize_repo(str(root), args.classification, args.note)
         print(f"authorised {root} ({args.classification})")
@@ -749,6 +760,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--classification", default="research", choices=["personal", "research", "open-source",
                                                                       "corporate", "confidential"])
     s.add_argument("--note", default="")
+    s.add_argument("--tree", action="store_true", help="authorise (or revoke) every repository under a folder, "
+                                                        "e.g. ~/research, so agents can work in new repos there")
     s.set_defaults(func=cmd_repo)
 
     s = sub.add_parser("snapshot", help="show exactly what would be uploaded")
