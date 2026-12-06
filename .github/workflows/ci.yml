@@ -1,0 +1,54 @@
+# Non-compute CI: unit/integration tests against fakes, lint, privacy check, secret scan.
+# It needs no secrets, never signs in to Google and cannot allocate a Colab runtime
+# (the test suite replaces the Colab CLI with tests/fake_colab.py and the Drive API with tests/fake_drive.py).
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    runs-on: macos-latest          # rcx targets macOS (Keychain paths, osascript); tests use fakes only
+    timeout-minutes: 20
+    env:
+      RCX_NO_GUI: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install locked dependencies
+        run: |
+          uv venv --python 3.12 venv
+          uv pip sync --python venv/bin/python requirements.lock
+          uv pip install --python venv/bin/python "pytest>=8"
+      - name: Test suite
+        run: venv/bin/python -m pytest -q -p no:cacheprovider tests
+  lint-and-privacy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Lint (syntax errors, undefined names, unused imports)
+        run: uvx ruff@0.9.10 check --select E9,F --target-version py312 src tests scripts examples
+      - name: Privacy check (e-mails, home paths, OAuth client IDs/secrets, tokens)
+        run: python3 scripts/privacy_check.py
+      - name: Shell syntax
+        run: for f in install.sh bin/rcx bin/colab; do sh -n "$f"; done
+  secret-scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read          # gitleaks-action lists a pull request's commits
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

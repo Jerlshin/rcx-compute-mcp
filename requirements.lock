@@ -1,0 +1,159 @@
+# Exact versions rcx is tested with (Python 3.12). Regenerate: uv pip compile requirements.in -o requirements.lock --python-version 3.12
+annotated-doc==0.0.7
+    # via typer
+annotated-types==0.8.0
+    # via pydantic
+attrs==26.1.0
+    # via
+    #   jsonschema
+    #   referencing
+certifi==2026.11.20
+    # via requests
+cffi==2.1.1
+    # via cryptography
+charset-normalizer==3.5.3
+    # via requests
+click==8.5.1
+    # via google-colab-cli
+cryptography==51.0.1
+    # via google-auth
+fastjsonschema==2.22.3
+    # via nbformat
+filelock==4.3.3
+    # via google-colab-cli
+google-auth==2.63.3
+    # via
+    #   -r requirements.in
+    #   google-auth-oauthlib
+    #   google-colab-cli
+google-auth-oauthlib==1.5.0
+    # via
+    #   -r requirements.in
+    #   google-colab-cli
+google-colab-cli==0.8.1
+    # via -r requirements.in
+html2text==2025.4.15
+    # via google-colab-cli
+idna==3.21
+    # via requests
+jaraco-classes==3.4.0
+    # via keyring
+jaraco-context==6.1.2
+    # via keyring
+jaraco-functools==4.6.0
+    # via keyring
+jsonschema==4.26.0
+    # via nbformat
+jsonschema-specifications==2025.9.1
+    # via jsonschema
+jupyter-client==8.10.0
+    # via jupyter-kernel-client
+jupyter-core==5.9.1
+    # via
+    #   jupyter-client
+    #   jupyter-kernel-client
+    #   nbformat
+jupyter-kernel-client==0.9.0
+    # via google-colab-cli
+jupyter-mimetypes==0.2.0
+    # via jupyter-kernel-client
+keyring==25.7.0
+    # via
+    #   -r requirements.in
+    #   google-colab-cli
+markdown-it-py==4.3.0
+    # via rich
+mdurl==0.1.2
+    # via markdown-it-py
+more-itertools==11.2.1
+    # via
+    #   jaraco-classes
+    #   jaraco-functools
+nbformat==5.11.1
+    # via google-colab-cli
+oauthlib==4.0.1
+    # via requests-oauthlib
+packaging==26.4
+    # via
+    #   -r requirements.in
+    #   google-colab-cli
+platformdirs==4.14.9
+    # via jupyter-core
+prompt-toolkit==3.0.53
+    # via google-colab-cli
+pyarrow==26.0.1
+    # via jupyter-mimetypes
+pyasn1==0.6.5
+    # via pyasn1-modules
+pyasn1-modules==0.4.2
+    # via google-auth
+pycparser==3.12
+    # via cffi
+pydantic==2.14.4
+    # via
+    #   google-colab-cli
+    #   typer
+pydantic-core==2.50.5
+    # via pydantic
+pygments==2.21.0
+    # via
+    #   google-colab-cli
+    #   rich
+python-dateutil==4.0.0
+    # via jupyter-client
+pyzmq==27.3.0
+    # via jupyter-client
+referencing==0.37.0
+    # via
+    #   jsonschema
+    #   jsonschema-specifications
+requests==2.34.2
+    # via
+    #   -r requirements.in
+    #   google-colab-cli
+    #   jupyter-kernel-client
+    #   requests-oauthlib
+requests-oauthlib==2.0.0
+    # via google-auth-oauthlib
+rich==15.0.0
+    # via
+    #   google-colab-cli
+    #   typer
+rpds-py==2026.9.1
+    # via
+    #   jsonschema
+    #   referencing
+shellingham==1.5.4
+    # via typer
+tornado==6.6.2
+    # via jupyter-client
+traitlets==5.16.1
+    # via
+    #   jupyter-client
+    #   jupyter-core
+    #   jupyter-kernel-client
+    #   nbformat
+typer==0.29.3
+    # via google-colab-cli
+typing-extensions==4.16.0
+    # via
+    #   google-colab-cli
+    #   jupyter-client
+    #   jupyter-kernel-client
+    #   jupyter-mimetypes
+    #   pydantic
+    #   pydantic-core
+    #   referencing
+    #   typing-inspection
+typing-inspection==0.4.5
+    # via pydantic
+tzdata==2026.6
+    # via python-dateutil
+urllib3==2.8.0
+    # via requests
+wcwidth==0.9.6
+    # via prompt-toolkit
+websocket-client==1.9.2
+    # via
+    #   google-colab-cli
+    #   jupyter-kernel-client

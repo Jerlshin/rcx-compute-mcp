@@ -1,0 +1,11 @@
+#!/bin/sh
+# Official Google Colab CLI behind the research-compute guard (per-account isolation + approvals).
+# Select the account with RCX_ACCOUNT=primary|secondary (default: primary).
+# Resolves its own location (also through ~/.local/bin symlinks), so the install root is portable.
+self=$0
+while [ -L "$self" ]; do
+  t=$(readlink "$self")
+  case $t in /*) self=$t ;; *) self=$(dirname "$self")/$t ;; esac
+done
+root=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd -P)
+exec "$root/venv/bin/python" -I -m rcx.guard "$@"

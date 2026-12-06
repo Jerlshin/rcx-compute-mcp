@@ -1,0 +1,12 @@
+2026-12-05 21:05:26 Drive run directory: /content/drive/MyDrive/ResearchCompute/runs/acceptance/rcx-acceptance/j-20261205-220215-3442d1
+2026-12-05 21:05:26 snapshot f02ff1c0b9e6 extracted
+2026-12-05 21:05:33 env-mode colab: kept 37 CUDA framework pin(s) and 10 compatible preinstalled package(s) at Colab's versions; installing 5 (use --env-mode locked for exact pins)
+2026-12-05 21:05:33 installing dependencies
+2026-12-05 21:05:34 staging dataset rcx-acc-synth -> /content/rcx-data/rcx-acc-synth (local SSD)
+2026-12-05 21:05:38 dataset rcx-acc-synth: 1 file(s) verified (sha256)
+2026-12-05 21:05:38 dataset rcx-acc-synth staged in 4s
+2026-12-05 21:05:41 restored 3 checkpoint file(s) from /content/drive/MyDrive/ResearchCompute/runs/acceptance/rcx-acceptance/j-20261205-215800-981cf6
+2026-12-05 21:05:41 run r0: bash acceptance.sh
+2026-12-05 21:05:56 run r0 succeeded (exit 0)
+2026-12-05 21:05:56 synced 8 file(s) to Drive
+2026-12-05 21:05:56 integrity: 8 file(s) hashed; Drive copies verified 8, missing 0, mismatched 0

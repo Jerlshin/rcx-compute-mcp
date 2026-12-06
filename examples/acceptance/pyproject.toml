@@ -1,0 +1,9 @@
+[project]
+name = "rcx-acceptance"
+version = "1.0.0"
+description = "Minimal CUDA/MPS/MLX acceptance and benchmark workload for research-compute (rcx)"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26", "torch>=2.4"]
+
+[project.optional-dependencies]
+mlx = ["mlx>=0.20"]

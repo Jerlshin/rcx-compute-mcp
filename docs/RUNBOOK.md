@@ -1,0 +1,237 @@
+# Runbook
+
+## 1. Sign in (human only)
+
+```bash
+rcx auth login primary        # opens a URL; sign in as <primary-account>, paste the code back
+rcx auth login secondary      # same, as <secondary-account>
+rcx auth status               # verified email per account + provider-reported balance / burn rate / runtimes
+```
+- Run this in your own terminal. Login refuses to run without a TTY, so agents cannot start it.
+- Pick the right Google account on the consent page. If the email doesn't match the config, `rcx`
+  signs out **that profile only** and exits with code 3.
+- Each account's token goes to its own Keychain item
+  (`research-compute/colab/<account>/google-colab-cli`). Antigravity's sign-ins (`~/.gemini`,
+  `~/.agy2`) are separate and are neither read nor changed. Signing in to Antigravity does **not**
+  sign the Colab CLI in.
+- To sign in again later: `rcx auth login primary --force`. To sign out: `rcx auth logout secondary`.
+
+## 2. Verify allocation, renewal and quotas
+
+| what | how | label |
+|---|---|---|
+| balance, current burn rate, active runtimes | `rcx usage --live`, `rcx auth status` | provider-reported |
+| per-accelerator burn rate | measured automatically at each provisioning (`rcx gpus`) | observed |
+| real GPU model and VRAM | recorded from `nvidia-smi` on each job (`rcx gpus`, `rcx status JOB`) | observed |
+| GPU availability | recorded at each allocation attempt (`rcx gpus`) | observed, not a promise |
+| monthly allocation, deposit day | the Google One / Colab pages in a browser → `config.toml` | **declared** |
+| deposits | inferred from upward balance jumps in the ledger (`rcx budget`) | inferred |
+| Drive storage quota | `rcx storage quota` (Drive API `about`) | provider-reported |
+
+The CLI has no API for the plan's monthly allocation or renewal date. Check them while signed in
+to each account:
+- https://colab.research.google.com/signup ("Colab Paid Services Pricing" / your subscription);
+- https://one.google.com.
+
+Then record them:
+```toml
+[accounts.primary]
+monthly_allocation_cu = 0   # replace with the real number
+renewal_day = 0             # day of month units arrive
+```
+
+## 3. Approvals
+
+Every runtime that consumes compute units needs one of the following, checked in this order:
+1. A **grant**: a pre-approved, bounded batch that you create:
+   ```bash
+   rcx approve --gpus T4,L4 --max-jobs 5 --max-cu 30 --max-hours 3 --valid-hours 24 --repo ~/path/to/repo
+   rcx grants                    # list (shows signature validity, remaining jobs and CU)
+   rcx grants --revoke GRANT_ID
+   ```
+   Creating a grant opens the approval dialog itself. Grants are HMAC-signed with a key kept in your
+   Keychain, so editing `state/grants.json` invalidates them.
+2. A **macOS dialog** (Approve / Deny). It times out after 5 minutes and counts as denied.
+3. A **terminal prompt**, only when there is no GUI and the caller isn't an agent.
+
+There is no environment variable or flag that approves automatically. Exit code **77** means not approved.
+
+**Repo authorisation**, once per repository: `rcx repo authorize PATH --classification
+research|personal|open-source`. `corporate` and `confidential` are refused. `rcx repo list` lists
+authorised repos and `rcx repo revoke PATH` removes one.
+
+## 4. Drive on the runtime
+
+Each job mounts the account's Drive on the VM (`colab drivemount`) so checkpoints and outputs
+survive the runtime. If Google asks for consent, the job cannot mount Drive without you. You get a
+notification with the exact command:
+```bash
+RCX_ACCOUNT=primary colab drivemount -s <session>
+```
+The job waits up to 10 minutes. Without Drive it is **not started** and the runtime is released.
+To run anyway, accept the risk explicitly with `--drive-optional`, or use `--no-drive`. Outputs
+are then fetched only at the end.
+
+## 5. Secondary account dataset access (automatic, least privilege)
+
+rcx shares datasets with the secondary itself, through the official Google Drive API. The
+secondary never gets the primary's credentials or its whole Drive. It gets **read-only access to
+exactly the dataset versions a job uses**, and only after you approve that job (the dialog names
+each share).
+
+### One-time setup (per account: about 2 minutes, then one consent)
+
+The Drive API needs an OAuth client that belongs to you. The Colab CLI's token can't be used:
+it belongs to Google's Colab client, and Google refuses Drive API calls from it without a quota
+project. rcx therefore uses **one Google Auth Platform "Personal mode" project per account**. A
+Personal-mode client can only be authorised by the account that created it, so the accounts stay
+separate by construction. It needs no branding, verification or publishing, has no 7-day token
+expiry, and costs nothing (no billing account, only the free Drive API).
+
+For each account (primary first), signed in as that account:
+1. https://console.cloud.google.com/auth/overview/personal?authuser=ACCOUNT_EMAIL →
+   **Create a new project** (e.g. `rcx-drive-primary`).
+2. Application type **Desktop app** (the "AI-powered agent" option is not needed) → accept the
+   terms → **Continue** → **Download JSON**. The secret is shown only once.
+3. https://console.cloud.google.com/apis/library/drive.googleapis.com?authuser=ACCOUNT_EMAIL →
+   with that project selected → **Enable**.
+4. In a terminal:
+   ```bash
+   rcx drive setup primary --client-json ~/Downloads/client_secret_….json   # into the Keychain
+   rm ~/Downloads/client_secret_….json                                     # the Keychain has it now
+   rcx drive login primary          # browser consent as the primary (scope: drive)
+   ```
+   Then the same for `secondary` (scopes `drive.file` + `drive.metadata.readonly`).
+5. `rcx drive status` shows both accounts `verified`.
+
+rcx refuses to reuse one account's client for the other, and refuses to store a token for the
+wrong account or for a consent with unticked boxes. To rotate a client secret, use **Add secret**
+on the client page, run `rcx drive setup ACCOUNT --client-json NEW.json` (the existing consent is
+kept), then disable and delete the old secret. Google deletes OAuth clients that are unused for
+six months; rcx then reports the error and you repeat steps 1–4.
+
+Scopes, and why:
+- **primary `drive`**: everything in `ResearchCompute/` was created by Drive for desktop, and
+  `drive.file` cannot touch files another client created. rcx's code shares only one registered
+  dataset version folder at a time, after checking by file ID that its parents are
+  `ResearchCompute/datasets/<name>/`.
+- **secondary `drive.file` + `drive.metadata.readonly`**: it creates and manages only its own
+  `ResearchCompute-shared` folder and shortcuts. It can read metadata (to verify sizes and sha256)
+  but cannot download or change your other files through rcx.
+
+### What happens on a secondary job with `--data`
+
+Before any GPU is allocated, and after your approval:
+1. The primary's cloud copy is verified file by file: sha256 as Google reports it. A dataset that
+   is still uploading is waited for (up to `[storage] dataset_sync_wait_minutes`, default 30); a
+   mismatch refuses the job.
+2. The dataset version folder is shared with the secondary as **Viewer**, without a notification
+   email. An existing share is reused.
+3. In the secondary's My Drive, rcx creates (or reuses) `ResearchCompute-shared/datasets/<name>/`
+   and a shortcut `<version>` → the shared folder. Folders rcx creates carry an `appProperties`
+   tag; a same-named folder rcx did not create stops the job rather than being touched.
+4. The secondary's view is verified with its own credentials: it can download, and it sees every
+   file with the right size and sha256.
+5. The runtime then reads `/content/drive/MyDrive/ResearchCompute-shared/datasets/<name>/<version>`
+   through its own Drive mount, copies it to the SSD and verifies sha256 again.
+
+Outputs: the secondary writes to its own `ResearchCompute-secondary/` (durable during the run).
+At the end, rcx fetches and verifies the artifacts, copies them into the primary's
+`ResearchCompute/runs/…` (verified again), and only then releases the runtime. Drive for desktop
+uploads that copy under the primary account, so it counts against the primary's 5 TiB.
+
+```bash
+rcx data verify NAME            # primary cloud copy (sha256) + recorded shares
+rcx data share NAME --to secondary     # share ahead of time (asks for approval)
+rcx data unshare NAME --to secondary   # remove the secondary's access and its shortcut
+```
+
+Without Drive API access, rcx falls back to a share you made by hand: Viewer on
+`ResearchCompute/datasets` plus a shortcut in `My Drive/ResearchCompute-shared`. If neither
+exists, a secondary `--data` job is refused before approval.
+
+## 6. Running and following jobs
+
+```bash
+rcx plan …                      # always first: route, accelerator, max hours, worst-case CU
+rcx run --gpu L4 --max-hours 2 --experiment baseline -- python train.py
+rcx jobs                        # recent jobs     rcx status JOB    rcx logs JOB -n 100
+rcx wait JOB --timeout 540      # bounded wait (agents: loop on this)
+rcx stop JOB                    # graceful (SIGTERM → final sync → fetch → release)   --now: immediate
+rcx resume JOB                  # new job from the same snapshot, restores checkpoints from Drive
+rcx monitor JOB                 # restart a dead engine (the reaper also does this)
+```
+
+## 7. Budget policy (`config.toml [budget]`)
+
+| setting | default |
+|---|---|
+| `reserve_cu` | 15 (never go below) |
+| `max_job_cu` | 40 |
+| `max_job_hours` | 6 (hard limit 11.5; Colab runtimes live at most ~12 h) |
+| `max_concurrent_per_account` | 2 |
+| `idle_stop_minutes` | 30 |
+| `checkpoint_sync_minutes` | 10 |
+| `[budget.monthly_cu]` | optional local cap per account |
+
+Rates start from **unverified seed values**. The first real provisioning of each accelerator
+measures the true rate. If that rate makes the job exceed its budget, the runtime is released at
+once (`aborted`).
+
+## 8. Reaper
+
+`rcx reaper status|install|uninstall`. It is a LaunchAgent `com.user.research-compute.reaper`
+that runs `rcx reap --quiet` every 15 minutes. Each run it:
+- stops rcx/wrapper runtimes that have been idle longer than `idle_stop_minutes`;
+- **reports** runtimes it didn't create (browser notebooks, other tools) and never stops them;
+- restarts dead job engines;
+- closes ledger rows for runtimes that no longer exist.
+
+Run it manually with `rcx reap --dry-run`. Logs go to `state/logs/reaper.*.log`.
+
+## 9. Troubleshooting
+
+| symptom | action |
+|---|---|
+| `not signed in` (exit 4) | `rcx auth login <account>` in a terminal |
+| exit 77 `NOT APPROVED` | dialog denied or timed out; or no GUI and an agent context. Approve, or create a grant. |
+| `budget policy refused` | read the listed violation; lower `--max-hours`, use a cheaper accelerator, wait for runtimes to end |
+| `unavailable` | Google had no capacity for that accelerator on that account right now. Try later or another accelerator on the **same** account (`--fallback-gpu`). Never switch accounts to get around this. |
+| `snapshot blocked` | a credential-looking string is in a tracked file; remove it, or exclude the file in `.rcxignore` |
+| `lost` | Colab reclaimed the runtime; `rcx resume JOB` restores from Drive checkpoints |
+| 401/403 from the CLI | `rcx auth status`; then `rcx auth login <account> --force` |
+| `Google Drive for desktop is not running` (primary Drive job refused) | Start Google Drive and wait until `rcx doctor` shows `[ok] primary storage really syncing`. Otherwise the VM and the laptop would create two `ResearchCompute` folders. `--no-drive` runs anyway, with outputs only at the end. |
+| job waits on "approve Drive access as …" | Open the link in `runs/<job>/drive_consent_url.txt` in a browser signed in to that account and approve. The job retries for 10 min; if it never mounts, the runtime is released. |
+| a Drive consent page on every job | Expected: Google asks for Drive consent on every new Colab runtime, not once per account. Approve it promptly; the runtime is billed while it waits. |
+| "datasets in the primary Drive is not shared with anyone" (secondary job) | Nothing was provisioned. Do §5: share `ResearchCompute/datasets` with the secondary as Viewer, and add the shortcut in its `My Drive/ResearchCompute-shared`. |
+| job state `refused` | The fresh budget/concurrency re-check at provisioning time failed: another job took the slot or the balance changed. Nothing was allocated. |
+| `X is not eligible for <account>` | The provider reports that accelerator as ineligible (currently H100 on both accounts). Pick another; `rcx gpus` shows eligibility. |
+| `RELEASE NOT VERIFIED` in a job log / notification | `rcx auth status` (runtimes, burn rate), then `rcx reap`. The ledger row stays open until the provider no longer lists the runtime. |
+| `resume requested but … holds no checkpoint files` | The source job never wrote checkpoints, so rcx refuses to restart silently from step 0. Fix the checkpointing and start a new run. |
+| `dataset … sha256 mismatch after staging` | The Drive copy differs from the registered version (corruption, or an edit by hand). Re-register it with `rcx data add`. |
+| `Drive consent for … did not complete` / Google shows `client_user_mismatch` | That account's client belongs to another account's Personal-mode project. Create the client while signed in as this account (§5 steps 1–3) and run `rcx drive setup ACCOUNT --client-json …` again. |
+| `that client already belongs to primary` | You imported the primary's client for the secondary. Each account needs its own Personal-mode project and client. |
+| `Drive access for ACCOUNT expired or was revoked` | Run `rcx drive login ACCOUNT`. If Google deleted the client after six months without use, re-create it first (§5). |
+| `rcx drive status` shows `client project NO` | No client imported for that account yet: §5. |
+| an agent with its own `HOME` (agy2) sees odd behaviour | rcx pins its own process to your real HOME. Check `state/invocations.jsonl` for the caller and `rcx doctor`. |
+| `colab … refuses: legacy token file` | `~/.config/colab-cli/token.json` would be shared by both accounts. Move it away; sign in with `rcx auth login`. |
+| anything else | `rcx doctor --live`, `state/logs/rcx.log`, `runs/<job>/engine.log`, `runs/<job>/exec.log` |
+
+Upgrade the official CLI: `rcx self-update` (into the private venv). Then run `rcx skills install`
+to refresh Google's skill text and `rcx doctor`.
+
+## 10. Uninstall
+
+This removes only what this install created:
+```bash
+rcx reaper uninstall
+rm ~/.local/bin/rcx ~/.local/bin/colab
+rcx skills status                      # lists every skill link rcx made; remove those, e.g.
+rm ~/.agents/skills/{research-compute,colab-operator} ~/.claude/skills/{research-compute,colab-operator} \
+   ~/.gemini/config/skills/{research-compute,colab-operator}
+rcx auth logout primary; rcx auth logout secondary                 # before removing the venv
+rcx drive logout primary; rcx drive logout secondary               # Drive API tokens (revoked at Google)
+security delete-generic-password -s research-compute/approval-key   # HMAC key for grants
+rm -rf ~/.research-compute                                          # keeps nothing; copy runs/ first if needed
+```
+`My Drive/ResearchCompute` is left alone. Delete it in Drive yourself if you want to.

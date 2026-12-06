@@ -1,0 +1,303 @@
+{
+ "job": {
+  "id": "j-20261205-215800-981cf6",
+  "created": 1796504285.81535,
+  "updated": 1796504448.510615,
+  "state": "succeeded",
+  "account": "primary",
+  "target": "colab",
+  "accelerator": "T4",
+  "session": "rcx-20261205-215800-981cf6",
+  "repo": "~/.research-compute/acceptance",
+  "snapshot_hash": "f02ff1c0b9e6a2374eec17462474aa2e2b5ab96d0baf387c103d53b8d989e507",
+  "est_cu": 0.055,
+  "budget_cu": 0.5,
+  "max_hours": 0.17,
+  "approval": {
+   "method": "dialog",
+   "ts": 1796504285.8025
+  },
+  "pid": 51456,
+  "spec": {
+   "runs": [
+    {
+     "id": "r0",
+     "command": "bash acceptance.sh",
+     "env": {
+      "RCX_ACC_DATASET": "rcx-acc-synth"
+     }
+    }
+   ],
+   "repo": "~/.research-compute/acceptance",
+   "kind": "smoke",
+   "target": "colab",
+   "accelerator": "T4",
+   "account": "primary",
+   "max_hours": 0.17,
+   "budget_cu": 0.5,
+   "high_mem": false,
+   "snapshot_mode": "committed",
+   "includes": [],
+   "env_mode": "colab",
+   "keep_frameworks": false,
+   "setup": [],
+   "datasets": [
+    "rcx-acc-synth"
+   ],
+   "experiment": "rcx-acceptance",
+   "keep_runtime": false,
+   "fetch_checkpoints": true,
+   "require_drive": true,
+   "use_drive": true,
+   "secret_env": [],
+   "fallback_accelerators": [],
+   "stage_hf_cache": false,
+   "persist_hf_cache": false,
+   "resume_from": null,
+   "resume_of": null,
+   "params_b": null,
+   "method": null,
+   "precision": "bf16",
+   "vram_gb": null,
+   "ram_gb": null,
+   "needs_cuda": null,
+   "stop_on_failure": true
+  },
+  "result": {
+   "phase": "done",
+   "timeline": {
+    "provisioning": 1796504285.931822,
+    "provisioned": 1796504292.28996,
+    "uploading": 1796504292.2916238,
+    "uploaded": 1796504298.060452,
+    "drive": 1796504349.1846662,
+    "launching": 1796504349.186635,
+    "launched": 1796504349.189287,
+    "fetching": 1796504442.372971,
+    "done": 1796504448.510611
+   },
+   "rate": 1.32,
+   "rate_source": "observed (provider burn-rate delta)",
+   "provisioned_at": 1796504292.289949,
+   "endpoint": "<endpoint>",
+   "balance_before": 600.0,
+   "drive_mounted": true,
+   "launched_at": 1796504349.18928,
+   "drive_quota": {
+    "total_bytes": 253055008768,
+    "used_bytes": 12755492864,
+    "free_bytes": 240299515904,
+    "ts": 1796504396.6196449,
+    "job": "j-20261205-215800-981cf6",
+    "source": "Drive mount on the runtime (drivefs df) [provider-reported]"
+   },
+   "gpu": {
+    "name": "Tesla T4",
+    "memory_total_mb": 15360,
+    "driver": "580.82.07",
+    "cuda": "13.0"
+   },
+   "artifacts": {
+    "fetched": true,
+    "dir": "~/.research-compute/runs/j-20261205-215800-981cf6/outputs",
+    "bytes": 200208,
+    "skipped": [],
+    "verified_files": 10,
+    "mismatched_files": []
+   },
+   "primary_copy": null,
+   "release": {
+    "verified": true,
+    "log": [
+     "stop -s rcx-20261205-215800-981cf6: exit 0"
+    ],
+    "balance_after": 600.0,
+    "rate_after": 0.0,
+    "assignments_after": 0
+   },
+   "balance_after": 600.0,
+   "ended": 1796504448.510605
+  }
+ },
+ "remote_status": {
+  "job_id": "j-20261205-215800-981cf6",
+  "state": "succeeded",
+  "started": 1796504350.0382032,
+  "deadline": 1796504962.0382032,
+  "host": "52ff85bd5df0",
+  "runner_pid": 5649,
+  "runs": {
+   "r0": {
+    "state": "succeeded",
+    "command": "bash acceptance.sh",
+    "started": 1796504360.6414528,
+    "pid": 5717,
+    "exit_code": 0,
+    "ended": 1796504410.8955324,
+    "tail": [
+     "step 75/200 loss 2.29109 lr 0.00290435",
+     "step 100/200 loss 2.29988 lr 0.00240869",
+     "step 125/200 loss 2.28240 lr 0.00163446",
+     "step 150/200 loss 2.26733 lr 0.000819023",
+     "step 175/200 loss 2.30786 lr 0.000212338",
+     "step 200/200 loss 2.29809 lr 3.89646e-07",
+     "[done] reference: steps 0->200 final loss 2.29809 digest 46dd159b4ab97c97 in 2.33s on cuda",
+     "step 25/200 loss 2.31127 lr 0.00121825",
+     "step 50/200 loss 2.30128 lr 0.00283779",
+     "step 75/200 loss 2.29109 lr 0.00290435",
+     "step 100/200 loss 2.29988 lr 0.00240869",
+     "[ckpt] interrupted at step 100: wrote ckpt-0000100.pt (207034 bytes)",
+     "[done] interrupt: steps 0->100 final loss 2.29988 digest 477f5150443af44b in 0.92s on cuda",
+     "== cuda",
+     "  backend=torch | device=cuda | test=matmul | dtype=fp32 | size=1024 | value=3.659 | unit=TFLOP/s | rel_err=2.63e-07 | note=tf32 off",
+     "  backend=torch | device=cuda | test=matmul | dtype=fp32 | size=2048 | value=4.097 | unit=TFLOP/s | rel_err=2.63e-07 | note=tf32 off",
+     "  backend=torch | device=cuda | test=matmul | dtype=fp32 | size=4096 | value=4.214 | unit=TFLOP/s | rel_err=2.63e-07 | note=tf32 off",
+     "  backend=torch | device=cuda | test=matmul | dtype=fp16 | size=1024 | value=24.481 | unit=TFLOP/s | rel_err=3.60e-04 | note=tf32 off",
+     "  backend=torch | device=cuda | test=matmul | dtype=fp16 | size=2048 | value=21.934 | unit=TFLOP/s | rel_err=3.60e-04 | note=tf32 off",
+     "  backend=torch | device=cuda | test=matmul | dtype=fp16 | size=4096 | value=23.269 | unit=TFLOP/s | rel_err=3.60e-04 | note=tf32 off",
+     "  backend=torch | device=cuda | test=matmul | dtype=bf16 | size=1024 | value=3.056 | unit=TFLOP/s | rel_err=2.88e-03 | note=tf32 off",
+     "  backend=torch | device=cuda | test=matmul | dtype=bf16 | size=2048 | value=2.791 | unit=TFLOP/s | rel_err=2.88e-03 | note=tf32 off",
+     "  backend=torch | device=cuda | test=matmul | dtype=bf16 | size=4096 | value=2.421 | unit=TFLOP/s | rel_err=2.88e-03 | note=tf32 off",
+     "  backend=torch | device=cuda | test=cnn-train | dtype=fp32 | size=batch128 | value=19772.9 | unit=images/s | peak_mem_mb=149.8 | note=399 steps, final loss 0.000; mem=torch.cuda.max_memory_allocated; amp=-",
+     "  backend=torch | device=cuda | test=cnn-train | dtype=amp | size=batch128 | value=28318.6 | unit=images/s | peak_mem_mb=130.9 | note=400 steps, final loss 0.000; mem=torch.cuda.max_memory_allocated; amp=torch.float16",
+     "/content/rcx/j-20261205-215800-981cf6/src/bench.py:105: UserWarning: enable_nested_tensor is True, but self.use_nested_tensor is False because encoder_layer.norm_first was True",
+     "  self.enc, self.head = nn.TransformerEncoder(layer, layers), nn.Linear(d, vocab)",
+     "  backend=torch | device=cuda | test=transformer-train | dtype=fp32 | size=batch32 | value=118316.3 | unit=tokens/s | peak_mem_mb=399.4 | note=73 steps, final loss 0.001; mem=torch.cuda.max_memory_allocated; amp=-",
+     "  backend=torch | device=cuda | test=transformer-train | dtype=amp | size=batch32 | value=276979.4 | unit=tokens/s | peak_mem_mb=336.2 | note=170 steps, final loss 0.000; mem=torch.cuda.max_memory_allocated; amp=torch.float16",
+     "wrote /content/rcx/j-20261205-215800-981cf6/run/r0/outputs/bench-cuda.json (13 records, 28.1 s)"
+    ]
+   }
+  },
+  "events": [
+   [
+    1796504351.3519597,
+    "Drive run directory: /content/drive/MyDrive/ResearchCompute/runs/acceptance/rcx-acceptance/j-20261205-215800-981cf6"
+   ],
+   [
+    1796504351.360204,
+    "snapshot f02ff1c0b9e6 extracted"
+   ],
+   [
+    1796504358.6354175,
+    "env-mode colab: kept 37 CUDA framework pin(s) and 10 compatible preinstalled package(s) at Colab's versions; installing 5 (use --env-mode locked for exact pins)"
+   ],
+   [
+    1796504358.6358962,
+    "installing dependencies"
+   ],
+   [
+    1796504359.157095,
+    "staging dataset rcx-acc-synth -> /content/rcx-data/rcx-acc-synth (local SSD)"
+   ],
+   [
+    1796504360.6389215,
+    "dataset rcx-acc-synth: 1 file(s) verified (sha256)"
+   ],
+   [
+    1796504360.6392996,
+    "dataset rcx-acc-synth staged in 1s"
+   ],
+   [
+    1796504360.640075,
+    "run r0: bash acceptance.sh"
+   ],
+   [
+    1796504410.8962169,
+    "run r0 succeeded (exit 0)"
+   ],
+   [
+    1796504411.0812533,
+    "integrity: 10 file(s) hashed; Drive copies verified 10, missing 0, mismatched 0"
+   ],
+   [
+    1796504411.1484919,
+    "artifacts packaged: 0.2 MB in 1 part(s), 0 file(s) left on runtime/Drive"
+   ]
+  ],
+  "drive": {
+   "dir": "/content/drive/MyDrive/ResearchCompute/runs/acceptance/rcx-acceptance/j-20261205-215800-981cf6",
+   "last_sync": 1796504411.1251945,
+   "files_copied": 0
+  },
+  "updated": 1796504411.1488144,
+  "elapsed_s": 61.1106116771698,
+  "env": {
+   "python": "3.13.16",
+   "gpus": [
+    {
+     "name": "Tesla T4",
+     "memory_total_mb": 15360,
+     "memory_used_mb": 0,
+     "util_pct": 0,
+     "driver": "580.82.07"
+    }
+   ],
+   "tpu": null,
+   "cuda": "13.0",
+   "torch": {
+    "version": "2.14.1+cu130",
+    "cuda_available": true,
+    "cuda": "13.0"
+   },
+   "disk_free_gb": 252.9,
+   "disk_total_gb": 253.1,
+   "cpu_count": 2,
+   "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+   "drive": {
+    "total_bytes": 253055008768,
+    "used_bytes": 12755492864,
+    "free_bytes": 240299515904
+   },
+   "ram_gb": 13.3
+  },
+  "gpus": [
+   {
+    "name": "Tesla T4",
+    "memory_total_mb": 15360,
+    "memory_used_mb": 661,
+    "util_pct": 95,
+    "driver": "580.82.07"
+   }
+  ],
+  "tail": [
+   "step 75/200 loss 2.29109 lr 0.00290435",
+   "step 100/200 loss 2.29988 lr 0.00240869",
+   "step 125/200 loss 2.28240 lr 0.00163446",
+   "step 150/200 loss 2.26733 lr 0.000819023",
+   "step 175/200 loss 2.30786 lr 0.000212338",
+   "step 200/200 loss 2.29809 lr 3.89646e-07",
+   "[done] reference: steps 0->200 final loss 2.29809 digest 46dd159b4ab97c97 in 2.33s on cuda",
+   "step 25/200 loss 2.31127 lr 0.00121825",
+   "step 50/200 loss 2.30128 lr 0.00283779",
+   "step 75/200 loss 2.29109 lr 0.00290435",
+   "step 100/200 loss 2.29988 lr 0.00240869",
+   "[ckpt] interrupted at step 100: wrote ckpt-0000100.pt (207034 bytes)",
+   "[done] interrupt: steps 0->100 final loss 2.29988 digest 477f5150443af44b in 0.92s on cuda",
+   "== cuda",
+   "  backend=torch | device=cuda | test=matmul | dtype=fp32 | size=1024 | value=3.659 | unit=TFLOP/s | rel_err=2.63e-07 | note=tf32 off",
+   "  backend=torch | device=cuda | test=matmul | dtype=fp32 | size=2048 | value=4.097 | unit=TFLOP/s | rel_err=2.63e-07 | note=tf32 off",
+   "  backend=torch | device=cuda | test=matmul | dtype=fp32 | size=4096 | value=4.214 | unit=TFLOP/s | rel_err=2.63e-07 | note=tf32 off",
+   "  backend=torch | device=cuda | test=matmul | dtype=fp16 | size=1024 | value=24.481 | unit=TFLOP/s | rel_err=3.60e-04 | note=tf32 off",
+   "  backend=torch | device=cuda | test=matmul | dtype=fp16 | size=2048 | value=21.934 | unit=TFLOP/s | rel_err=3.60e-04 | note=tf32 off",
+   "  backend=torch | device=cuda | test=matmul | dtype=fp16 | size=4096 | value=23.269 | unit=TFLOP/s | rel_err=3.60e-04 | note=tf32 off",
+   "  backend=torch | device=cuda | test=matmul | dtype=bf16 | size=1024 | value=3.056 | unit=TFLOP/s | rel_err=2.88e-03 | note=tf32 off",
+   "  backend=torch | device=cuda | test=matmul | dtype=bf16 | size=2048 | value=2.791 | unit=TFLOP/s | rel_err=2.88e-03 | note=tf32 off",
+   "  backend=torch | device=cuda | test=matmul | dtype=bf16 | size=4096 | value=2.421 | unit=TFLOP/s | rel_err=2.88e-03 | note=tf32 off",
+   "  backend=torch | device=cuda | test=cnn-train | dtype=fp32 | size=batch128 | value=19772.9 | unit=images/s | peak_mem_mb=149.8 | note=399 steps, final loss 0.000; mem=torch.cuda.max_memory_allocated; amp=-",
+   "  backend=torch | device=cuda | test=cnn-train | dtype=amp | size=batch128 | value=28318.6 | unit=images/s | peak_mem_mb=130.9 | note=400 steps, final loss 0.000; mem=torch.cuda.max_memory_allocated; amp=torch.float16",
+   "/content/rcx/j-20261205-215800-981cf6/src/bench.py:105: UserWarning: enable_nested_tensor is True, but self.use_nested_tensor is False because encoder_layer.norm_first was True",
+   "  self.enc, self.head = nn.TransformerEncoder(layer, layers), nn.Linear(d, vocab)",
+   "  backend=torch | device=cuda | test=transformer-train | dtype=fp32 | size=batch32 | value=118316.3 | unit=tokens/s | peak_mem_mb=399.4 | note=73 steps, final loss 0.001; mem=torch.cuda.max_memory_allocated; amp=-",
+   "  backend=torch | device=cuda | test=transformer-train | dtype=amp | size=batch32 | value=276979.4 | unit=tokens/s | peak_mem_mb=336.2 | note=170 steps, final loss 0.000; mem=torch.cuda.max_memory_allocated; amp=torch.float16",
+   "wrote /content/rcx/j-20261205-215800-981cf6/run/r0/outputs/bench-cuda.json (13 records, 28.1 s)"
+  ],
+  "integrity": {
+   "files": 10,
+   "bytes": 253557,
+   "drive_checked": 10,
+   "drive_mismatch": [],
+   "drive_missing": []
+  },
+  "ended": 1796504411.1488097
+ }
+}

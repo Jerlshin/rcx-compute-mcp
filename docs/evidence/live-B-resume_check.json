@@ -1,0 +1,11 @@
+{
+ "reference_gpu": "Tesla T4",
+ "this_gpu": "Tesla T4",
+ "compared_steps": 200,
+ "resumed_at": 100,
+ "max_abs_loss_diff_after_resume": 0.0,
+ "max_abs_loss_diff_before_resume": 0.0,
+ "param_digest_equal": true,
+ "did_not_restart": true,
+ "pass": true
+}

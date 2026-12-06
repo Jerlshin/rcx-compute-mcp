@@ -1,0 +1,88 @@
+{
+ "mode": "resume",
+ "device": "cuda",
+ "steps_done": 100,
+ "final_step": 200,
+ "final_loss": 2.2980895042419434,
+ "param_digest": "46dd159b4ab97c97def1eca1cb0e073edf393d4fc8e0e2e6e68d8948964be542",
+ "seconds": 1.923,
+ "config": {
+  "steps": 200,
+  "stop_at": 100,
+  "ckpt_every": 50,
+  "seed": 0,
+  "lr": 0.003,
+  "batch": 64,
+  "n": 4096
+ },
+ "data": {
+  "source": "/content/rcx-data/rcx-acc-synth/data.npz",
+  "sha256": "030499f84f65208ff0e5c02b4a87fbdafdcee877377f6d1154f82295962e77a4"
+ },
+ "provenance": {
+  "job_id": "j-20261205-220215-3442d1",
+  "run_id": "r0",
+  "accelerator": "T4",
+  "resume_from": "/content/drive/MyDrive/ResearchCompute/runs/acceptance/rcx-acceptance/j-20261205-215800-981cf6",
+  "torch": "2.14.1+cu130",
+  "cuda": "13.0",
+  "time": 1796504754.0459497,
+  "snapshot": {
+   "hash": "f02ff1c0b9e6a2374eec17462474aa2e2b5ab96d0baf387c103d53b8d989e507",
+   "mode": "committed",
+   "created": 1796504281.006382,
+   "root": "~/.research-compute/acceptance",
+   "commit": "90ff227948a1b207e34a3126e73d7f57c875ff0a",
+   "branch": "main",
+   "dirty": false,
+   "remote": null,
+   "settings": {}
+  }
+ },
+ "resumed_from": {
+  "checkpoint": "ckpt-0000100.pt",
+  "step": 100,
+  "restored_rng": [
+   "python",
+   "numpy",
+   "torch",
+   "batch_generator",
+   "cuda"
+  ],
+  "checkpoint_provenance": {
+   "job_id": "j-20261205-215800-981cf6",
+   "run_id": "r0",
+   "accelerator": "T4",
+   "resume_from": null,
+   "torch": "2.14.1+cu130",
+   "cuda": "13.0",
+   "time": 1796504379.381995,
+   "snapshot": {
+    "hash": "f02ff1c0b9e6a2374eec17462474aa2e2b5ab96d0baf387c103d53b8d989e507",
+    "mode": "committed",
+    "created": 1796504281.006382,
+    "root": "~/.research-compute/acceptance",
+    "commit": "90ff227948a1b207e34a3126e73d7f57c875ff0a",
+    "branch": "main",
+    "dirty": false,
+    "remote": null,
+    "settings": {}
+   }
+  },
+  "checkpoint_data": {
+   "source": "/content/rcx-data/rcx-acc-synth/data.npz",
+   "sha256": "030499f84f65208ff0e5c02b4a87fbdafdcee877377f6d1154f82295962e77a4"
+  }
+ },
+ "resume_check": {
+  "reference_gpu": "Tesla T4",
+  "this_gpu": "Tesla T4",
+  "compared_steps": 200,
+  "resumed_at": 100,
+  "max_abs_loss_diff_after_resume": 0.0,
+  "max_abs_loss_diff_before_resume": 0.0,
+  "param_digest_equal": true,
+  "did_not_restart": true,
+  "pass": true
+ }
+}

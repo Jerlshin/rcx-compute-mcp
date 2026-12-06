@@ -1,0 +1,57 @@
+{
+ "host": "52ff85bd5df0",
+ "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+ "python": "3.13.16",
+ "torch": "2.14.1+cu130",
+ "torch_import_s": 0.001,
+ "cpu_count": 2,
+ "machine": "x86_64",
+ "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+ "ram_gb": 13.29,
+ "temp_disk": {
+  "path": "/content",
+  "total_gb": 253.1,
+  "free_gb": 252.9
+ },
+ "drive": {
+  "mounted": true,
+  "quota_total_bytes": 253055008768,
+  "used_bytes": 12780859392,
+  "free_bytes": 240274149376,
+  "visible_research_roots": [
+   "ResearchCompute"
+  ]
+ },
+ "cuda": {
+  "available": true,
+  "first_op_s": 0.217,
+  "device": "Tesla T4",
+  "vram_gb": 15.64,
+  "capability": "7.5",
+  "multiprocessors": 40,
+  "torch_cuda": "13.0",
+  "cudnn": 92801,
+  "bf16_supported": true,
+  "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07, 70.00 W, 1590 MHz",
+  "matmul_rel_err_fp32_vs_fp64": 4.0875373052309317e-07,
+  "matmul_ok": true
+ },
+ "mps": {
+  "available": false
+ },
+ "rcx_env": {
+  "RCX_RUN_DIR": "/content/rcx/j-20261205-215800-981cf6/run/r0",
+  "RCX_METRICS_DIR": "/content/rcx/j-20261205-215800-981cf6/run/r0/metrics",
+  "RCX_ACC_DATASET": "rcx-acc-synth",
+  "RCX_RUN_ID": "r0",
+  "RCX_DRIVE_RUN_DIR": "/content/drive/MyDrive/ResearchCompute/runs/acceptance/rcx-acceptance/j-20261205-215800-981cf6",
+  "RCX_OUTPUT_DIR": "/content/rcx/j-20261205-215800-981cf6/run/r0/outputs",
+  "RCX_CKPT_DIR": "/content/rcx/j-20261205-215800-981cf6/run/r0/checkpoints",
+  "RCX_DATA_DIR": "/content/rcx-data",
+  "RCX_MANIFEST": "/content/rcx/j-20261205-215800-981cf6/manifest.json",
+  "RCX_ACCELERATOR": "T4",
+  "RCX_DEVICE": "cuda",
+  "RCX_JOB_ID": "j-20261205-215800-981cf6",
+  "RCX_LOG_DIR": "/content/rcx/j-20261205-215800-981cf6/run/r0/logs"
+ }
+}

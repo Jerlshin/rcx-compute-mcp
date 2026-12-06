@@ -1,0 +1,556 @@
+"""Google Drive API access for cross-account dataset sharing. Laptop-side only.
+
+Each research-compute account has its OWN OAuth "Desktop app" client in its own Google Cloud
+project (Google Auth Platform "Personal mode": only the creating account can authorise it; Drive
+API only, no billing account). Client and token live in the login keychain under
+``research-compute/drive/<account>`` (users ``oauth_client`` and ``oauth_token``); they are never
+written to a file, printed, or sent to a Colab runtime. Runtimes reach data only through their
+own account's Drive mount.
+
+Scopes: the least privilege that works.
+- primary: ``drive``. ``drive.file`` cannot act on files created by Drive for desktop, which is
+  how all of ``My Drive/ResearchCompute`` is created, so sharing them needs the full scope. The
+  code below only ever shares one registered dataset version folder at a time. Its parent chain
+  ``ResearchCompute/datasets/<name>/<version>`` is checked by file ID before every share.
+- secondary: ``drive.file`` + ``drive.metadata.readonly``. It creates and manages only its own
+  ``ResearchCompute-shared`` folder and shortcuts, and can read (not download) metadata, which it
+  uses to verify that it sees the shared files with the right sizes and sha256.
+
+Folders are found by stable file IDs, not just names: Drive for desktop's
+``com.google.drivefs.item-id`` attribute, an ID cache in ``state/drive_ids.json`` (re-verified
+on every use), and an ``appProperties`` tag on every folder rcx creates.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from rcx import config, paths, util
+
+API = "https://www.googleapis.com/drive/v3"
+FOLDER = "application/vnd.google-apps.folder"
+SHORTCUT = "application/vnd.google-apps.shortcut"
+SCOPES = {
+    "primary": ["https://www.googleapis.com/auth/drive"],
+    "secondary": ["https://www.googleapis.com/auth/drive.file",
+                  "https://www.googleapis.com/auth/drive.metadata.readonly"],
+}
+SHAREABLE = ("personal", "research", "open-source")   # same classes as repo authorisation
+LEGACY_CLIENT_KC = ("research-compute/drive/client", "oauth_client")   # one shared client (superseded)
+TAG = "rcx"                                           # appProperties key on folders rcx creates
+FIELDS = "id,name,mimeType,parents,size,sha256Checksum,shortcutDetails,appProperties,trashed"
+
+
+class DriveError(RuntimeError):
+    def __init__(self, msg: str, status: int | None = None):
+        super().__init__(msg)
+        self.status = status
+
+
+class NotConfigured(DriveError):
+    pass
+
+
+class Missing(DriveError):
+    """The folder does not exist on Drive (yet): e.g. Drive for desktop is still uploading it."""
+
+
+# --------------------------------------------------------------- keychain ----
+
+def _kc():
+    import rcx_keyring
+
+    return rcx_keyring._default_inner()
+
+
+def _token_kc(account: str) -> tuple[str, str]:
+    return f"research-compute/drive/{account}", "oauth_token"
+
+
+def _client_kc(account: str) -> tuple[str, str]:
+    return f"research-compute/drive/{account}", "oauth_client"
+
+
+def role(account: str) -> str:
+    return "primary" if account == config.primary_account() else "secondary"
+
+
+def scopes_for(account: str) -> list[str]:
+    over = (config.load().get("drive") or {}).get(f"scopes_{role(account)}")
+    return list(over) if over else list(SCOPES[role(account)])
+
+
+def client_config(account: str) -> dict | None:
+    """This account's own OAuth client (never another account's)."""
+    raw = _kc().get_password(*_client_kc(account))
+    return json.loads(raw) if raw else None
+
+
+def has_token(account: str) -> bool:
+    return bool(_kc().get_password(*_token_kc(account)))
+
+
+def ready(account: str) -> bool:
+    """Offline: is Drive API access set up for this account (client + token)? No network."""
+    try:
+        return client_config(account) is not None and has_token(account)
+    except Exception:
+        return False
+
+
+def import_client(account: str, path: str) -> dict:
+    """Store this account's downloaded Desktop-app OAuth client JSON in the keychain. A client already
+    used by another account is refused: each account authorises only through its own project's client."""
+    p = Path(path).expanduser()
+    try:
+        inst = json.loads(p.read_text()).get("installed")
+    except (OSError, ValueError) as e:
+        raise DriveError(f"cannot read {p}: {e}") from e
+    if not inst or not inst.get("client_id") or not inst.get("client_secret"):
+        raise DriveError(f"{p} is not a Desktop-app OAuth client (no 'installed' section). Create the client "
+                         "with application type 'Desktop app'.")
+    for other in config.accounts():
+        oc = client_config(other) if other != account else None
+        if oc and oc["installed"]["client_id"] == inst["client_id"]:
+            raise DriveError(f"that client already belongs to {other}; every account needs its own client "
+                             "(its own Personal-mode project)")
+    old = client_config(account)
+    _kc().set_password(*_client_kc(account), json.dumps({"installed": inst}))
+    rotated = False
+    raw = _kc().get_password(*_token_kc(account))
+    if raw and old and old["installed"]["client_id"] == inst["client_id"]:
+        tok = json.loads(raw)                       # same client, new secret: keep the consent
+        tok["client_secret"] = inst["client_secret"]
+        _kc().set_password(*_token_kc(account), json.dumps(tok))
+        rotated = True
+    elif raw:
+        _kc().delete_password(*_token_kc(account))  # token of a different client: sign in again
+    if _kc().get_password(*LEGACY_CLIENT_KC):
+        _kc().delete_password(*LEGACY_CLIENT_KC)
+    return {"account": account, "client_id": inst["client_id"], "project_id": inst.get("project_id"),
+            "source": str(p), "secret_rotated": rotated}
+
+
+# ------------------------------------------------------------------ login ----
+
+def login(account: str, *, open_browser: bool = True) -> dict:
+    """One-time interactive consent for one account. Verifies the identity before storing anything."""
+    cfg = client_config(account)
+    if not cfg:
+        raise NotConfigured(f"rcx has no Drive OAuth client for {account} yet: run `rcx drive setup {account} "
+                            "--client-json FILE` (docs/RUNBOOK.md section 5)")
+    from google_auth_oauthlib.flow import InstalledAppFlow
+
+    os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"   # partial consent -> our clear error, not a traceback
+    email = config.account(account).email
+    want = scopes_for(account)
+    flow = InstalledAppFlow.from_client_config(cfg, scopes=want)
+    util.notify("rcx: Drive access", f"approve Drive access as {email} in your browser")
+    try:
+        creds = flow.run_local_server(
+            host="localhost", port=0, open_browser=open_browser, timeout_seconds=600,
+            authorization_prompt_message=f"rcx: approve Drive access as {email} in your browser. "
+                                         "If no tab opened, open: {url}",
+            success_message=f"rcx: Drive access for {email} recorded. You can close this tab.",
+            login_hint=email, prompt="consent", access_type="offline")
+    except Exception as e:  # denied, timed out, or Google refused the account for this client
+        if "Timeout" in type(e).__name__:
+            raise DriveError(f"Drive consent for {email} timed out after 10 minutes; nothing was stored. Run "
+                             f"`rcx drive login {account}` again and approve in the browser tab it opens.") from None
+        raise DriveError(f"Drive consent for {email} did not complete ({type(e).__name__}: {str(e)[:160]}). "
+                         "A Personal-mode client accepts only the account that created its project "
+                         "(Google shows client_user_mismatch otherwise).") from None
+    granted = set(getattr(creds, "granted_scopes", None) or creds.scopes or [])
+    missing = [s for s in want if s not in granted]
+    s = _authorized(creds)
+    if missing:
+        _revoke(creds)
+        raise DriveError(f"Google granted {sorted(granted) or 'no scopes'}; rcx needs {want}. Nothing was "
+                         "stored. Run again and keep every box ticked on the consent page.")
+    me = _call(s, "GET", "/about", params={"fields": "user(emailAddress)"})["user"]["emailAddress"]
+    if me.lower() != email.lower():
+        _revoke(creds)
+        raise DriveError(f"signed in as {me}, but the {account} account is {email}; nothing was stored. "
+                         f"Run `rcx drive login {account}` again and choose {email}.")
+    _kc().set_password(*_token_kc(account), creds.to_json())
+    return {"account": account, "email": me, "scopes": sorted(granted)}
+
+
+def logout(account: str) -> bool:
+    raw = _kc().get_password(*_token_kc(account))
+    if not raw:
+        return False
+    try:
+        from google.oauth2.credentials import Credentials
+
+        _revoke(Credentials.from_authorized_user_info(json.loads(raw)))
+    finally:
+        _kc().delete_password(*_token_kc(account))
+    return True
+
+
+def _revoke(creds) -> None:
+    import requests
+
+    tok = getattr(creds, "refresh_token", None) or getattr(creds, "token", None)
+    if tok:
+        try:
+            requests.post("https://oauth2.googleapis.com/revoke", data={"token": tok}, timeout=20)
+        except requests.RequestException:
+            pass
+
+
+def _authorized(creds):
+    from google.auth.transport.requests import AuthorizedSession
+
+    return AuthorizedSession(creds)
+
+
+def session(account: str):
+    """An authorised HTTP session for one account (refreshing and re-storing the token if needed)."""
+    from google.auth.exceptions import RefreshError
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+
+    if client_config(account) is None:
+        raise NotConfigured(f"rcx has no Drive OAuth client for {account} yet: run `rcx drive setup {account} "
+                            "--client-json FILE` (docs/RUNBOOK.md section 5)")
+    raw = _kc().get_password(*_token_kc(account))
+    if not raw:
+        raise NotConfigured(f"rcx has no Drive access for {account} yet: run `rcx drive login {account}` "
+                            "(one-time browser consent)")
+    creds = Credentials.from_authorized_user_info(json.loads(raw))
+    if not creds.valid:
+        try:
+            creds.refresh(Request())
+        except RefreshError as e:
+            reason = str(e.args[0]) if e.args else "refresh failed"
+            raise DriveError(f"Drive access for {account} expired or was revoked ({reason[:120]}); run "
+                             f"`rcx drive login {account}`") from None
+        _kc().set_password(*_token_kc(account), creds.to_json())
+    return _authorized(creds)
+
+
+# ------------------------------------------------------------------- HTTP ----
+
+def _call(s, method: str, path: str, *, params: dict | None = None, body: dict | None = None,
+          ok: tuple[int, ...] = (200,)) -> dict:
+    r = s.request(method, API + path, params=params, json=body, timeout=60)
+    if r.status_code in ok:
+        return r.json() if r.content else {}
+    try:
+        err = r.json().get("error", {})
+    except ValueError:
+        err = {}
+    msg = err.get("message") or (r.text or "")[:200]
+    blob = json.dumps(err)
+    if r.status_code == 403 and ("accessNotConfigured" in blob or "SERVICE_DISABLED" in blob):
+        msg = ("the Google Drive API is not enabled in rcx's Google Cloud project: enable "
+               "drive.googleapis.com there (it is free; no billing needed)")
+    raise DriveError(f"Drive API {method} {path.split('?')[0]}: HTTP {r.status_code}: {msg}", r.status_code)
+
+
+def _esc(v: str) -> str:
+    return v.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _q(*, parent: str | None = None, name: str | None = None, mime: str | None = None,
+       tag: str | None = None) -> str:
+    parts = ["trashed = false"]
+    if parent:
+        parts.append(f"'{_esc(parent)}' in parents")
+    if name is not None:
+        parts.append(f"name = '{_esc(name)}'")
+    if mime:
+        parts.append(f"mimeType = '{mime}'")
+    if tag:
+        parts.append(f"appProperties has {{ key='{TAG}' and value='{_esc(tag)}' }}")
+    return " and ".join(parts)
+
+
+def _list(s, q: str, fields: str = FIELDS) -> list[dict]:
+    out, token = [], None
+    while True:
+        params = {"q": q, "fields": f"nextPageToken,files({fields})", "pageSize": 1000, "spaces": "drive"}
+        if token:
+            params["pageToken"] = token
+        d = _call(s, "GET", "/files", params=params)
+        out += d.get("files", [])
+        token = d.get("nextPageToken")
+        if not token:
+            return out
+
+
+def _get(s, fid: str, fields: str = FIELDS) -> dict:
+    return _call(s, "GET", f"/files/{fid}", params={"fields": fields})
+
+
+# -------------------------------------------------------------- discovery ----
+
+def local_item_id(path: Path) -> str | None:
+    """Drive file ID of a Drive for desktop path (its com.google.drivefs.item-id attribute)."""
+    try:
+        r = subprocess.run(["xattr", "-p", "com.google.drivefs.item-id#S", str(path)],
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    v = r.stdout.strip()
+    return v if r.returncode == 0 and re.fullmatch(r"[A-Za-z0-9_-]{10,}", v) else None
+
+
+def _ids() -> dict:
+    return util.read_json(paths.STATE / "drive_ids.json", default={}) or {}
+
+
+def _save_ids(acct_role: str, upd: dict) -> None:
+    d = _ids()
+    d.setdefault(acct_role, {}).update(upd)
+    util.write_json(paths.STATE / "drive_ids.json", d)
+
+
+def _child_folder(s, parent: str, name: str, candidates: list[str | None]) -> dict:
+    """The unique non-trashed folder `name` directly under `parent`: try known IDs, then search."""
+    for fid in candidates:
+        if not fid:
+            continue
+        try:
+            f = _get(s, fid)
+        except DriveError:
+            continue
+        if f.get("name") == name and f.get("mimeType") == FOLDER and not f.get("trashed") \
+                and parent in (f.get("parents") or []):
+            return f
+    found = _list(s, _q(parent=parent, name=name, mime=FOLDER))
+    if not found:
+        raise Missing(f"folder '{name}' is not on Google Drive (yet)")
+    if len(found) > 1:
+        raise DriveError(f"expected exactly one folder '{name}' (parent {parent}), found {len(found)}")
+    return found[0]
+
+
+def primary_tree(s) -> dict:
+    """{'my_drive', 'root', 'datasets'} file IDs of the primary's My Drive/<drive_root>, verified."""
+    from rcx import storage
+
+    acct = config.primary_account()
+    root_name = config.account(acct).drive_root
+    cache = _ids().get("primary", {})
+    my_drive = _get(s, "root", "id")["id"]
+    local = storage.local_root(acct)
+    root = _child_folder(s, my_drive, root_name, [cache.get("root"), local_item_id(local) if local else None])
+    ds = _child_folder(s, root["id"], "datasets",
+                       [cache.get("datasets"), local_item_id(local / "datasets") if local else None])
+    _save_ids("primary", {"my_drive": my_drive, "root": root["id"], "datasets": ds["id"]})
+    return {"my_drive": my_drive, "root": root["id"], "datasets": ds["id"]}
+
+
+def dataset_folder(s, tree: dict, name: str, version: str) -> dict:
+    """The dataset version folder. Its parent chain must be ResearchCompute/datasets/<name>/<version>."""
+    from rcx import storage
+
+    local = storage.local_root(config.primary_account())
+    lname = local / "datasets" / name if local else None
+    nf = _child_folder(s, tree["datasets"], name, [local_item_id(lname) if lname and lname.exists() else None])
+    vf = _child_folder(s, nf["id"], version,
+                       [local_item_id(lname / version) if lname and (lname / version).exists() else None])
+    return vf
+
+
+def walk(s, folder_id: str) -> dict[str, dict]:
+    """Every file below a folder, keyed by path relative to it. Duplicate names raise."""
+    found: dict[str, dict] = {}
+    stack = [(folder_id, "")]
+    while stack:
+        fid, prefix = stack.pop()
+        for f in _list(s, _q(parent=fid), fields="id,name,mimeType,size,sha256Checksum"):
+            rel = prefix + f["name"]
+            if f["mimeType"] == FOLDER:
+                stack.append((f["id"], rel + "/"))
+            elif rel in found:
+                raise DriveError(f"two files named {rel} in the dataset folder on Drive; rcx cannot tell which "
+                                 "is the dataset file")
+            else:
+                found[rel] = f
+    return found
+
+
+def verify_files(s, folder_id: str, files: list[dict]) -> dict:
+    """Compare a manifest (path, size, sha256) with what this account sees on Drive."""
+    found = walk(s, folder_id)
+    res = {"files": len(files), "verified": 0, "missing": [], "mismatched": [], "pending": []}
+    listed = {m["path"] for m in files}
+    res["extra"] = sorted(p for p in found if p not in listed and p != "manifest.json"
+                          and not Path(p).name.startswith(("._", ".DS_Store")))
+    for m in files:
+        f = found.get(m["path"])
+        if not f:
+            res["missing"].append(m["path"])
+        elif int(f.get("size", -1)) != int(m["size"]):
+            res["mismatched"].append(m["path"])
+        elif not f.get("sha256Checksum"):
+            res["pending"].append(m["path"])          # Drive has not computed it yet
+        elif f["sha256Checksum"] != m["sha256"]:
+            res["mismatched"].append(m["path"])
+        else:
+            res["verified"] += 1
+    res["ok"] = res["verified"] == len(files) and not res["extra"]
+    return res
+
+
+def _permissions(s, fid: str) -> list[dict]:
+    out, token = [], None
+    while True:
+        params = {"fields": "nextPageToken,permissions(id,type,role,emailAddress,permissionDetails(inherited,"
+                            "inheritedFrom))", "pageSize": 100}
+        if token:
+            params["pageToken"] = token
+        r = _call(s, "GET", f"/files/{fid}/permissions", params=params)
+        out += r.get("permissions", [])
+        token = r.get("nextPageToken")
+        if not token:
+            return out
+
+
+def _inherited(p: dict) -> bool:
+    return any(d.get("inherited") for d in p.get("permissionDetails") or [])
+
+
+# ---------------------------------------------------------------- sharing ----
+
+def _ensure_folder(s, parent: str, name: str, tag: str, owner_email: str) -> tuple[str, bool]:
+    mine = _list(s, _q(parent=parent, name=name, mime=FOLDER, tag=tag))
+    if len(mine) > 1:
+        raise DriveError(f"{owner_email}: {len(mine)} rcx folders named '{name}' in one place; keep one")
+    if mine:
+        return mine[0]["id"], False
+    others = _list(s, _q(parent=parent, name=name))
+    if others:
+        raise DriveError(f"{owner_email} already has a '{name}' that rcx did not create, which would make the "
+                         "path ambiguous on the runtime. Rename or remove it (rcx never changes it), then retry.")
+    f = _call(s, "POST", "/files", params={"fields": "id"},
+              body={"name": name, "mimeType": FOLDER, "parents": [parent], "appProperties": {TAG: tag}})
+    return f["id"], True
+
+
+def _ensure_shortcut(s, parent: str, name: str, target: str, owner_email: str) -> tuple[str, bool]:
+    items = _list(s, _q(parent=parent, name=name), fields="id,name,mimeType,shortcutDetails")
+    for it in items:
+        if it["mimeType"] == SHORTCUT and (it.get("shortcutDetails") or {}).get("targetId") == target:
+            return it["id"], False
+    if items:
+        raise DriveError(f"{owner_email}: '{name}' exists but is not a shortcut to this dataset; rename or remove it")
+    f = _call(s, "POST", "/files", params={"fields": "id,shortcutDetails"},
+              body={"name": name, "mimeType": SHORTCUT, "parents": [parent],
+                    "shortcutDetails": {"targetId": target}})
+    return f["id"], True
+
+
+def ensure_shared(name: str, version: str, to_account: str, files: list[dict], classification: str) -> dict:
+    """Idempotently give `to_account` read-only access to exactly one registered dataset version, plus a
+    shortcut at its My Drive/<root>-shared/datasets/<name>/<version>, and verify both sides. Serialised, so
+    two jobs never create two copies of the shared folders."""
+    from rcx import paths, util
+
+    with util.file_lock(paths.STATE / "drive-share.lock"):
+        return _ensure_shared(name, version, to_account, files, classification)
+
+
+def _ensure_shared(name: str, version: str, to_account: str, files: list[dict], classification: str) -> dict:
+    primary = config.primary_account()
+    if to_account == primary:
+        raise DriveError("the primary owns the data; nothing to share")
+    if classification not in SHAREABLE:
+        raise DriveError(f"dataset {name} is classified '{classification}'; rcx only shares "
+                         f"{', '.join(SHAREABLE)} datasets")
+    email = config.account(to_account).email
+    ps, ss = session(primary), session(to_account)
+    tree = primary_tree(ps)
+    vf = dataset_folder(ps, tree, name, version)
+    rec: dict[str, Any] = {"account": to_account, "email": email, "folder_id": vf["id"],
+                           "path": f"datasets/{name}/{version}"}
+
+    perms = _permissions(ps, vf["id"])
+    rec["public_exposure"] = [p["type"] for p in perms if p.get("type") in ("anyone", "domain")]
+    mine = [p for p in perms if p.get("type") == "user" and (p.get("emailAddress") or "").lower() == email.lower()]
+    stronger = [p["role"] for p in mine if p.get("role") not in ("reader", "commenter")]
+    if stronger:
+        raise DriveError(f"{email} already has '{stronger[0]}' access to datasets/{name}/{version} (granted outside "
+                         "rcx); rcx only works with read-only access. Change it to Viewer in Drive, then retry.")
+    rec["broader_access"] = bool(mine) and all(_inherited(p) for p in mine)
+    own = [p for p in mine if not _inherited(p)]
+    if own or mine:
+        perm, rec["permission_created"] = (own or mine)[0], False
+    else:
+        perm = _call(ps, "POST", f"/files/{vf['id']}/permissions",
+                     params={"sendNotificationEmail": "false", "fields": "id,type,role,emailAddress"},
+                     body={"type": "user", "role": "reader", "emailAddress": email})
+        rec["permission_created"] = True
+    rec["permission_id"], rec["role"] = perm.get("id"), perm.get("role")
+
+    shared = f"{config.account(primary).drive_root}-shared"
+    top, c1 = _ensure_folder(ss, "root", shared, "shared-root", email)
+    dsd, c2 = _ensure_folder(ss, top, "datasets", "shared-datasets", email)
+    nd, c3 = _ensure_folder(ss, dsd, name, f"dataset:{name}", email)
+    sc, c4 = _ensure_shortcut(ss, nd, version, vf["id"], email)
+    rec.update(shared_root_id=top, shortcut_id=sc, created=[k for k, c in
+               (("shared-root", c1), ("datasets", c2), (name, c3), ("shortcut", c4)) if c])
+    _save_ids(to_account, {"shared_root": top, "shared_datasets": dsd})
+
+    target = _get(ss, vf["id"], "id,name,capabilities(canDownload)")
+    rec["secondary_can_download"] = bool((target.get("capabilities") or {}).get("canDownload"))
+    rec["secondary_view"] = verify_files(ss, vf["id"], files)
+    rec["ok"] = rec["secondary_can_download"] and rec["role"] in ("reader", "commenter") \
+        and not rec["secondary_view"]["missing"] and not rec["secondary_view"]["mismatched"] \
+        and not rec["secondary_view"]["extra"]
+    rec["runtime_path"] = f"MyDrive/{shared}/datasets/{name}/{version}"
+    return rec
+
+
+def unshare(name: str, version: str, from_account: str) -> dict:
+    """Remove `from_account`'s access to one dataset version and its rcx shortcut."""
+    primary = config.primary_account()
+    email = config.account(from_account).email
+    ps, ss = session(primary), session(from_account)
+    vf = dataset_folder(ps, primary_tree(ps), name, version)
+    removed = 0
+    for p in _permissions(ps, vf["id"]):
+        if p.get("type") == "user" and (p.get("emailAddress") or "").lower() == email.lower() and not _inherited(p):
+            _call(ps, "DELETE", f"/files/{vf['id']}/permissions/{p['id']}", ok=(200, 204))
+            removed += 1
+    shortcuts = 0
+    for it in _list(ss, _q(name=version, mime=SHORTCUT), fields="id,shortcutDetails"):
+        if (it.get("shortcutDetails") or {}).get("targetId") == vf["id"]:
+            _call(ss, "DELETE", f"/files/{it['id']}", ok=(200, 204))
+            shortcuts += 1
+    return {"permissions_removed": removed, "shortcuts_removed": shortcuts}
+
+
+# ----------------------------------------------------------------- status ----
+
+def status(live: bool = True) -> list[dict]:
+    rows = []
+    for name, acct in config.accounts().items():
+        try:
+            client = client_config(name)
+        except Exception:
+            client = None
+        row = {"account": name, "email": acct.email, "client": client is not None, "token": False,
+               "project": (client or {}).get("installed", {}).get("project_id"),
+               "scopes": scopes_for(name), "verified": None, "error": None}
+        try:
+            row["token"] = has_token(name)
+            if live and row["token"] and client:
+                s = session(name)
+                me = _call(s, "GET", "/about", params={"fields": "user(emailAddress)"})["user"]["emailAddress"]
+                row["verified"] = me.lower() == acct.email.lower()
+                if not row["verified"]:
+                    row["error"] = f"token belongs to {me}"
+        except DriveError as e:
+            row["error"] = str(e)
+        rows.append(row)
+    return rows

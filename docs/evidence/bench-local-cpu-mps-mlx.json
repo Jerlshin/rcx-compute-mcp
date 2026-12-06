@@ -1,0 +1,293 @@
+{
+ "meta": {
+  "devices": [
+   "cpu",
+   "mps",
+   "mlx"
+  ],
+  "seconds": 107.7,
+  "torch": "2.15.0",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "gpu": null,
+  "mlx": "0.32.5"
+ },
+ "results": [
+  {
+   "backend": "torch",
+   "device": "cpu",
+   "test": "matmul",
+   "dtype": "fp32",
+   "size": 1024,
+   "value": 1.255,
+   "unit": "TFLOP/s",
+   "rel_err": "5.74e-07",
+   "note": null
+  },
+  {
+   "backend": "torch",
+   "device": "cpu",
+   "test": "matmul",
+   "dtype": "fp32",
+   "size": 2048,
+   "value": 1.423,
+   "unit": "TFLOP/s",
+   "rel_err": "5.74e-07",
+   "note": null
+  },
+  {
+   "backend": "torch",
+   "device": "cpu",
+   "test": "matmul",
+   "dtype": "bf16",
+   "size": 1024,
+   "value": 0.002,
+   "unit": "TFLOP/s",
+   "rel_err": "2.88e-03",
+   "note": null
+  },
+  {
+   "backend": "torch",
+   "device": "cpu",
+   "test": "cnn-train",
+   "dtype": "fp32",
+   "size": "batch128",
+   "value": 1060.8,
+   "unit": "images/s",
+   "peak_mem_mb": 569.1,
+   "note": "21 steps, final loss 0.002; mem=process peak RSS (whole process, monotonic); amp=-"
+  },
+  {
+   "backend": "torch",
+   "device": "cpu",
+   "test": "cnn-train",
+   "dtype": "amp",
+   "size": "batch128",
+   "value": 411.1,
+   "unit": "images/s",
+   "peak_mem_mb": 592.3,
+   "note": "9 steps, final loss 0.007; mem=process peak RSS (whole process, monotonic); amp=torch.bfloat16"
+  },
+  {
+   "backend": "torch",
+   "device": "cpu",
+   "test": "transformer-train",
+   "dtype": "fp32",
+   "size": "batch32",
+   "value": 26586.0,
+   "unit": "tokens/s",
+   "peak_mem_mb": 826.6,
+   "note": "17 steps, final loss 1.045; mem=process peak RSS (whole process, monotonic); amp=-"
+  },
+  {
+   "backend": "torch",
+   "device": "cpu",
+   "test": "transformer-train",
+   "dtype": "amp",
+   "size": "batch32",
+   "value": 420.2,
+   "unit": "tokens/s",
+   "peak_mem_mb": 903.2,
+   "note": "1 steps, final loss 6.251; mem=process peak RSS (whole process, monotonic); amp=torch.bfloat16"
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "matmul",
+   "dtype": "fp32",
+   "note": "unsupported: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float"
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "matmul",
+   "dtype": "fp16",
+   "note": "unsupported: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float"
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "matmul",
+   "dtype": "bf16",
+   "note": "unsupported: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float"
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "cnn-train",
+   "dtype": "fp32",
+   "size": "batch128",
+   "value": 6497.9,
+   "unit": "images/s",
+   "peak_mem_mb": 1092.2,
+   "note": "155 steps, final loss 0.000; mem=max torch.mps.driver_allocated_memory (sampled); amp=-"
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "cnn-train",
+   "dtype": "amp",
+   "size": "batch128",
+   "value": 8564.2,
+   "unit": "images/s",
+   "peak_mem_mb": 1093.4,
+   "note": "199 steps, final loss 0.000; mem=max torch.mps.driver_allocated_memory (sampled); amp=torch.float16"
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "transformer-train",
+   "dtype": "fp32",
+   "size": "batch32",
+   "value": 45954.0,
+   "unit": "tokens/s",
+   "peak_mem_mb": 1169.6,
+   "note": "29 steps, final loss 0.066; mem=max torch.mps.driver_allocated_memory (sampled); amp=-"
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "transformer-train",
+   "dtype": "amp",
+   "size": "batch32",
+   "value": 95189.3,
+   "unit": "tokens/s",
+   "peak_mem_mb": 1215.6,
+   "note": "60 steps, final loss 0.002; mem=max torch.mps.driver_allocated_memory (sampled); amp=torch.float16"
+  },
+  {
+   "backend": "mlx",
+   "device": "gpu(metal)",
+   "test": "matmul",
+   "dtype": "fp32",
+   "size": 1024,
+   "value": 3.736,
+   "unit": "TFLOP/s",
+   "rel_err": "7.70e-04"
+  },
+  {
+   "backend": "mlx",
+   "device": "gpu(metal)",
+   "test": "matmul",
+   "dtype": "fp32",
+   "size": 2048,
+   "value": 5.185,
+   "unit": "TFLOP/s",
+   "rel_err": "7.70e-04"
+  },
+  {
+   "backend": "mlx",
+   "device": "gpu(metal)",
+   "test": "matmul",
+   "dtype": "fp32",
+   "size": 4096,
+   "value": 5.623,
+   "unit": "TFLOP/s",
+   "rel_err": "7.70e-04"
+  },
+  {
+   "backend": "mlx",
+   "device": "gpu(metal)",
+   "test": "matmul",
+   "dtype": "fp16",
+   "size": 1024,
+   "value": 4.73,
+   "unit": "TFLOP/s",
+   "rel_err": "3.60e-04"
+  },
+  {
+   "backend": "mlx",
+   "device": "gpu(metal)",
+   "test": "matmul",
+   "dtype": "fp16",
+   "size": 2048,
+   "value": 7.283,
+   "unit": "TFLOP/s",
+   "rel_err": "3.60e-04"
+  },
+  {
+   "backend": "mlx",
+   "device": "gpu(metal)",
+   "test": "matmul",
+   "dtype": "fp16",
+   "size": 4096,
+   "value": 6.477,
+   "unit": "TFLOP/s",
+   "rel_err": "3.60e-04"
+  },
+  {
+   "backend": "mlx",
+   "device": "gpu(metal)",
+   "test": "matmul",
+   "dtype": "bf16",
+   "size": 1024,
+   "value": 4.147,
+   "unit": "TFLOP/s",
+   "rel_err": "2.88e-03"
+  },
+  {
+   "backend": "mlx",
+   "device": "gpu(metal)",
+   "test": "matmul",
+   "dtype": "bf16",
+   "size": 2048,
+   "value": 7.097,
+   "unit": "TFLOP/s",
+   "rel_err": "2.88e-03"
+  },
+  {
+   "backend": "mlx",
+   "device": "gpu(metal)",
+   "test": "matmul",
+   "dtype": "bf16",
+   "size": 4096,
+   "value": 6.854,
+   "unit": "TFLOP/s",
+   "rel_err": "2.88e-03"
+  },
+  {
+   "backend": "mlx",
+   "device": "gpu(metal)",
+   "test": "cnn-train",
+   "dtype": "fp32",
+   "size": "batch128",
+   "value": 5298.0,
+   "unit": "images/s",
+   "peak_mem_mb": 691.1,
+   "note": "104 steps, final loss 0.000; mem=mlx peak; bf16 = whole model in bf16, not autocast"
+  },
+  {
+   "backend": "mlx",
+   "device": "gpu(metal)",
+   "test": "cnn-train",
+   "dtype": "bf16-pure",
+   "size": "batch128",
+   "value": 7247.9,
+   "unit": "images/s",
+   "peak_mem_mb": 382.5,
+   "note": "142 steps, final loss 0.000; mem=mlx peak; bf16 = whole model in bf16, not autocast"
+  },
+  {
+   "backend": "mlx",
+   "device": "gpu(metal)",
+   "test": "transformer-train",
+   "dtype": "fp32",
+   "size": "batch32",
+   "value": 68773.1,
+   "unit": "tokens/s",
+   "peak_mem_mb": 906.9,
+   "note": "43 steps, final loss 0.014; mem=mlx peak; bf16 = whole model in bf16, not autocast"
+  },
+  {
+   "backend": "mlx",
+   "device": "gpu(metal)",
+   "test": "transformer-train",
+   "dtype": "bf16-pure",
+   "size": "batch32",
+   "value": 152366.1,
+   "unit": "tokens/s",
+   "peak_mem_mb": 535.1,
+   "note": "93 steps, final loss 0.005; mem=mlx peak; bf16 = whole model in bf16, not autocast"
+  }
+ ]
+}

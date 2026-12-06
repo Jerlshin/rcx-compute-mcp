@@ -1,0 +1,157 @@
+{
+ "meta": {
+  "devices": [
+   "cuda"
+  ],
+  "seconds": 28.1,
+  "torch": "2.14.1+cu130",
+  "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "machine": "x86_64",
+  "gpu": "Tesla T4"
+ },
+ "results": [
+  {
+   "backend": "torch",
+   "device": "cuda",
+   "test": "matmul",
+   "dtype": "fp32",
+   "size": 1024,
+   "value": 3.659,
+   "unit": "TFLOP/s",
+   "rel_err": "2.63e-07",
+   "note": "tf32 off"
+  },
+  {
+   "backend": "torch",
+   "device": "cuda",
+   "test": "matmul",
+   "dtype": "fp32",
+   "size": 2048,
+   "value": 4.097,
+   "unit": "TFLOP/s",
+   "rel_err": "2.63e-07",
+   "note": "tf32 off"
+  },
+  {
+   "backend": "torch",
+   "device": "cuda",
+   "test": "matmul",
+   "dtype": "fp32",
+   "size": 4096,
+   "value": 4.214,
+   "unit": "TFLOP/s",
+   "rel_err": "2.63e-07",
+   "note": "tf32 off"
+  },
+  {
+   "backend": "torch",
+   "device": "cuda",
+   "test": "matmul",
+   "dtype": "fp16",
+   "size": 1024,
+   "value": 24.481,
+   "unit": "TFLOP/s",
+   "rel_err": "3.60e-04",
+   "note": "tf32 off"
+  },
+  {
+   "backend": "torch",
+   "device": "cuda",
+   "test": "matmul",
+   "dtype": "fp16",
+   "size": 2048,
+   "value": 21.934,
+   "unit": "TFLOP/s",
+   "rel_err": "3.60e-04",
+   "note": "tf32 off"
+  },
+  {
+   "backend": "torch",
+   "device": "cuda",
+   "test": "matmul",
+   "dtype": "fp16",
+   "size": 4096,
+   "value": 23.269,
+   "unit": "TFLOP/s",
+   "rel_err": "3.60e-04",
+   "note": "tf32 off"
+  },
+  {
+   "backend": "torch",
+   "device": "cuda",
+   "test": "matmul",
+   "dtype": "bf16",
+   "size": 1024,
+   "value": 3.056,
+   "unit": "TFLOP/s",
+   "rel_err": "2.88e-03",
+   "note": "tf32 off"
+  },
+  {
+   "backend": "torch",
+   "device": "cuda",
+   "test": "matmul",
+   "dtype": "bf16",
+   "size": 2048,
+   "value": 2.791,
+   "unit": "TFLOP/s",
+   "rel_err": "2.88e-03",
+   "note": "tf32 off"
+  },
+  {
+   "backend": "torch",
+   "device": "cuda",
+   "test": "matmul",
+   "dtype": "bf16",
+   "size": 4096,
+   "value": 2.421,
+   "unit": "TFLOP/s",
+   "rel_err": "2.88e-03",
+   "note": "tf32 off"
+  },
+  {
+   "backend": "torch",
+   "device": "cuda",
+   "test": "cnn-train",
+   "dtype": "fp32",
+   "size": "batch128",
+   "value": 19772.9,
+   "unit": "images/s",
+   "peak_mem_mb": 149.8,
+   "note": "399 steps, final loss 0.000; mem=torch.cuda.max_memory_allocated; amp=-"
+  },
+  {
+   "backend": "torch",
+   "device": "cuda",
+   "test": "cnn-train",
+   "dtype": "amp",
+   "size": "batch128",
+   "value": 28318.6,
+   "unit": "images/s",
+   "peak_mem_mb": 130.9,
+   "note": "400 steps, final loss 0.000; mem=torch.cuda.max_memory_allocated; amp=torch.float16"
+  },
+  {
+   "backend": "torch",
+   "device": "cuda",
+   "test": "transformer-train",
+   "dtype": "fp32",
+   "size": "batch32",
+   "value": 118316.3,
+   "unit": "tokens/s",
+   "peak_mem_mb": 399.4,
+   "note": "73 steps, final loss 0.001; mem=torch.cuda.max_memory_allocated; amp=-"
+  },
+  {
+   "backend": "torch",
+   "device": "cuda",
+   "test": "transformer-train",
+   "dtype": "amp",
+   "size": "batch32",
+   "value": 276979.4,
+   "unit": "tokens/s",
+   "peak_mem_mb": 336.2,
+   "note": "170 steps, final loss 0.000; mem=torch.cuda.max_memory_allocated; amp=torch.float16"
+  }
+ ]
+}

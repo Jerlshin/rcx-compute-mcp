@@ -1,0 +1,39 @@
+# rcx keeps machine-specific state next to the code; none of it belongs in version control.
+# Local configuration (account emails, Drive paths): start from config.example.toml
+config.toml
+# runtime state, job runs, ledgers, approvals, consent URLs, logs
+state/
+runs/
+# private interpreter
+venv/
+.venv/
+# generated at install time from the installed google-colab-cli package (Apache-2.0)
+skills/colab-operator/
+# credentials must never be committed, whatever their name
+client_secret*.json
+*credentials*.json
+*token*.json
+!docs/evidence/*.json
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+# acceptance workload outputs
+examples/acceptance/results/
+examples/acceptance/.venv/
+/acceptance/
+# caches and build artifacts
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+.DS_Store
+
+# machine-specific notes (full local audit, account inventory): never published
+local/

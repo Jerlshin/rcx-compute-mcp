@@ -1,0 +1,12 @@
+22:02:46 provisioning T4 on primary ...
+22:02:51 runtime rcx-20261205-220215-3442d1 ready (endpoint <endpoint>); burn rate 1.32 CU/h [observed (provider burn-rate delta)]
+22:03:57 uploaded 5 file(s)
+22:03:57 mounting Google Drive on the runtime (non-interactive)
+22:04:22 Google asks for one-time Drive consent for <primary-account>. Open the URL in ~/.research-compute/runs/j-20261205-220215-3442d1/drive_consent_url.txt while signed in as <primary-account>; rcx retries the mount automatically.
+22:04:22 durable storage is required; retrying the mount for up to 10 min
+22:05:19 Drive mounted after consent
+22:05:19 runner launched
+22:06:10 GPU verified on runtime: Tesla T4 15360 MB, driver 580.82.07, CUDA 13.0
+22:06:10 remote state: succeeded
+22:06:14 artifacts fetched to ~/.research-compute/runs/j-20261205-220215-3442d1/outputs (0.2 MB; 0 file(s) left on Drive/runtime); 8 file(s) match the runtime's sha256 manifest
+22:06:19 runtime rcx-20261205-220215-3442d1 released; provider no longer lists endpoint <endpoint> (account now 0 runtime(s), 0.0 CU/h)

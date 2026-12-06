@@ -1,0 +1,158 @@
+{
+ "meta": {
+  "devices": [
+   "mps"
+  ],
+  "seconds": 28.4,
+  "torch": "2.15.0",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "gpu": null,
+  "mlx": "0.32.5"
+ },
+ "results": [
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "matmul",
+   "dtype": "fp32",
+   "size": 1024,
+   "value": 2.625,
+   "unit": "TFLOP/s",
+   "rel_err": "5.73e-07",
+   "note": null
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "matmul",
+   "dtype": "fp32",
+   "size": 2048,
+   "value": 2.801,
+   "unit": "TFLOP/s",
+   "rel_err": "5.73e-07",
+   "note": null
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "matmul",
+   "dtype": "fp32",
+   "size": 4096,
+   "value": 2.782,
+   "unit": "TFLOP/s",
+   "rel_err": "5.73e-07",
+   "note": null
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "matmul",
+   "dtype": "fp16",
+   "size": 1024,
+   "value": 9.029,
+   "unit": "TFLOP/s",
+   "rel_err": "3.60e-04",
+   "note": null
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "matmul",
+   "dtype": "fp16",
+   "size": 2048,
+   "value": 11.39,
+   "unit": "TFLOP/s",
+   "rel_err": "3.60e-04",
+   "note": null
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "matmul",
+   "dtype": "fp16",
+   "size": 4096,
+   "value": 11.498,
+   "unit": "TFLOP/s",
+   "rel_err": "3.60e-04",
+   "note": null
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "matmul",
+   "dtype": "bf16",
+   "size": 1024,
+   "value": 8.993,
+   "unit": "TFLOP/s",
+   "rel_err": "2.88e-03",
+   "note": null
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "matmul",
+   "dtype": "bf16",
+   "size": 2048,
+   "value": 11.319,
+   "unit": "TFLOP/s",
+   "rel_err": "2.88e-03",
+   "note": null
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "matmul",
+   "dtype": "bf16",
+   "size": 4096,
+   "value": 11.306,
+   "unit": "TFLOP/s",
+   "rel_err": "2.88e-03",
+   "note": null
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "cnn-train",
+   "dtype": "fp32",
+   "size": "batch128",
+   "value": 7844.3,
+   "unit": "images/s",
+   "peak_mem_mb": 1092.2,
+   "note": "175 steps, final loss 0.000; mem=max torch.mps.driver_allocated_memory (sampled); amp=-"
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "cnn-train",
+   "dtype": "amp",
+   "size": "batch128",
+   "value": 11022.4,
+   "unit": "images/s",
+   "peak_mem_mb": 1092.4,
+   "note": "237 steps, final loss 0.000; mem=max torch.mps.driver_allocated_memory (sampled); amp=torch.float16"
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "transformer-train",
+   "dtype": "fp32",
+   "size": "batch32",
+   "value": 63540.0,
+   "unit": "tokens/s",
+   "peak_mem_mb": 1168.6,
+   "note": "40 steps, final loss 0.011; mem=max torch.mps.driver_allocated_memory (sampled); amp=-"
+  },
+  {
+   "backend": "torch",
+   "device": "mps",
+   "test": "transformer-train",
+   "dtype": "amp",
+   "size": "batch32",
+   "value": 101408.8,
+   "unit": "tokens/s",
+   "peak_mem_mb": 1214.6,
+   "note": "63 steps, final loss 0.002; mem=max torch.mps.driver_allocated_memory (sampled); amp=torch.float16"
+  }
+ ]
+}

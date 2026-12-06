@@ -1,0 +1,307 @@
+{
+ "job": {
+  "id": "j-20261205-220215-3442d1",
+  "created": 1796504563.78944,
+  "updated": 1796504781.265162,
+  "state": "succeeded",
+  "account": "primary",
+  "target": "colab",
+  "accelerator": "T4",
+  "session": "rcx-20261205-220215-3442d1",
+  "repo": "~/.research-compute/acceptance",
+  "snapshot_hash": "f02ff1c0b9e6a2374eec17462474aa2e2b5ab96d0baf387c103d53b8d989e507",
+  "est_cu": 0.073,
+  "budget_cu": 0.5,
+  "max_hours": 0.1,
+  "approval": {
+   "method": "dialog",
+   "ts": 1796504563.762795
+  },
+  "pid": 53167,
+  "spec": {
+   "runs": [
+    {
+     "id": "r0",
+     "command": "bash acceptance.sh",
+     "env": {
+      "RCX_ACC_DATASET": "rcx-acc-synth"
+     }
+    }
+   ],
+   "repo": "~/.research-compute/acceptance",
+   "kind": "smoke",
+   "target": "colab",
+   "accelerator": "T4",
+   "account": "primary",
+   "max_hours": 0.1,
+   "budget_cu": 0.5,
+   "high_mem": false,
+   "snapshot_mode": "committed",
+   "includes": [],
+   "env_mode": "colab",
+   "keep_frameworks": false,
+   "setup": [],
+   "datasets": [
+    "rcx-acc-synth"
+   ],
+   "experiment": "rcx-acceptance",
+   "keep_runtime": false,
+   "fetch_checkpoints": true,
+   "require_drive": true,
+   "use_drive": true,
+   "secret_env": [],
+   "fallback_accelerators": [],
+   "stage_hf_cache": false,
+   "persist_hf_cache": false,
+   "resume_from": "/content/drive/MyDrive/ResearchCompute/runs/acceptance/rcx-acceptance/j-20261205-215800-981cf6",
+   "resume_of": "j-20261205-215800-981cf6",
+   "params_b": null,
+   "method": null,
+   "precision": "bf16",
+   "vram_gb": null,
+   "ram_gb": null,
+   "needs_cuda": null,
+   "stop_on_failure": true
+  },
+  "result": {
+   "phase": "done",
+   "timeline": {
+    "provisioning": 1796504563.989281,
+    "provisioned": 1796504571.894954,
+    "uploading": 1796504571.8984509,
+    "uploaded": 1796504637.743715,
+    "drive": 1796504719.520409,
+    "launching": 1796504719.52763,
+    "launched": 1796504719.533695,
+    "fetching": 1796504770.754522,
+    "done": 1796504781.265155
+   },
+   "rate": 1.32,
+   "rate_source": "observed (provider burn-rate delta)",
+   "provisioned_at": 1796504571.894901,
+   "endpoint": "<endpoint>",
+   "balance_before": 600.0,
+   "drive_mounted": true,
+   "launched_at": 1796504719.533686,
+   "drive_quota": {
+    "total_bytes": 253055008768,
+    "used_bytes": 12755755008,
+    "free_bytes": 240299253760,
+    "ts": 1796504770.7441,
+    "job": "j-20261205-220215-3442d1",
+    "source": "Drive mount on the runtime (drivefs df) [provider-reported]"
+   },
+   "gpu": {
+    "name": "Tesla T4",
+    "memory_total_mb": 15360,
+    "driver": "580.82.07",
+    "cuda": "13.0"
+   },
+   "artifacts": {
+    "fetched": true,
+    "dir": "~/.research-compute/runs/j-20261205-220215-3442d1/outputs",
+    "bytes": 195151,
+    "skipped": [],
+    "verified_files": 8,
+    "mismatched_files": []
+   },
+   "primary_copy": null,
+   "release": {
+    "verified": true,
+    "log": [
+     "stop -s rcx-20261205-220215-3442d1: exit 0"
+    ],
+    "balance_after": 600.0,
+    "rate_after": 0.0,
+    "assignments_after": 0
+   },
+   "balance_after": 600.0,
+   "ended": 1796504781.265126
+  }
+ },
+ "remote_status": {
+  "job_id": "j-20261205-220215-3442d1",
+  "state": "succeeded",
+  "started": 1796504723.7592058,
+  "deadline": 1796505083.7592058,
+  "host": "4ae9e692060b",
+  "runner_pid": 2118,
+  "runs": {
+   "r0": {
+    "state": "succeeded",
+    "command": "bash acceptance.sh",
+    "started": 1796504741.4239545,
+    "pid": 2217,
+    "exit_code": 0,
+    "ended": 1796504756.062628,
+    "tail": [
+     "  \"mounted\": true,",
+     "  \"quota_total_bytes\": 253055008768,",
+     "  \"used_bytes\": 12781989888,",
+     "  \"free_bytes\": 240273018880,",
+     "  \"visible_research_roots\": [",
+     "   \"ResearchCompute\"",
+     "  ]",
+     " },",
+     " \"cuda\": {",
+     "  \"available\": true,",
+     "  \"first_op_s\": 0.22,",
+     "  \"device\": \"Tesla T4\",",
+     "  \"vram_gb\": 15.64,",
+     "  \"capability\": \"7.5\",",
+     "  \"multiprocessors\": 40,",
+     "  \"torch_cuda\": \"13.0\",",
+     "  \"cudnn\": 92801,",
+     "  \"bf16_supported\": true,",
+     "  \"nvidia_smi\": \"Tesla T4, 15360 MiB, 580.82.07, 70.00 W, 1590 MHz\",",
+     "  \"matmul_rel_err_fp32_vs_fp64\": 4.080328265647353e-07,",
+     "  \"matmul_ok\": true",
+     " }",
+     "}",
+     "[ckpt] resumed from ckpt-0000100.pt at step 100; restored model, optimizer, scheduler (lr=0.00240869), RNG ['python', 'numpy', 'torch', 'batch_generator', 'cuda']",
+     "step 125/200 loss 2.28240 lr 0.00163446",
+     "step 150/200 loss 2.26733 lr 0.000819023",
+     "step 175/200 loss 2.30786 lr 0.000212338",
+     "step 200/200 loss 2.29809 lr 3.89646e-07",
+     "[check] {\"reference_gpu\": \"Tesla T4\", \"this_gpu\": \"Tesla T4\", \"compared_steps\": 200, \"resumed_at\": 100, \"max_abs_loss_diff_after_resume\": 0.0, \"max_abs_loss_diff_before_resume\": 0.0, \"param_digest_equal\": true, \"did_not_restart\": true, \"pass\": true}",
+     "[done] resume: steps 100->200 final loss 2.29809 digest 46dd159b4ab97c97 in 1.92s on cuda"
+    ]
+   }
+  },
+  "events": [
+   [
+    1796504726.707809,
+    "Drive run directory: /content/drive/MyDrive/ResearchCompute/runs/acceptance/rcx-acceptance/j-20261205-220215-3442d1"
+   ],
+   [
+    1796504726.719637,
+    "snapshot f02ff1c0b9e6 extracted"
+   ],
+   [
+    1796504733.7124887,
+    "env-mode colab: kept 37 CUDA framework pin(s) and 10 compatible preinstalled package(s) at Colab's versions; installing 5 (use --env-mode locked for exact pins)"
+   ],
+   [
+    1796504733.7129881,
+    "installing dependencies"
+   ],
+   [
+    1796504734.2700806,
+    "staging dataset rcx-acc-synth -> /content/rcx-data/rcx-acc-synth (local SSD)"
+   ],
+   [
+    1796504738.0831022,
+    "dataset rcx-acc-synth: 1 file(s) verified (sha256)"
+   ],
+   [
+    1796504738.0835135,
+    "dataset rcx-acc-synth staged in 4s"
+   ],
+   [
+    1796504741.4195242,
+    "restored 3 checkpoint file(s) from /content/drive/MyDrive/ResearchCompute/runs/acceptance/rcx-acceptance/j-20261205-215800-981cf6"
+   ],
+   [
+    1796504741.4206066,
+    "run r0: bash acceptance.sh"
+   ],
+   [
+    1796504756.0636868,
+    "run r0 succeeded (exit 0)"
+   ],
+   [
+    1796504756.2676861,
+    "integrity: 8 file(s) hashed; Drive copies verified 8, missing 0, mismatched 0"
+   ],
+   [
+    1796504756.3316019,
+    "artifacts packaged: 0.2 MB in 1 part(s), 0 file(s) left on runtime/Drive"
+   ]
+  ],
+  "drive": {
+   "dir": "/content/drive/MyDrive/ResearchCompute/runs/acceptance/rcx-acceptance/j-20261205-220215-3442d1",
+   "last_sync": 1796504756.3099277,
+   "files_copied": 0
+  },
+  "updated": 1796504756.3319154,
+  "elapsed_s": 32.572710275650024,
+  "env": {
+   "python": "3.13.16",
+   "gpus": [
+    {
+     "name": "Tesla T4",
+     "memory_total_mb": 15360,
+     "memory_used_mb": 0,
+     "util_pct": 0,
+     "driver": "580.82.07"
+    }
+   ],
+   "tpu": null,
+   "cuda": "13.0",
+   "torch": {
+    "version": "2.14.1+cu130",
+    "cuda_available": true,
+    "cuda": "13.0"
+   },
+   "disk_free_gb": 252.9,
+   "disk_total_gb": 253.1,
+   "cpu_count": 2,
+   "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+   "drive": {
+    "total_bytes": 253055008768,
+    "used_bytes": 12755755008,
+    "free_bytes": 240299253760
+   },
+   "ram_gb": 13.3
+  },
+  "gpus": [
+   {
+    "name": "Tesla T4",
+    "memory_total_mb": 15360,
+    "memory_used_mb": 321,
+    "util_pct": 18,
+    "driver": "580.82.07"
+   }
+  ],
+  "tail": [
+   "  \"path\": \"/content\",",
+   "  \"total_gb\": 253.1,",
+   "  \"free_gb\": 252.9",
+   " },",
+   " \"drive\": {",
+   "  \"mounted\": true,",
+   "  \"quota_total_bytes\": 253055008768,",
+   "  \"used_bytes\": 12781989888,",
+   "  \"free_bytes\": 240273018880,",
+   "  \"visible_research_roots\": [",
+   "   \"ResearchCompute\"",
+   "  ]",
+   " },",
+   " \"cuda\": {",
+   "  \"available\": true,",
+   "  \"first_op_s\": 0.22,",
+   "  \"device\": \"Tesla T4\",",
+   "  \"vram_gb\": 15.64,",
+   "  \"capability\": \"7.5\",",
+   "  \"multiprocessors\": 40,",
+   "  \"torch_cuda\": \"13.0\",",
+   "  \"cudnn\": 92801,",
+   "  \"bf16_supported\": true,",
+   "  \"nvidia_smi\": \"Tesla T4, 15360 MiB, 580.82.07, 70.00 W, 1590 MHz\",",
+   "  \"matmul_rel_err_fp32_vs_fp64\": 4.080328265647353e-07,",
+   "  \"matmul_ok\": true",
+   " }",
+   "}",
+   "[ckpt] resumed from ckpt-0000100.pt at step 100; restored model, optimizer, scheduler (lr=0.00240869), RNG ['python', 'numpy', 'torch', 'batch_generator', 'cuda']",
+   "step 125/200 loss 2.28240 lr 0.00163446"
+  ],
+  "integrity": {
+   "files": 8,
+   "bytes": 225919,
+   "drive_checked": 8,
+   "drive_mismatch": [],
+   "drive_missing": []
+  },
+  "ended": 1796504756.33191
+ }
+}

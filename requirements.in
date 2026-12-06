@@ -1,0 +1,7 @@
+# Runtime dependencies of rcx (install with ./install.sh, which uses requirements.lock).
+google-colab-cli==0.8.1        # official Google Colab CLI (Apache-2.0); rcx wraps it
+keyring>=25                    # macOS login Keychain access
+google-auth>=2.40              # Drive API OAuth (rcx's own Desktop client per account)
+google-auth-oauthlib>=1.2
+requests>=2.32
+packaging>=24
