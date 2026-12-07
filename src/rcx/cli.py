@@ -35,8 +35,8 @@ def _job_args(p: argparse.ArgumentParser, sweep: bool = False) -> None:
                    help="auto | T4 | L4 | A100 | G4 | H100 | V5E1 | V6E1 | CPU")
     g.add_argument("--fallback-gpu", action="append", default=[], help="also acceptable, same account")
     g.add_argument("--capacity-wait", type=float, default=None, metavar="MIN",
-                   help="when Colab has no capacity (HTTP 503), keep retrying for up to MIN minutes "
-                        "(default [capacity] wait_minutes; 0 = give up at once)")
+                   help="retry transient Colab allocation failures for up to MIN minutes "
+                        "(default [capacity] wait_minutes; 0 = one pass over the allowed accelerators)")
     g.add_argument("--account", default=None, help="primary (default) | secondary - never chosen automatically")
     g.add_argument("--max-hours", type=float, default=None, help="wall-clock ceiling enforced on the VM")
     g.add_argument("--budget-cu", type=float, default=None, help="per-job compute-unit ceiling")
@@ -351,6 +351,7 @@ def cmd_logs(args) -> int:
     if not j:
         raise SystemExit(f"rcx: unknown job {args.job}")
     jd = paths.RUNS / j["id"]
+    engine_log = jd / "engine.log"
     while True:
         run_id = args.run
         if j["target"] != "colab":
@@ -361,11 +362,18 @@ def cmd_logs(args) -> int:
             for p in logs:
                 print(f"==> {p.relative_to(jd)}")
                 print("\n".join(p.read_text(errors="replace").splitlines()[-args.n:]))
-            if not logs:
+            if not logs and engine_log.exists():
+                print("==> engine.log")
+                print("\n".join(engine_log.read_text(errors="replace").splitlines()[-args.n:]))
+            elif not logs:
                 print("(no fetched logs; see `rcx status` for the error)")
         else:
             st = util.read_json(jd / "status.json", {}) or {}
-            if args.n <= 30 and st.get("tail") is not None:
+            if not st and j["state"] in ("approved", "waiting", "provisioning", "uploading", "launching"):
+                print("==> engine.log")
+                print("\n".join(engine_log.read_text(errors="replace").splitlines()[-args.n:])
+                      if engine_log.exists() else "(engine log not available yet)")
+            elif args.n <= 30 and st.get("tail") is not None:
                 print("\n".join(st["tail"][-args.n:]))
             else:
                 rid = run_id or next((k for k, v in st.get("runs", {}).items() if v.get("state") == "running"), "r0")

@@ -96,7 +96,7 @@ def _workload(spec: JobSpec) -> router.Workload:
                            target=spec.target, accelerator=spec.accelerator, hours=spec.max_hours,
                            vram_gb=spec.vram_gb, ram_gb=spec.ram_gb, params_b=spec.params_b,
                            method=spec.method, precision=spec.precision, needs_cuda=spec.needs_cuda,
-                           ineligible=_ineligible(spec))
+                           ineligible=_ineligible(spec), high_mem=spec.high_mem)
 
 
 def resolve_account(spec: JobSpec) -> str:
@@ -121,13 +121,14 @@ def plan(spec: JobSpec, *, build_snapshot: bool = True) -> dict:
         if st["ok"] is False:
             avail[acc] = st
             chk.warnings.append(f"{acc} on {acct}: last {st['count']} allocation attempt(s) failed (since "
-                                f"{util.iso(st['since'])}); rcx waits up to the capacity limit"
-                                + ("" if str(spec.accelerator).lower() == "auto"
-                                   else " - consider --gpu auto or --fallback-gpu"))
+                                f"{util.iso(st['since'])})")
     p["recent_unavailable"] = avail
     auto = str(spec.accelerator or "auto").lower() == "auto"
     order = try_order(acct, d.accelerator, spec.fallback_accelerators, d.alternatives, auto=auto)
     p["allocation_order"] = order
+    if len(order) == 1 and avail and not auto:
+        chk.warnings.append("This job can only try the requested accelerator. If the workload fits other GPUs, "
+                            "use --gpu auto with --vram-gb, or name acceptable alternatives with --fallback-gpu.")
     if len(order) > 1:
         costs = ", ".join(f"{a} {budget.rate_for(a).cu_per_hour * hours:.1f} CU" for a in order)
         chk.facts.append(f"allocation order on {acct} (same account only): {costs} worst case; each is "
@@ -665,7 +666,7 @@ class Engine:
         ledger.update_job(self.id, result=self.result)
         return True
 
-    _TRANSIENT = re.compile(r"HTTP 503|HTTP 429|capacity|temporarily unavailable|precondition failed|"
+    _TRANSIENT = re.compile(r"HTTP (429|502|503|504)\b|capacity|temporarily unavailable|precondition failed|"
                             r"too many active sessions|rate limit|timed out", re.I)
 
     def _accelerator_order(self) -> list[str]:
@@ -675,26 +676,24 @@ class Engine:
 
     def _allocate_round(self, tries: list[str], hours: float):
         """One pass over the acceptable accelerators. Returns ('ok', acc, before, after), ('refused', ...),
-        ('busy', ...) when at least one failure looked like missing capacity, or ('none', ...)."""
+        ('busy', ...) after a retryable failure, or ('none', ...)."""
         transient = False
+        attempted = False
         self._round_reasons = []
-        with util.provision_lock(self.acct):
-            before = budget.balance(self.acct, max_age_s=0)
-            for acc in tries:
-                chk, est, _ = budget.check_job(self.acct, acc, hours, budget_cu=float(self.job["budget_cu"]),
-                                               usage=before)
+        for acc in tries:
+            with util.provision_lock(self.acct):
+                before = budget.balance(self.acct, max_age_s=0)
+                chk, _, _ = budget.check_job(self.acct, acc, hours, budget_cu=float(self.job["budget_cu"]),
+                                             usage=before)
                 if not chk.ok:
-                    self.log(f"{acc} refused at allocation time: {'; '.join(chk.violations)}", "warn")
+                    reason = f"{acc} refused at allocation time: {'; '.join(chk.violations)}"
+                    self._round_reasons.append(reason)
+                    self.log(reason, "warn")
                     if any("already active" in v for v in chk.violations):
                         transient = True       # the account's runtime slots are taken: wait for one
-                        self._round_reasons.append(next(v for v in chk.violations if "already active" in v))
-                        continue
-                    if any("reserve" in v or "no compute units" in v or "monthly cap" in v
-                           for v in chk.violations):
-                        self.phase("refused", "refused", error="; ".join(chk.violations))
-                        util.notify("rcx: job not started", f"{self.id}: {chk.violations[0]}")
-                        return "refused", None, None, None
+                        break
                     continue
+                attempted = True
                 args = ["new", "-s", self.session]
                 if acc in ("V5E1", "V6E1"):
                     args += ["--tpu", acc]
@@ -703,7 +702,9 @@ class Engine:
                 if self.spec.get("high_mem"):
                     args.append("--high-mem")
                 self.log(f"provisioning {acc} on {self.acct} ...")
-                res = colabcli.run(self.acct, args, timeout=900)
+                # The scheduler retries across rounds. Keep one CLI retry so it still reconciles an
+                # uncertain allocation, without spending four POST attempts before trying a fallback.
+                res = colabcli.run(self.acct, args, timeout=900, env_extra={"COLAB_CLI_ASSIGN_RETRIES": "1"})
                 if res.returncode == 0:
                     ledger.record_availability(self.acct, acc, True)
                     if acc != self.job["accelerator"]:
@@ -716,9 +717,13 @@ class Engine:
                 detail = colabcli._tail(res.stderr or res.stdout)
                 ledger.record_availability(self.acct, acc, False, detail)
                 transient = transient or bool(self._TRANSIENT.search(detail))
-                self._round_reasons.append(f"{acc}: " + ("HTTP 503 (no capacity)" if "HTTP 503" in detail
-                                                         else detail[:120]))
-                self.log(f"{acc} not available on {self.acct}: {detail}", "warn")
+                status = re.search(r"HTTP (429|502|503|504)\b", detail)
+                reason = f"Colab returned HTTP {status[1]}" if status else detail
+                self._round_reasons.append(f"{acc}: {reason}")
+                self.log(f"{acc} allocation failed on {self.acct}: {reason}", "warn")
+        if not attempted and not transient:
+            self._refuse("; ".join(self._round_reasons))
+            return "refused", None, None, None
         return ("busy" if transient else "none"), None, None, None
 
     def _sleep_unless_stopped(self, seconds: float) -> bool:
@@ -731,7 +736,6 @@ class Engine:
 
     def provision(self) -> bool:
         self.phase("provisioning", "provisioning")
-        tries = self._accelerator_order()
         hours = float(self.job["max_hours"])
         cap = config.load().get("capacity") or {}
         wait_min = self.spec.get("capacity_wait_minutes")
@@ -742,6 +746,7 @@ class Engine:
         attempt = int(self.result.get("capacity_attempts") or 0)
         while True:
             attempt += 1
+            tries = self._accelerator_order()
             outcome, got, before, after = self._allocate_round(tries, hours)
             if outcome == "ok":
                 break
@@ -750,10 +755,10 @@ class Engine:
             if outcome == "busy" and time.time() + retry_s <= deadline:
                 self.phase("waiting", "waiting", capacity_wait_started=started, capacity_attempts=attempt,
                            next_try=time.time() + retry_s, waiting_for=tries)
-                self.log(f"no capacity for {', '.join(tries)} on {self.acct} (round {attempt}: "
+                self.log(f"could not allocate {', '.join(tries)} on {self.acct} (round {attempt}: "
                          f"{'; '.join(dict.fromkeys(self._round_reasons))}); retrying every "
-                         f"{retry_s / 60:g} min until {util.iso(deadline)}. Nothing is allocated or billed while "
-                         f"waiting; `rcx stop {self.id}` cancels")
+                         f"{retry_s / 60:g} min until {util.iso(deadline)}. No runtime is allocated to this job; "
+                         f"`rcx stop {self.id}` cancels")
                 if not self._sleep_unless_stopped(retry_s):
                     self.log("stopped while waiting for capacity; nothing was allocated")
                     self.phase("stopped", "stopped")
@@ -761,7 +766,7 @@ class Engine:
                 self.phase("provisioning", "provisioning")
                 continue
             last = "; ".join(dict.fromkeys(self._round_reasons)) or "budget"
-            why = (f"no capacity for {', '.join(tries)} on {self.acct} after {attempt} round(s) over "
+            why = (f"could not allocate {', '.join(tries)} on {self.acct} after {attempt} round(s) over "
                    f"{(time.time() - started) / 60:.0f} min ({last})" if outcome == "busy"
                    else f"no acceptable accelerator could be allocated ({last})")
             self.phase("unavailable", "unavailable", error=why, capacity_attempts=attempt)
@@ -801,6 +806,12 @@ class Engine:
         if res.returncode != 0:
             raise colabcli.ColabError(f"could not create remote dir: {colabcli._tail(res.stderr or res.stdout)}")
         up = self.dir / "upload"
+        # A fallback can change the accelerator after job.json was written at submission.
+        for path in (up / "job.json", self.dir / "remote_job.json"):
+            job_config = json.loads(path.read_text())
+            if job_config["accelerator"] != self.job["accelerator"]:
+                job_config["accelerator"] = self.job["accelerator"]
+                util.write_json(path, job_config)
         files = sorted(p for p in up.iterdir() if p.is_file())
         for p in files:
             colabcli.run(self.acct, ["upload", "-s", self.session, str(p), f"{self.remote}/{p.name}"],
@@ -834,13 +845,20 @@ class Engine:
             return
         self.log("mounting Google Drive on the runtime (non-interactive)")
         quiet = bool(self.spec.get("unattended"))
-        ok, consent = self._drivemount(open_browser=not quiet)
+        required = remote_job.get("require_drive")
+        try:
+            ok, consent = self._drivemount(open_browser=not quiet)
+        except (colabcli.ColabError, subprocess.TimeoutExpired) as e:
+            if required:
+                raise
+            self.phase("drive", drive_mounted=False)
+            self.log(f"optional Drive mount failed ({e}); continuing without the mount", "warn")
+            return
         if ok:
             self.phase("drive", drive_mounted=True)
             self.log("Drive mounted")
             return
         email = config.account(self.acct).email
-        required = remote_job.get("require_drive")
         if consent and quiet and not required:
             self.log("Google wants a browser consent click for Drive on this runtime; not asking (unattended)")
         elif consent:
@@ -1084,7 +1102,7 @@ class Engine:
         except Exception as e:
             self.log(f"Drive API upload not available ({e}); using the laptop relay", "warn")
             return False
-        self.phase("drive", drive_api=True, drive_api_folder=fid)
+        self.phase("drive", drive_mounted=False, drive_api=True, drive_api_folder=fid)
         self.log("runtime uploads checkpoints and outputs straight to Google Drive (Drive API, short-lived token "
                  "refreshed by this laptop every 30 min); no laptop relay needed")
         return True
@@ -1402,11 +1420,15 @@ class Engine:
                 self.upload()
                 phase = "uploaded"
             if phase in ("uploaded", "drive"):
-                self.mount_drive()
-                if not self.result.get("drive_mounted") and not self.result.get("drive_api") \
-                        and not self.setup_drive_api():
-                    self.log("checkpoints and outputs reach the primary storage through the laptop relay (every "
-                             f"{config.budget()['checkpoint_sync_minutes']} min, sha256-verified)")
+                prefer_api = self._relay() and not (self.spec.get("stage_hf_cache") or
+                                                   self.spec.get("persist_hf_cache"))
+                if prefer_api and not (self.result.get("drive_mounted") or self.result.get("drive_api")):
+                    self.setup_drive_api()
+                if not self.result.get("drive_api"):
+                    self.mount_drive()
+                    if not self.result.get("drive_mounted") and (prefer_api or not self.setup_drive_api()):
+                        self.log("checkpoints and outputs reach the primary storage through the laptop relay (every "
+                                 f"{config.budget()['checkpoint_sync_minutes']} min, sha256-verified)")
                 if not self.result.get("drive_mounted") or self._relay():
                     for attempt in range(3):     # a hung `colab exec` must not cost the job its runtime
                         try:

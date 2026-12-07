@@ -84,24 +84,38 @@ def test_failure_timeout_and_stop(repo, inline_engine, monkeypatch):
     assert not ledger.open_runtimes("primary")
 
 
-def test_unavailable_accelerator_falls_back_on_same_account_only(repo, inline_engine, monkeypatch):
-    from rcx import approval, jobs, ledger
+def test_unavailable_accelerator_falls_back_on_same_account_only(repo, inline_engine, monkeypatch, capsys):
+    from argparse import Namespace
+    from contextlib import redirect_stdout
 
+    from rcx import approval, cli, jobs, ledger, paths
+
+    def run_and_log(job_id):
+        with (paths.RUNS / job_id / "engine.log").open("w") as log, redirect_stdout(log):
+            return jobs.Engine(job_id).run()
+
+    monkeypatch.setattr(jobs, "spawn_engine", run_and_log)
     approval.authorize_repo(str(repo), "research")
     log = Path(os.environ["FAKE_COLAB_STATE"]) / "calls.log"
     seen = len(log.read_text().splitlines()) if log.exists() else 0   # earlier tests may use the secondary
     monkeypatch.setenv("FAKE_UNAVAILABLE", "A100")
-    ids = jobs.submit([_spec(repo, "python src/train.py", acc="A100", fallback_accelerators=["L4"],
-                             budget_cu=40)])
+    command = "python -c 'import os; print(os.environ[\"RCX_ACCELERATOR\"])'"
+    ids = jobs.submit([_spec(repo, command, acc="A100", fallback_accelerators=["L4"], budget_cu=40, high_mem=True)])
     j = ledger.get_job(ids[0])
     assert j["state"] == "succeeded" and j["accelerator"] == "L4" and j["account"] == "primary"
+    assert (paths.RUNS / ids[0] / "outputs/r0/logs/stdout.log").read_text().strip() == "L4"
     assert ledger.last_availability("primary", "A100")["ok"] == 0
     monkeypatch.setenv("FAKE_UNAVAILABLE", "A100,L4")
     ids = jobs.submit([_spec(repo, "python src/train.py", acc="A100", fallback_accelerators=["L4"], budget_cu=40)])
     assert ledger.get_job(ids[0])["state"] == "unavailable"
+    capsys.readouterr()
+    cli.cmd_logs(Namespace(job=ids[0], run=None, n=5, follow=False))
+    assert "L4 allocation failed" in capsys.readouterr().out
     # never touched the secondary account
     calls = [json.loads(l) for l in log.read_text().splitlines()[seen:]]
     assert not any(c["profile"] == "secondary" for c in calls)
+    allocations = [c["argv"] for c in calls if c["argv"][:1] == ["new"] and j["session"] in c["argv"]]
+    assert len(allocations) == 2 and all("--high-mem" in argv for argv in allocations)
 
 
 def test_measured_rate_over_budget_aborts_and_releases(repo, inline_engine, monkeypatch):

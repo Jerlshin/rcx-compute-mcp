@@ -39,6 +39,7 @@ class Workload:
     needs_cuda: bool | None = None
     data_gb: float = 0.0
     ineligible: tuple[str, ...] = ()     # provider-reported ineligible accelerators for the account
+    high_mem: bool = False
 
 
 @dataclass
@@ -171,6 +172,7 @@ def route(w: Workload) -> Decision:
 
     # 3. cloud: choose accelerator
     d.target = "colab"
+    d.high_mem = w.high_mem
     if explicit_acc:
         if explicit_acc not in cat and explicit_acc != "CPU":
             raise SystemExit(f"rcx: unknown accelerator {explicit_acc}; known: {', '.join(cat)} or CPU")

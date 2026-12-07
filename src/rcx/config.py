@@ -82,8 +82,8 @@ persist_verify_minutes = 5     # before release, wait up to this long (and the j
                                # to hold every run file with the runtime's sha256
 
 [capacity]
-# Colab answers HTTP 503 when it has no free runtime of a kind (seen for G4 and L4 for hours at a time).
-# Instead of failing, a job keeps its place: it retries every retry_minutes until wait_minutes have passed
+# Transient Colab allocation failures include HTTP 503 (seen for G4 and L4 for hours at a time).
+# The job retries every retry_minutes for up to wait_minutes
 # (no runtime exists while it waits, so waiting costs nothing). `--capacity-wait MIN` overrides per job.
 wait_minutes = 180
 retry_minutes = 10
