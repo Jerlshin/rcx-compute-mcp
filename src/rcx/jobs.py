@@ -1063,8 +1063,11 @@ class Engine:
         return self.dir / "relay" / "files"
 
     def _exec(self, code: str, timeout: int = 600) -> str:
-        res = subprocess.run(colabcli.base_cmd(self.acct) + ["exec", "-s", self.session], input=code, text=True,
-                             capture_output=True, env=colabcli.colab_env(self.acct), timeout=timeout)
+        try:
+            res = subprocess.run(colabcli.base_cmd(self.acct) + ["exec", "-s", self.session], input=code,
+                                 text=True, capture_output=True, env=colabcli.colab_env(self.acct), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise colabcli.ColabError(f"`colab exec` did not answer within {timeout} s") from None
         if res.returncode != 0:
             raise colabcli.ColabError(colabcli._tail(res.stderr or res.stdout))
         return res.stdout or ""
@@ -1086,7 +1089,7 @@ class Engine:
             (tmp / f"p{i // part:04d}").write_bytes(data[i:i + part])
             names.append(f"p{i // part:04d}")
         stage = f"{self.remote}/push-{hashlib.sha256(remote_dir.encode()).hexdigest()[:8]}"
-        self._exec(f"import os; os.makedirs({stage!r}, exist_ok=True); print('ok')")
+        self._exec(f"import os; os.makedirs({stage!r}, exist_ok=True); print('ok')", timeout=180)
         for n in names:
             colabcli.run(self.acct, ["upload", "-s", self.session, str(tmp / n), f"{stage}/{n}"], timeout=900,
                          check=True)
@@ -1327,7 +1330,15 @@ class Engine:
             if phase in ("uploaded", "drive"):
                 self.mount_drive()
                 if not self.result.get("drive_mounted") or self._relay():
-                    self.push_without_drive()
+                    for attempt in range(3):     # a hung `colab exec` must not cost the job its runtime
+                        try:
+                            self.push_without_drive()
+                            break
+                        except colabcli.ColabError as e:
+                            if attempt == 2:
+                                raise
+                            self.log(f"upload to the runtime failed ({e}); retrying", "warn")
+                            time.sleep(10)
                 self.launch()
                 phase = "launched"
             final = self.monitor()

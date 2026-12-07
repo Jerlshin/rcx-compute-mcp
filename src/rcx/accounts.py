@@ -19,13 +19,20 @@ from rcx import colabcli, config, ledger, paths, util
 
 
 def has_token(account: str) -> bool:
-    try:
-        import rcx_keyring
+    """A transient Keychain failure (e.g. while the Mac is locked or waking) is retried before an account
+    is reported as signed out, so an unattended job does not fail on one bad read."""
+    import time
 
-        return rcx_keyring.token_present(account)
-    except Exception as e:  # keychain locked / unavailable
-        util.log(f"keychain read failed for {account}: {e}", level="warn")
-        return False
+    for attempt in range(4):
+        try:
+            import rcx_keyring
+
+            return rcx_keyring.token_present(account)
+        except Exception as e:  # keychain locked / unavailable
+            util.log(f"keychain read failed for {account} (attempt {attempt + 1}): {e}", level="warn")
+            if attempt < 3:
+                time.sleep(5)
+    return False
 
 
 def identity_file(account: str):
