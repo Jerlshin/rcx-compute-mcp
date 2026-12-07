@@ -104,9 +104,10 @@ When you approved the job yourself, it waits up to 10 minutes. Without Drive it 
 and the runtime is released. To run anyway, accept the risk explicitly with `--drive-optional`, or
 use `--no-drive`.
 
-**Unattended jobs** (mode `auto`, or a grant) never ask: no browser tab and no notification. They
-try the mount silently once, wait `[autonomy] drive_consent_wait_minutes` (default 0), and run
-without it.
+**Unattended jobs** (mode `auto`, or a grant) use the Drive API first on the primary account, unless
+the job requests a Hugging Face cache on the mounted filesystem. Jobs that try the mount do so
+without opening a browser and can continue through the laptop relay if consent is required or
+mounting times out.
 
 **Primary-account jobs: direct Drive API upload (default).** If `rcx drive login primary` has
 been done, the runtime uploads checkpoints and outputs straight to
@@ -259,8 +260,8 @@ Run it manually with `rcx reap --dry-run`. Logs go to `state/logs/reaper.*.log`.
 | `not signed in` (exit 4) | `rcx auth login <account>` in a terminal |
 | exit 77 `NOT APPROVED` | dialog denied or timed out; or no GUI and an agent context. Approve, or create a grant. |
 | `budget policy refused` | read the listed violation; lower `--max-hours`, use a cheaper accelerator, wait for runtimes to end |
-| `waiting` | Colab answered HTTP 503 (no capacity) or the account's runtime slots are taken. Nothing is allocated or billed. rcx retries every `[capacity] retry_minutes` (10) for up to `wait_minutes` (180), or `--capacity-wait MIN`. `--gpu auto` jobs also try the other GPUs that fit, cheapest first; GPUs with repeated recent failures go last. `rcx stop JOB` cancels. Observed 2026-12-06: G4 answered 503 on every attempt from 15:28 to 19:31 UTC and has never been allocated; L4 alternated between 503 and success. |
-| `unavailable` | Still no capacity at the deadline, or a non-capacity allocation error. Try later or another accelerator on the **same** account (`--fallback-gpu`, or `--gpu auto`). Never switch accounts to get around this. |
+| `waiting` | Colab returned a transient allocation error or the account's runtime slots are taken. This job has no runtime. `rcx logs JOB` shows the response. rcx retries every `[capacity] retry_minutes` (10) for up to `wait_minutes` (180), or `--capacity-wait MIN`. `--gpu auto` jobs try the other GPUs that fit and move GPUs with repeated recent failures to the end of the order. `rcx stop JOB` cancels. |
+| `unavailable` | The allowed accelerators could not be allocated. `rcx logs JOB` shows the last allocation attempts. Use `--gpu auto --vram-gb N` or `--fallback-gpu` when the same workload can run on multiple GPUs. |
 | `snapshot blocked` | a credential-looking string is in a tracked file; remove it, or exclude the file in `.rcxignore` |
 | `lost` | Colab reclaimed the runtime; `rcx resume JOB` restores from Drive checkpoints |
 | 401/403 from the CLI | `rcx auth status`; then `rcx auth login <account> --force` |

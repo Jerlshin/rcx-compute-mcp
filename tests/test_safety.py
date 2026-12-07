@@ -420,8 +420,9 @@ def test_rcx_runs_with_the_real_home_but_local_jobs_get_the_agents_home(repo, mo
     assert (new / "run/r0/outputs/home.txt").read_text().strip() == "/tmp/agent-home-x"
 
 
+@pytest.mark.parametrize("mount_timeout", [False, True])
 def test_unattended_grant_job_runs_without_drive_consent_and_relays_checkpoints(repo, inline, monkeypatch,
-                                                                                 tmp_path):
+                                                                               tmp_path, mount_timeout):
     """Fully autonomous: a grant approves the job, nobody grants Drive consent, the job still runs; new run files
     reach the primary storage through the laptop relay (sha256-verified) and the runtime is released."""
     from rcx import approval, jobs, ledger, storage
@@ -429,6 +430,11 @@ def test_unattended_grant_job_runs_without_drive_consent_and_relays_checkpoints(
     approval.authorize_repo(str(repo), "research")
     monkeypatch.setattr(approval, "consume_grant", lambda req: {"method": "grant", "grant": "g-test", "ts": 0})
     monkeypatch.setenv("FAKE_DRIVE_CONSENT_FILE", str(tmp_path / "never-granted"))
+    if mount_timeout:
+        def time_out(self, *, open_browser):
+            raise subprocess.TimeoutExpired("colab drivemount", 240)
+
+        monkeypatch.setattr(jobs.Engine, "_drivemount", time_out)
     shutil.rmtree(Path(os.environ["RCX_VM_CONTENT"]) / "drive", ignore_errors=True)
     src = tmp_path / "relay-ds"
     src.mkdir()
@@ -550,7 +556,8 @@ def test_no_capacity_gives_up_at_the_deadline(repo, inline, monkeypatch):
     monkeypatch.setenv("FAKE_503", "G4")
     jid = jobs.submit([_spec(repo, "python src/train.py", acc="G4", budget_cu=20, capacity_wait_minutes=0.02)])[0]
     j = ledger.get_job(jid)
-    assert j["state"] == "unavailable" and "no capacity for G4" in j["result"]["error"]
+    assert j["state"] == "unavailable" and "could not allocate G4" in j["result"]["error"]
+    assert "Colab returned HTTP 503" in j["result"]["error"]
     assert j["result"]["capacity_attempts"] >= 2
     assert ledger.availability_streak("primary", "G4")["count"] >= 2
 
@@ -635,6 +642,7 @@ def test_primary_runtime_uploads_straight_to_drive_without_the_laptop(repo, inli
         r = j["result"]
         assert j["state"] == "succeeded", r
         assert r["drive_mounted"] is False and r["drive_api"] is True and "relay" not in r
+        assert not any(c["argv"][:1] == ["drivemount"] and j["session"] in c["argv"] for c in _calls())
         on_drive = drive.files()
         base = f"ResearchCompute/runs/myrepo/default/{jid}"
         vm = Path(os.environ["RCX_VM_CONTENT"]) / "rcx" / jid

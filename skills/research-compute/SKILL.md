@@ -54,10 +54,10 @@ rcx resume JOB          # new job, same snapshot, restores checkpoints from Driv
   employer markers are refused). Plan before you spend: `rcx usage`, `rcx budget`, `rcx plan --json`.
   Prefer the smallest GPU that fits, short `--max-hours`, checkpoints and `rcx resume` over long
   single runs, and local runs for anything small.
-- **Drive consent: never ask for it and never tell the user to approve it.** Google wants a browser
-  click on every new Colab runtime that mounts Drive, so rcx does not ask. Primary-account
-  runtimes upload checkpoints and outputs straight to the primary Google Drive through the Drive
-  API (job log: `uploaded N file(s) ... to Google Drive`), fast even for multi-GB checkpoints.
+- **Unattended Drive storage:** Primary-account runtimes use the Drive API first unless the job
+  requests a Hugging Face cache on the mounted filesystem. The API uploads checkpoints and
+  outputs straight to the primary Google Drive, including multi-GB checkpoints. Jobs can fall back
+  to the laptop relay if the mount requires browser consent or times out.
   Secondary-account runtimes use the slower laptop relay (`relay bundle N ... verified and
   archived`, about 1 h per 9 GB), so keep their checkpoints small. Datasets and resume checkpoints
   are uploaded from this laptop. If a runtime is lost, `rcx resume` restarts from the newest
@@ -67,16 +67,17 @@ rcx resume JOB          # new job, same snapshot, restores checkpoints from Driv
 - The only human steps that remain are Google sign-ins that Google requires in a browser
   (`rcx auth login ACCOUNT` if a Colab sign-in has expired). Tell the user only if a job fails
   with an authentication error.
-- **No capacity (HTTP 503):** Colab often has no free G4 (and sometimes no L4) for hours. A job then
-  goes to state `waiting`: nothing is allocated or billed, and rcx retries every 10 min for up to
-  3 h (`--capacity-wait MIN` per job, 0 = give up at once). With `--gpu auto` (give `--vram-gb` or
-  `--params-b`), rcx also tries the other GPUs that fit, cheapest first, and puts GPUs that keep
-  failing last. With an explicit `--gpu G4`, add `--fallback-gpu A100` etc. if another GPU is
-  acceptable. `rcx plan` warns when a GPU has been failing (`rcx gpus` shows the streaks). Never
-  switch accounts because of it. Meanwhile, keep working locally or on other jobs.
-- Job states: `waiting` = no capacity yet, retrying (cancel with `rcx stop JOB`); `unavailable` =
-  still no capacity at the deadline; `refused` = the budget re-check failed at provisioning (nothing
-  was allocated); `RELEASE NOT VERIFIED` in a job log = tell the user immediately and run `rcx reap`.
+- **Transient allocation failures:** Colab can return HTTP 503 for hours on G4 or L4 even with
+  compute units available. Check `rcx logs JOB` for the provider's error and `rcx gpus` for recent
+  allocation outcomes. The scheduler retries every 10 min for up to 3 h by default
+  (`--capacity-wait MIN`, 0 = one pass over the allowed accelerators).
+  Prefer `--gpu auto --vram-gb N` when the workload supports multiple GPUs. It tries other GPUs that
+  fit, moving ones with repeated recent failures to the end of the order. For an explicit GPU, use
+  `--fallback-gpu` for each alternative the workload supports. A request for G4 alone only tries G4.
+  Keep the same account and budget.
+- Job states: `waiting` means allocation will be retried (cancel with `rcx stop JOB`).
+  `unavailable` means the allowed accelerators could not be allocated. `refused` means none passed
+  provisioning policy. For `RELEASE NOT VERIFIED` in a job log, tell the user immediately and run `rcx reap`.
 Precision (measured live 2026-12-05): on **T4** use fp16 autocast with `torch.amp.GradScaler`, never
 bf16. The T4 has no bf16 tensor cores: bf16 matmul ran at 2.8 vs 21.9 TFLOP/s for fp16, even though
 `torch.cuda.is_bf16_supported()` returns True. bf16 is fine on L4/A100/G4/H100 and on MPS/MLX.
