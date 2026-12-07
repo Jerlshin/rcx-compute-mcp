@@ -219,9 +219,10 @@ needs no secrets and can't allocate compute.
 
 - macOS only (login Keychain, `osascript` dialogs, Drive for desktop paths).
 - Google asks for Drive consent in the browser on every new Colab runtime that mounts Drive. rcx
-  does not ask for it by default: jobs run without the mount and stay durable through the laptop
-  relay, which needs the laptop awake while a job runs. In mode `ask`, jobs you approve wait up to
-  10 minutes for the click.
+  does not ask for it by default. Primary-account runtimes upload straight to Drive through the
+  Drive API with a 1-hour token from the laptop, which must be running to refresh it. Secondary
+  runtimes use the laptop relay, which manages about 2.4 MB/s. In mode `ask`, jobs you approve
+  wait up to 10 minutes for the click.
 - Colab reports the compute-unit balance only as an integer. Sub-unit costs are measured from the
   burn rate and wall time, not from the balance.
 - The monthly allocation and renewal date are not exposed by Google; you declare them in config.

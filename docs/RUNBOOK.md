@@ -106,13 +106,28 @@ use `--no-drive`.
 
 **Unattended jobs** (mode `auto`, or a grant) never ask: no browser tab and no notification. They
 try the mount silently once, wait `[autonomy] drive_consent_wait_minutes` (default 0), and run
-without it. Durability then comes from the **laptop relay**:
+without it.
+
+**Primary-account jobs: direct Drive API upload (default).** If `rcx drive login primary` has
+been done, the runtime uploads checkpoints and outputs straight to
+`My Drive/ResearchCompute/runs/<repo>/<experiment>/<job>/`. It uses the Drive API inside Google's
+network (resumable 64 MiB chunks), and Google's sha256 of every upload is checked against the
+runtime's. The laptop carries none of the data. It creates the job folder and gives the runtime
+only a 1-hour access token, refreshed every 30 minutes; the refresh token and client secret stay
+in the Keychain. That token can reach the whole primary Drive, which is the same access Colab's
+own Drive mount gives a runtime. Turn it off with `[autonomy] drive_api_upload = false`.
+
+**Secondary-account jobs** (never given primary credentials), and primary jobs without Drive API
+access, use the **laptop relay**: Durability then comes from the **laptop relay**:
 - rcx uploads the job's registered datasets and, for `rcx resume`, the previous job's checkpoints
   from the primary storage, sha256-verified on the runtime;
 - every `checkpoint_sync_minutes`, the runner bundles new and changed run files. The engine
-  downloads each bundle, verifies the bundle and every file's sha256, archives the files into
-  `My Drive/ResearchCompute/runs/<repo>/<experiment>/<job>/` and acknowledges, so the runtime frees
-  the space;
+  streams each bundle to disk, verifies it and every file's sha256, archives the files into
+  `My Drive/ResearchCompute/runs/<repo>/<experiment>/<job>/` and acknowledges with an upload, so
+  the runtime frees the space. Bundles whose files all have newer versions waiting are skipped.
+  The runtime packs no new bundle while two are unconfirmed. The relay moves about 2.4 MB/s
+  (`colab download`), roughly an hour per 9 GB checkpoint, so large checkpoints belong on the
+  Drive API path;
 - after the run, persistence is verified against the runtime's `files.json`
   (`persistence.method = laptop relay`).
 

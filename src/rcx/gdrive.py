@@ -27,6 +27,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -288,6 +289,44 @@ def _list(s, q: str, fields: str = FIELDS) -> list[dict]:
 
 def _get(s, fid: str, fields: str = FIELDS) -> dict:
     return _call(s, "GET", f"/files/{fid}", params={"fields": fields})
+
+
+# ------------------------------------------------- runtime upload support ----
+
+def ensure_path(s, parent: str, names: list[str]) -> str:
+    """Find-or-create a chain of folders below `parent` (existing folders are reused; two folders with the same
+    name in one place are an error, never a guess). Returns the last folder's id."""
+    fid = parent
+    for n in names:
+        found = _list(s, _q(parent=fid, name=n, mime=FOLDER), fields="id")
+        if len(found) > 1:
+            raise DriveError(f"{len(found)} folders named '{n}' in one place on Drive; keep one")
+        fid = found[0]["id"] if found else _call(
+            s, "POST", "/files", params={"fields": "id"}, body={"name": n, "mimeType": FOLDER, "parents": [fid]})["id"]
+    return fid
+
+
+def run_folder(account: str, names: list[str]) -> str:
+    """The job's run folder (My Drive/<names...>), created if needed."""
+    s = session(account)
+    return ensure_path(s, _get(s, "root", "id")["id"], names)
+
+
+def access_token(account: str, min_valid_s: float = 1800) -> dict:
+    """A short-lived (about 1 h) access token for a runtime of this same account. The refresh token and the
+    OAuth client secret never leave the Keychain."""
+    import calendar
+
+    from google.auth.transport.requests import Request
+
+    s = session(account)
+    creds = s.credentials
+    left = (calendar.timegm(creds.expiry.timetuple()) - time.time()) if creds.expiry else 0
+    if not creds.token or left < min_valid_s:
+        creds.refresh(Request())
+        _kc().set_password(*_token_kc(account), creds.to_json())
+    expiry = calendar.timegm(creds.expiry.timetuple()) if creds.expiry else time.time() + 3000
+    return {"access_token": creds.token, "expiry": expiry}
 
 
 # -------------------------------------------------------------- discovery ----

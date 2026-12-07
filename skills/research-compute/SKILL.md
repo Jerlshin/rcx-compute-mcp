@@ -55,11 +55,13 @@ rcx resume JOB          # new job, same snapshot, restores checkpoints from Driv
   Prefer the smallest GPU that fits, short `--max-hours`, checkpoints and `rcx resume` over long
   single runs, and local runs for anything small.
 - **Drive consent: never ask for it and never tell the user to approve it.** Google wants a browser
-  click on every new Colab runtime that mounts Drive, so rcx does not ask. It tries the mount
-  silently, and without it uploads datasets and resume checkpoints from this laptop and pulls new
-  checkpoints and outputs back every `checkpoint_sync_minutes`, sha256-verified, into the primary
-  storage (job log: `relay bundle N ... verified and archived`). If a runtime is lost, `rcx resume`
-  restarts from the newest relayed checkpoint. This needs the laptop awake while the job runs.
+  click on every new Colab runtime that mounts Drive, so rcx does not ask. Primary-account
+  runtimes upload checkpoints and outputs straight to the primary Google Drive through the Drive
+  API (job log: `uploaded N file(s) ... to Google Drive`), fast even for multi-GB checkpoints.
+  Secondary-account runtimes use the slower laptop relay (`relay bundle N ... verified and
+  archived`, about 1 h per 9 GB), so keep their checkpoints small. Datasets and resume checkpoints
+  are uploaded from this laptop. If a runtime is lost, `rcx resume` restarts from the newest
+  checkpoint that reached Drive.
 - **Secondary + `--data`:** the dataset is uploaded from this laptop straight to that runtime; no
   Drive share or Drive API sign-in is needed. Never use the secondary to avoid a primary limit.
 - The only human steps that remain are Google sign-ins that Google requires in a browser

@@ -148,6 +148,7 @@ added in Phase III, one per audited failure:
 | unattended job, no Drive consent | `test_unattended_grant_job_runs_without_drive_consent_and_relays_checkpoints`: grant-approved job runs without the mount; dataset uploaded and staged; checkpoint and output relayed into primary storage with matching sha256; persistence verified; release verified | TEST (fake runtime; not yet live) |
 | default mode `auto`: no human step at all | `test_auto_mode_runs_everything_without_any_human_step`: unauthorised repo authorised on first use; secondary job with a dataset and no Drive API/share; no consent page opened; checkpoint relayed into primary storage; persistence and release verified | TEST |
 | no capacity (HTTP 503) | `test_no_capacity_waits_and_retries_instead_of_failing`, `test_no_capacity_gives_up_at_the_deadline`, `test_auto_gpu_falls_back_to_other_fitting_gpus_and_skips_ones_that_keep_failing`, `test_stopping_a_job_that_waits_for_capacity`, `test_concurrent_provisioning_cannot_exceed_the_concurrency_limit` (the third job queues) | TEST (live 503s observed for G4/L4 on 2026-12-06) |
+| primary runtime without a mount → Drive API upload | `test_primary_runtime_uploads_straight_to_drive_without_the_laptop` (fake Drive v3 server: resumable uploads, Google sha256, token-only runtime credentials; secondary uses the relay and never gets a token); live `j-20261207-100027-7115c8` (primary T4, Drive consent not asked): 2 GiB checkpoint + outputs uploaded by the runtime within 68 s of the run ending, Google sha256 3/3, released, 0.061 CU (relay for comparison: 8.85 GB per hour) | TEST + LIVE |
 | agent waiting on a dialog | `test_agents_never_wait_on_a_dialog_but_setup_steps_still_need_the_human` | TEST |
 | folder-tree repo authorisation | `test_folder_tree_authorisation_covers_new_repos_but_not_employer_paths` | TEST |
 | machine-readable output | `test_json_output_is_clean_on_stdout` | TEST |
@@ -353,7 +354,7 @@ Findings from the live runs:
 
 ```bash
 uv run --no-project --python 3.12 --with pytest --with keyring --with packaging --with google-auth \
-  --with google-auth-oauthlib --with requests pytest -q tests                                # 74 passed
+  --with google-auth-oauthlib --with requests pytest -q tests                                # 75 passed
 cd ~/.research-compute/acceptance && uv run --with pytest pytest -q tests                # 4 passed
 rcx run --target mps --kind debug --experiment acceptance-local -- uv run -q --extra mlx bash acceptance.sh
 uv run python bench.py --devices mps --per-test-s 5 --out ../docs/evidence/bench-local-mps.json

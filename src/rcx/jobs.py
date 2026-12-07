@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
-import io
 import itertools
 import json
 import os
@@ -446,6 +445,14 @@ def _relay_planned() -> bool:
     return approval.auto_mode() and _unattended_drive() == "relay"
 
 
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 24), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _unattended_drive() -> str:
     """What a grant-approved (unattended) job does about Google's per-runtime Drive consent:
     'relay' (default) = wait briefly for a click, then run without the mount and keep durability through the
@@ -858,8 +865,7 @@ class Engine:
                     self.log("Drive mounted after consent")
                     return
             self.phase("drive", drive_mounted=False)
-            self.log("continuing without Drive: checkpoints and outputs reach the primary storage through the "
-                     f"laptop relay (every {config.budget()['checkpoint_sync_minutes']} min, sha256-verified)", "warn")
+            self.log("continuing without the Drive mount")
             return
         wait_s = float(os.environ.get("RCX_DRIVE_WAIT_S", 600))
         self.log(f"durable storage is required; retrying the mount for up to {wait_s / 60:g} min")
@@ -912,7 +918,13 @@ class Engine:
         misses = 0
         stop_sent = False
         while True:
-            if not self.result.get("drive_mounted") and time.time() - last_relay >= relay_every:
+            if self.result.get("drive_api"):
+                if time.time() - getattr(self, "_token_pushed", 0) >= 30 * 60:
+                    try:
+                        self._push_token()
+                    except Exception as e:   # retried next poll; the runtime keeps its files meanwhile
+                        self.log(f"Drive token refresh failed (retrying): {e}", "warn")
+            elif not self.result.get("drive_mounted") and time.time() - last_relay >= relay_every:
                 self.pull_relay()
                 last_relay = time.time()
             st = self.fetch_status()
@@ -1024,8 +1036,8 @@ class Engine:
         """Copy fetched outputs into the primary account's Drive (via Drive for desktop)."""
         drive_mounted = self.result.get("drive_mounted")
         primary = config.primary_account()
-        if self.acct == primary and drive_mounted:
-            return None  # runner already synced them into primary Drive
+        if self.acct == primary and (drive_mounted or self.result.get("drive_api")):
+            return None  # runner already put them on the primary Drive (mount or Drive API)
         root = storage.local_root(primary)
         if not root:
             return None
@@ -1049,6 +1061,51 @@ class Engine:
         return str(dst)
 
     # --------------------------------------------- runtimes without a Drive mount ----
+    def setup_drive_api(self) -> bool:
+        """No Drive mount: let a PRIMARY-account runtime upload straight to the primary's Google Drive through
+        the Drive API (Google-internal bandwidth, no laptop in the data path). The runtime gets only a
+        short-lived access token, refreshed by this engine; never the refresh token or the client secret.
+        A secondary-account runtime never gets primary credentials: it uses the relay."""
+        from rcx import gdrive
+
+        if self.acct != config.primary_account() or not self.spec.get("use_drive", True):
+            return False
+        if not (config.load().get("autonomy") or {}).get("drive_api_upload", True) or not gdrive.ready(self.acct):
+            return False
+        try:
+            names = [config.account(self.acct).drive_root, "runs", storage.slug(Path(self.job["repo"]).name),
+                     storage.slug(self.spec.get("experiment", "default")), self.id]
+            fid = gdrive.run_folder(self.acct, names)
+            self._push_token()
+            cfg = self.dir / "drive_api.json"
+            cfg.write_text(json.dumps({"folder_id": fid, "base": gdrive.API.rsplit("/drive/v3", 1)[0]}))
+            colabcli.run(self.acct, ["upload", "-s", self.session, str(cfg), f"{self.remote}/drive_api.json"],
+                         timeout=300, check=True)
+        except Exception as e:
+            self.log(f"Drive API upload not available ({e}); using the laptop relay", "warn")
+            return False
+        self.phase("drive", drive_api=True, drive_api_folder=fid)
+        self.log("runtime uploads checkpoints and outputs straight to Google Drive (Drive API, short-lived token "
+                 "refreshed by this laptop every 30 min); no laptop relay needed")
+        return True
+
+    def _push_token(self) -> None:
+        from rcx import gdrive
+
+        tok = gdrive.access_token(self.acct)
+        tmp = self.dir / ".drive_token.json"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(tok).encode())
+        finally:
+            os.close(fd)
+        try:
+            colabcli.run(self.acct, ["upload", "-s", self.session, str(tmp), f"{self.remote}/drive_token.json"],
+                         timeout=300, check=True)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self._token_pushed = time.time()
+
     def _relay(self) -> bool:
         """An unattended job planned for the laptop relay (it never depends on Drive consent)."""
         return bool(self.spec.get("unattended")) and not self.spec.get("require_drive", True)
@@ -1151,29 +1208,41 @@ class Engine:
         idx = json.loads(idx_p.read_text())
         dst = self._archive_dir()
         done = state["seq"]
-        for b in sorted(idx.get("bundles", []), key=lambda x: x["seq"]):
-            if b["seq"] <= done:
+        pending = [b for b in sorted(idx.get("bundles", []), key=lambda x: x["seq"]) if b["seq"] > done]
+        for i, b in enumerate(pending):
+            later = set().union(*(set(x["files"]) for x in pending[i + 1:]))
+            if set(b["files"]) <= later:     # every file has a newer version waiting: don't download this one
+                done = state["seq"] = b["seq"]
+                util.write_json(rdir / "state.json", state)
+                self.log(f"relay bundle {b['seq']}: superseded by a newer bundle; skipped")
                 continue
-            buf = bytearray()
-            for part in b["parts"]:
-                tmp = rdir / part
-                colabcli.run(self.acct, ["download", "-s", self.session, f"{self.remote}/relay/{part}", str(tmp)],
-                             timeout=1800, check=True)
-                buf += tmp.read_bytes()
-                tmp.unlink()
-            if hashlib.sha256(buf).hexdigest() != b["sha256"]:
+            tar, h = rdir / f"bundle-{b['seq']}.tar", hashlib.sha256()
+            with open(tar, "wb") as out:        # parts are streamed to disk, never held in memory
+                for part in b["parts"]:
+                    tmp = rdir / part
+                    colabcli.run(self.acct, ["download", "-s", self.session, f"{self.remote}/relay/{part}",
+                                             str(tmp)], timeout=1800, check=True)
+                    with open(tmp, "rb") as f:
+                        for chunk in iter(lambda: f.read(1 << 24), b""):
+                            h.update(chunk)
+                            out.write(chunk)
+                    tmp.unlink()
+            if h.hexdigest() != b["sha256"]:
+                tar.unlink(missing_ok=True)
                 self.log(f"relay bundle {b['seq']}: checksum mismatch; will retry", "error")
                 break
             ex = rdir / "extract"
             shutil.rmtree(ex, ignore_errors=True)
-            with tarfile.open(fileobj=io.BytesIO(bytes(buf))) as tf:
+            with tarfile.open(tar) as tf:
                 for m in tf.getmembers():
                     if m.name.startswith("/") or ".." in Path(m.name).parts:
                         raise RuntimeError(f"unsafe relay path {m.name}")
                 tf.extractall(ex, filter="data")
-            bad = [rel for rel, h in b["files"].items()
-                   if not (ex / rel).is_file() or hashlib.sha256((ex / rel).read_bytes()).hexdigest() != h]
+            tar.unlink()
+            bad = [rel for rel, want in b["files"].items()
+                   if not (ex / rel).is_file() or _file_sha256(ex / rel) != want]
             if bad:
+                shutil.rmtree(ex, ignore_errors=True)
                 self.log(f"relay bundle {b['seq']}: {len(bad)} file(s) failed sha256 ({bad[:3]}); will retry", "error")
                 break
             for rel in b["files"]:
@@ -1185,11 +1254,15 @@ class Engine:
             util.write_json(rdir / "state.json", state)
             self.log(f"relay bundle {b['seq']}: {len(b['files'])} file(s), {b['bytes'] / 1e6:.1f} MB verified and "
                      f"archived to {dst}")
-        if done > int(idx.get("acked", 0) or 0):
-            try:
-                self._exec(f"open({self.remote + '/relay/ack'!r}, 'w').write('{done}'); print('ok')", timeout=120)
-            except colabcli.ColabError:
-                pass
+        if done > int(state.get("acked", 0)):
+            ack = rdir / "ack"
+            ack.write_text(str(done))
+            # an upload, not `colab exec`: exec hangs while the runtime is busy training
+            r = colabcli.run(self.acct, ["upload", "-s", self.session, str(ack), f"{self.remote}/relay/ack"],
+                             timeout=300)
+            if r.returncode == 0:
+                state["acked"] = done
+                util.write_json(rdir / "state.json", state)
         self.result["relay"] = {"bundles": done, "files": len(state["files"]), "archive": str(dst)}
 
     def verify_persistence(self) -> None:
@@ -1208,7 +1281,7 @@ class Engine:
         if not self.spec.get("use_drive", True):
             out["verified"] = None
             return
-        if not self.result.get("drive_mounted"):
+        if not self.result.get("drive_mounted") and not self.result.get("drive_api"):
             tmp = self.dir / "files.json"
             res = colabcli.run(self.acct, ["download", "-s", self.session, f"{self.remote}/files.json", str(tmp)],
                                timeout=180)
@@ -1230,7 +1303,8 @@ class Engine:
         files = json.loads(tmp.read_text()) if res.returncode == 0 and tmp.exists() else {}
         rb = out["runtime_readback"]
         out["verified"] = bool(files) and rb["missing"] == 0 and rb["mismatched"] == 0
-        out["method"] = "runtime read-back through the Drive mount"
+        out["method"] = ("Drive API upload from the runtime" if self.result.get("drive_api")
+                         else "runtime read-back through the Drive mount")
         if not files or not gdrive.ready(self.acct):
             return
         acct = config.account(self.acct)
@@ -1329,6 +1403,10 @@ class Engine:
                 phase = "uploaded"
             if phase in ("uploaded", "drive"):
                 self.mount_drive()
+                if not self.result.get("drive_mounted") and not self.result.get("drive_api") \
+                        and not self.setup_drive_api():
+                    self.log("checkpoints and outputs reach the primary storage through the laptop relay (every "
+                             f"{config.budget()['checkpoint_sync_minutes']} min, sha256-verified)")
                 if not self.result.get("drive_mounted") or self._relay():
                     for attempt in range(3):     # a hung `colab exec` must not cost the job its runtime
                         try:
@@ -1342,7 +1420,7 @@ class Engine:
                 self.launch()
                 phase = "launched"
             final = self.monitor()
-            if not self.result.get("drive_mounted"):
+            if not self.result.get("drive_mounted") and not self.result.get("drive_api"):
                 self.pull_relay()       # the last bundle (also after a lost runtime: whatever was pulled stays)
             if final != "lost":
                 self.result["artifacts"] = self.fetch_artifacts()

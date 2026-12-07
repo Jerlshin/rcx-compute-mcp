@@ -33,6 +33,9 @@ import tarfile
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 FRAMEWORKS = re.compile(
@@ -117,6 +120,10 @@ class Runner:
         self.deadline = self.started + float(self.job.get("max_hours", 1.0)) * 3600
         self.grace = float(self.job.get("grace_s", 120))
         self.lock = threading.RLock()
+        self.api_lock = threading.Lock()     # one Drive API sync at a time (syncer thread vs final sync)
+        self.api_ids: dict[str, str] = {}    # Drive file/folder ids by run-relative path ("" = job folder)
+        self.api_sent: dict[str, list] = {}  # rel -> [size, mtime] already uploaded and verified
+        self.api_warned = False
         self.child: subprocess.Popen | None = None
         self.current_run: str | None = None
         self.stop_reason: str | None = None
@@ -245,13 +252,150 @@ class Runner:
             self.sync_to_drive(final=False)
             self.relay(final=False)
 
+    # ------------------------------------------------ Drive API (no mount) ----
+    def drive_api(self) -> dict | None:
+        """Set by the laptop when the job may upload straight to the account's own Google Drive: the job folder
+        id. The access token (about 1 h, refreshed by the laptop) is in drive_token.json."""
+        p = self.base / "drive_api.json"
+        try:
+            return json.loads(p.read_text()) if p.exists() else None
+        except ValueError:
+            return None
+
+    def _api_token(self) -> str | None:
+        try:
+            t = json.loads((self.base / "drive_token.json").read_text())
+        except (OSError, ValueError):
+            return None
+        return t.get("access_token") if float(t.get("expiry", 0)) - _now() > 120 else None
+
+    def _api(self, method: str, url: str, *, params: dict | None = None, body: dict | None = None,
+             data: bytes | None = None, headers: dict | None = None, timeout: float = 300):
+        tok = self._api_token()
+        if not tok:
+            raise RuntimeError("no valid Drive access token (the laptop refreshes it every 30 min)")
+        if params:
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+        h = {"Authorization": f"Bearer {tok}", **(headers or {})}
+        if body is not None:
+            data = json.dumps(body).encode()
+            h["Content-Type"] = "application/json; charset=UTF-8"
+        req = urllib.request.Request(url, data=data, method=method, headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 308:                       # resumable upload: chunk accepted, more expected
+                return 308, dict(e.headers), b""
+            raise RuntimeError(f"Drive API {method} {url.split('?')[0]}: HTTP {e.code}: "
+                               f"{e.read()[:200].decode(errors='replace')}") from None
+
+    def _api_folder(self, rel_dir: str) -> str:
+        if rel_dir in self.api_ids:
+            return self.api_ids[rel_dir]
+        parent_rel, _, name = rel_dir.rpartition("/")
+        parent = self._api_folder(parent_rel)
+        base = self.drive_api()["base"]
+        q = (f"'{parent}' in parents and name = '{name.replace(chr(39), chr(92) + chr(39))}' and "
+             "mimeType = 'application/vnd.google-apps.folder' and trashed = false")
+        _, _, raw = self._api("GET", f"{base}/drive/v3/files", params={"q": q, "fields": "files(id)"})
+        found = json.loads(raw).get("files", [])
+        if found:
+            fid = found[0]["id"]
+        else:
+            _, _, raw = self._api("POST", f"{base}/drive/v3/files", params={"fields": "id"},
+                                  body={"name": name, "mimeType": "application/vnd.google-apps.folder",
+                                        "parents": [parent]})
+            fid = json.loads(raw)["id"]
+        self.api_ids[rel_dir] = fid
+        return fid
+
+    def _api_upload(self, path: Path, rel: str) -> dict:
+        """Resumable upload (64 MiB chunks) of one file, creating it or replacing its content."""
+        base = self.drive_api()["base"]
+        size = path.stat().st_size
+        existing = self.api_ids.get(rel)
+        if not existing:
+            parent = self._api_folder(rel.rpartition("/")[0])
+            q = (f"'{parent}' in parents and name = '{path.name.replace(chr(39), chr(92) + chr(39))}' and "
+                 "trashed = false")
+            _, _, raw = self._api("GET", f"{base}/drive/v3/files", params={"q": q, "fields": "files(id)"})
+            found = json.loads(raw).get("files", [])
+            existing = found[0]["id"] if found else None
+        if existing:
+            method, url, meta = "PATCH", f"{base}/upload/drive/v3/files/{existing}", {}
+        else:
+            method, url, meta = "POST", f"{base}/upload/drive/v3/files", {
+                "name": path.name, "parents": [self._api_folder(rel.rpartition("/")[0])]}
+        _, h, _ = self._api(method, url, params={"uploadType": "resumable", "fields": "id,size,sha256Checksum"},
+                            body=meta, headers={"X-Upload-Content-Length": str(size)})
+        session = h.get("Location") or h.get("location")
+        if not session:
+            raise RuntimeError("Drive API did not return an upload session")
+        chunk, off = 64 * 1024 * 1024, 0
+        with open(path, "rb") as f:
+            while True:
+                data = f.read(chunk) if size else b""
+                end = off + len(data) - 1
+                rng = f"bytes {off}-{end}/{size}" if data else f"bytes */{size}"
+                st, h, raw = self._api("PUT", session, data=data, headers={"Content-Range": rng}, timeout=900)
+                if st in (200, 201):
+                    out = json.loads(raw)
+                    self.api_ids[rel] = out["id"]
+                    return out
+                got = h.get("Range") or h.get("range")       # bytes=0-N the server holds
+                off = int(got.rsplit("-", 1)[1]) + 1 if got else off + len(data)
+                f.seek(off)
+
+    def api_sync(self, final: bool) -> None:
+        """Upload new and changed run files straight to the job folder on the account's Google Drive, checking
+        Google's sha256 of each upload against the runtime's."""
+        cfg = self.drive_api()
+        if not cfg or not self.api_lock.acquire(timeout=1 if not final else 3600):
+            return
+        try:
+            self.api_ids.setdefault("", cfg["folder_id"])
+            n, total = 0, 0
+            for path in sorted(self.run_root.rglob("*")):
+                if not path.is_file() or path.name.endswith(".rcx-partial"):
+                    continue
+                st = path.stat()
+                if not final and _now() - st.st_mtime < 60:
+                    continue  # probably still being written
+                rel = str(path.relative_to(self.run_root))
+                sig = [st.st_size, int(st.st_mtime)]
+                if self.api_sent.get(rel) == sig:
+                    continue
+                out = self._api_upload(path, rel)
+                if out.get("sha256Checksum") and out["sha256Checksum"] != _sha256(path):
+                    self.api_ids.pop(rel, None)
+                    raise RuntimeError(f"{rel}: Google's sha256 differs from the runtime's; retrying next cycle")
+                self.api_sent[rel] = sig
+                n += 1
+                total += st.st_size
+            for name in ("status.json", "env.json", "job.json", "manifest.json", "files.json", "runner.log"):
+                p = self.base / name
+                if p.exists():
+                    self._api_upload(p, f"_rcx/{name}")
+            with self.lock:
+                self.status["drive"] = {"api_folder": cfg["folder_id"], "last_sync": _now(), "files_copied": n}
+            if n:
+                self.log(f"uploaded {n} file(s), {total / 1e6:.1f} MB to Google Drive (sha256 checked by Google)")
+            self.api_warned = False
+        except Exception as e:
+            if not self.api_warned or final:
+                self.log(f"Drive upload error (job continues; retried next cycle): {e}")
+            self.api_warned = True
+        finally:
+            self.api_lock.release()
+
     # ------------------------------------------------------- laptop relay ----
     def relay(self, final: bool) -> None:
         """Without a Drive mount, durability comes from the laptop: package every run file that changed since
         the last bundle into relay/<seq> (split into parts, sha256 per file and per bundle). The engine
         downloads, verifies and archives each bundle into the primary storage, then writes relay/ack; bundles
         up to the acknowledged one are deleted here."""
-        if self.drive_ready() or not self.job.get("relay"):
+        if self.drive_ready() or self.drive_api() or not self.job.get("relay"):
             return
         rdir = self.base / "relay"
         try:
@@ -263,6 +407,8 @@ class Runner:
                 for part in b["parts"]:
                     (rdir / part).unlink(missing_ok=True)
             idx["bundles"] = [b for b in idx["bundles"] if b["seq"] > ack]
+            if len(idx["bundles"]) >= 2 and not final:
+                return   # the laptop has not confirmed two bundles yet: don't fill the runtime's disk
             changed = []
             for path in sorted(self.run_root.rglob("*")):
                 if not path.is_file() or path.name.endswith(".rcx-partial"):
@@ -335,6 +481,8 @@ class Runner:
 
     def sync_to_drive(self, final: bool) -> None:
         if not self.drive_ready():
+            if self.drive_api():
+                self.api_sync(final)
             return
         n = 0
         try:
@@ -624,7 +772,7 @@ class Runner:
         art = self.base / "artifacts"
         art.mkdir(exist_ok=True)
         max_mb = float(self.job.get("max_fetch_mb", 200))
-        fetch_ckpt = bool(self.job.get("fetch_checkpoints")) or not self.drive_ready()
+        fetch_ckpt = bool(self.job.get("fetch_checkpoints")) or not (self.drive_ready() or self.drive_api())
         skipped, total = [], 0
         tar_path = art / "artifacts.tar.gz"
         with tarfile.open(tar_path, "w:gz") as tf:
@@ -668,7 +816,8 @@ class Runner:
             if self.drive_dir and not self.drive_ready():
                 if self.job.get("require_drive"):
                     raise RuntimeError("Drive is not mounted but the job requires it")
-                self.event("Drive not mounted: outputs will only be fetched to the laptop")
+                self.event("Drive not mounted: uploading to Google Drive through the Drive API"
+                           if self.drive_api() else "Drive not mounted: outputs reach the laptop through the relay")
             elif self.drive_dir:
                 self.drive_dir.mkdir(parents=True, exist_ok=True)
                 self.event(f"Drive run directory: {self.drive_dir}")

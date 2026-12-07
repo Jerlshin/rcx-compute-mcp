@@ -98,6 +98,10 @@ deprioritise_after_failures = 2
 # checkpoint_sync_minutes (sha256-verified) into the primary storage ("laptop relay").
 unattended_drive = "relay"     # "relay" (above) or "wait" (require Drive and wait for the consent click)
 drive_consent_wait_minutes = 0 # optional wait for a consent click before falling back to the relay
+# Primary-account runtimes without a mount upload straight to the primary's Drive through the Drive API
+# (needs `rcx drive login primary`): Google-internal bandwidth, the laptop only refreshes a 1-hour access
+# token. Secondary-account runtimes never get primary credentials and use the relay.
+drive_api_upload = true
 # Mode "ask" only: when no grant covers an agent's request, false = deny at once (exit 77) and notify you;
 # true = show the approval dialog and let the agent wait for it.
 agent_dialogs = false
