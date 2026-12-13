@@ -40,14 +40,21 @@ CREATE TABLE IF NOT EXISTS events(
 """
 
 
+_INIT_PATHS: set[str] = set()
+
+
 @contextmanager
 def connect() -> Iterator[sqlite3.Connection]:
     paths.STATE.mkdir(parents=True, exist_ok=True)
+    key = str(paths.LEDGER)
+    need_init = key not in _INIT_PATHS or not paths.LEDGER.exists()
     con = sqlite3.connect(paths.LEDGER, timeout=30)
     con.row_factory = sqlite3.Row
     try:
-        con.execute("PRAGMA journal_mode=WAL")
-        con.executescript(SCHEMA)
+        if need_init:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.executescript(SCHEMA)
+            _INIT_PATHS.add(key)
         yield con
         con.commit()
     finally:

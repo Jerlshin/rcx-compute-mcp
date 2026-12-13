@@ -64,6 +64,8 @@ def _job_args(p: argparse.ArgumentParser, sweep: bool = False) -> None:
     d.add_argument("--experiment", default="default")
     d.add_argument("--keep", dest="keep_runtime", action="store_true", help="keep the runtime after the job")
     d.add_argument("--fetch-checkpoints", action="store_true")
+    d.add_argument("--max-fetch-mb", type=float, default=None,
+                   help="local output fetch ceiling in MB (0 = unlimited; default [storage] max_fetch_mb)")
     d.add_argument("--require-drive", dest="require_drive", action="store_true", default=True,
                    help="(default) refuse to run unless Drive is mounted for durable checkpoints")
     d.add_argument("--drive-optional", dest="require_drive", action="store_false", default=True,
@@ -102,7 +104,7 @@ def _spec_from(args, runs: list[dict]):
         accelerator=args.accelerator, account=args.account, max_hours=args.max_hours, budget_cu=args.budget_cu,
         high_mem=args.high_mem, snapshot_mode=args.snapshot_mode, includes=args.include, env_mode=args.env_mode,
         keep_frameworks=args.keep_frameworks, setup=args.setup, datasets=args.data, experiment=args.experiment,
-        keep_runtime=args.keep_runtime, fetch_checkpoints=args.fetch_checkpoints,
+        keep_runtime=args.keep_runtime, fetch_checkpoints=args.fetch_checkpoints, max_fetch_mb=args.max_fetch_mb,
         require_drive=args.require_drive, use_drive=args.use_drive, secret_env=args.secret_env,
         fallback_accelerators=[a.upper() for a in args.fallback_gpu], capacity_wait_minutes=args.capacity_wait, stage_hf_cache=hf in ("stage", "both"),
         persist_hf_cache=hf in ("persist", "both"), params_b=args.params_b, method=args.method,
@@ -160,7 +162,12 @@ def cmd_sweep(args) -> int:
     spec = _spec_from(args, runs)
     d = router.route(jobs._workload(spec))
     if d.target != "colab":
-        return jobs.run_local(spec, d, detach=args.detach)
+        if args.dry_run:
+            _json(args, {"route": asdict(d), "runs": len(runs), "jobs": [], "dry_run": True})
+            return 0
+        rc = jobs.run_local(spec, d, detach=args.detach)
+        _json(args, {"route": asdict(d), "runs": len(runs), "local_exit_code": rc})
+        return rc
     n = max(1, min(args.parallel, len(runs)))
     accts = [a.strip() for a in args.accounts.split(",")] if args.accounts else [spec.account]
     specs = []
@@ -328,10 +335,20 @@ def cmd_status(args) -> int:
     if not j:
         raise SystemExit(f"rcx: unknown job {args.job}")
     st = util.read_json(paths.RUNS / j["id"] / "status.json", {}) or {}
-    if _json(args, {"job": j, "remote_status": st}):
+    out_dir = paths.RUNS / j["id"] / ("outputs" if j["target"] == "colab" else "run")
+    art = (j.get("result") or {}).get("artifacts") or {}
+    skipped_outputs = [s for s in (art.get("skipped") or []) if not str(s[2]).startswith("checkpoint")]
+    if _json(args, {"job": j, "remote_status": st, "outputs_dir": str(out_dir) if out_dir.exists() else None,
+                    "skipped_outputs": skipped_outputs}):
         return 0
     print(json.dumps({k: j[k] for k in ("id", "state", "target", "account", "accelerator", "session", "repo",
                                         "snapshot_hash", "est_cu", "budget_cu", "max_hours")}, indent=1, default=str))
+    if out_dir.exists():
+        print(f"outputs: {out_dir}")
+    if skipped_outputs:
+        print(f"WARNING: {len(skipped_outputs)} output file(s) were skipped during fetch (run `rcx pull {j['id']}`):")
+        for rel, sz, why in skipped_outputs[:10]:
+            print(f"  - {rel} ({util.human_mb(sz)}, {why})")
     if j.get("result"):
         print("result:", json.dumps(j["result"], indent=1, default=str)[:3000])
     if st:
@@ -369,20 +386,38 @@ def cmd_logs(args) -> int:
                 print("(no fetched logs; see `rcx status` for the error)")
         else:
             st = util.read_json(jd / "status.json", {}) or {}
+            tail_matches = (run_id is None or run_id == st.get("current_run"))
             if not st and j["state"] in ("approved", "waiting", "provisioning", "uploading", "launching"):
                 print("==> engine.log")
                 print("\n".join(engine_log.read_text(errors="replace").splitlines()[-args.n:])
                       if engine_log.exists() else "(engine log not available yet)")
-            elif args.n <= 30 and st.get("tail") is not None:
+            elif tail_matches and args.n <= 80 and st.get("tail"):
                 print("\n".join(st["tail"][-args.n:]))
             else:
                 rid = run_id or next((k for k, v in st.get("runs", {}).items() if v.get("state") == "running"), "r0")
                 tmp = jd / f"live-{rid}.log"
-                res = colabcli.run(j["account"], ["download", "-s", j["session"],
-                                                  f"{jobs.REMOTE_ROOT}/{j['id']}/run/{rid}/logs/stdout.log",
-                                                  str(tmp)], timeout=180)
-                print("\n".join(tmp.read_text(errors="replace").splitlines()[-args.n:]) if res.returncode == 0
-                      else "(log not available yet)")
+                ok = colabcli.download_file(j["account"], j["session"],
+                                            f"{jobs.REMOTE_ROOT}/{j['id']}/run/{rid}/logs/stdout.log",
+                                            tmp, timeout=180, retries=2, quiet_missing=True)
+                if ok and tmp.exists():
+                    print("\n".join(tmp.read_text(errors="replace").splitlines()[-args.n:]))
+                else:
+                    # During setup/staging before stdout.log exists, show setup.log / runner.log / engine.log.
+                    shown = False
+                    for fname in ("setup.log", "runner.log"):
+                        ftmp = jd / f"live-{fname}"
+                        if colabcli.download_file(j["account"], j["session"],
+                                                  f"{jobs.REMOTE_ROOT}/{j['id']}/{fname}",
+                                                  ftmp, timeout=120, retries=1, quiet_missing=True):
+                            print(f"==> {fname}")
+                            print("\n".join(ftmp.read_text(errors="replace").splitlines()[-args.n:]))
+                            shown = True
+                            break
+                    if not shown and engine_log.exists():
+                        print("==> engine.log")
+                        print("\n".join(engine_log.read_text(errors="replace").splitlines()[-args.n:]))
+                    elif not shown:
+                        print("(log not available yet)")
         if not args.follow or j["state"] in jobs.TERMINAL:
             return 0
         time.sleep(30)
@@ -391,9 +426,17 @@ def cmd_logs(args) -> int:
 
 
 def cmd_wait(args) -> int:
-    from rcx import jobs
+    from rcx import jobs, ledger
 
     state = jobs.wait_for(args.job, timeout=args.timeout)
+    j = ledger.get_job(args.job) or {}
+    art = (j.get("result") or {}).get("artifacts") or {}
+    out_dir = paths.RUNS / j["id"] / ("outputs" if j.get("target") == "colab" else "run") if j.get("id") else None
+    _json(args, {
+        "job_id": j.get("id", args.job), "state": state, "est_cu": j.get("est_cu"),
+        "outputs_dir": str(out_dir) if out_dir and out_dir.exists() else None,
+        "skipped": art.get("skipped") or [], "persistence": (j.get("result") or {}).get("persistence"),
+    })
     return 0 if state == "succeeded" else (0 if state not in jobs.TERMINAL else 1)
 
 
@@ -407,7 +450,32 @@ def cmd_stop(args) -> int:
 def cmd_resume(args) -> int:
     from rcx import jobs
 
-    jobs.resume(args.job, max_hours=args.max_hours, accelerator=args.gpu)
+    ids = jobs.resume(args.job, max_hours=args.max_hours, accelerator=args.gpu)
+    _json(args, {"jobs": ids or []})
+    return 0
+
+
+def cmd_pull(args) -> int:
+    from rcx import jobs
+
+    res = jobs.pull_artifacts(args.job, checkpoints=args.checkpoints, path_filter=args.path, max_mb=args.max_mb)
+    if not _json(args, res):
+        print(f"pulled {res['downloaded_files']} file(s) ({util.human_mb(res['bytes'])}) to {res['dir']} "
+              f"[{res['source']}]"
+              + (f"; {len(res['skipped'])} skipped" if res.get("skipped") else ""))
+    return 0 if not res.get("mismatched_files") else 1
+
+
+def cmd_runs(args) -> int:
+    from rcx import jobs
+
+    victims = jobs.prune_runs(older_than_days=args.older_than, apply=args.apply)
+    total_b = sum(v["bytes"] for v in victims)
+    if not _json(args, {"applied": bool(args.apply), "count": len(victims), "bytes": total_b, "runs": victims}):
+        verb = "deleted" if args.apply else "would delete (dry run; add --apply)"
+        print(f"{verb}: {len(victims)} local run dir(s), {util.human_mb(total_b)}")
+        for v in victims[:50]:
+            print(f"  {v['job']}  {v['state']:<11}  {util.human_mb(v['bytes'])}")
     return 0
 
 
@@ -616,6 +684,8 @@ def cmd_data(args) -> int:
             print(json.dumps(r, indent=1, default=str))
         return 0 if r.get("ok", True) else 1
     if args.action == "add":
+        if not (args.path and args.name):
+            raise SystemExit("rcx: data add PATH --name NAME")
         r = storage.dataset_add(args.path, args.name, note=args.note, classification=args.classification)
         if _json(args, r):
             return 0
@@ -747,6 +817,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-hours", type=float)
     s.add_argument("--gpu")
     s.set_defaults(func=cmd_resume)
+    s = sub.add_parser("pull", help="pull job outputs or checkpoints from Google Drive to local runs/<job>/outputs/")
+    s.add_argument("job")
+    s.add_argument("--checkpoints", action="store_true", help="also download checkpoints")
+    s.add_argument("--path", default=None, help="only download a relative subpath (e.g. r0/outputs)")
+    s.add_argument("--max-mb", type=float, default=0, help="size cap in MB (0 = unlimited)")
+    s.set_defaults(func=cmd_pull)
+    s = sub.add_parser("runs", help="manage local ~/.research-compute/runs/ directories")
+    s.add_argument("action", choices=["prune"])
+    s.add_argument("--older-than", type=float, default=14.0, metavar="DAYS",
+                   help="only prune terminal local run dirs older than DAYS (default: 14)")
+    s.add_argument("--apply", action="store_true", help="actually delete (default: dry run)")
+    s.set_defaults(func=cmd_runs)
     s = sub.add_parser("monitor", help="restart a job's engine")
     s.add_argument("job")
     s.set_defaults(func=cmd_monitor)
@@ -834,8 +916,8 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-JSON_COMMANDS = ("auth", "usage", "budget", "gpus", "plan", "run", "sweep", "jobs", "status", "grants",
-                 "repo", "snapshot", "storage", "data")
+JSON_COMMANDS = ("auth", "usage", "budget", "gpus", "plan", "run", "sweep", "jobs", "status", "wait",
+                 "resume", "pull", "runs", "grants", "repo", "snapshot", "storage", "data", "drive")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -863,8 +945,6 @@ def main(argv: list[str] | None = None) -> int:
             raise
         real.write(json.dumps(_JSON[-1] if _JSON else {"exit_code": rc}, indent=1, default=str) + "\n")
         return rc
-    if getattr(args, "command", None) == "data" and args.action == "add" and not (args.path and args.name):
-        raise SystemExit("rcx: data add PATH --name NAME")
     try:
         return int(args.func(args) or 0)
     except KeyboardInterrupt:

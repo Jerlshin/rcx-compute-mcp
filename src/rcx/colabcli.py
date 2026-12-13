@@ -2,30 +2,61 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import shlex
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Sequence
+from urllib.parse import quote
 
 from rcx import paths
 
 KEYRING_BACKEND = "rcx_keyring.ProfileKeyring"
 PROFILE_ENV = "RCX_COLAB_PROFILE"
 NO_AUTH_COMMANDS = {"version", "logout", "help", "skill", "readme", "--help", "-h"}
+_SIGNED_IN_CACHE: dict[tuple[str, str], float] = {}
+_SIGNED_IN_TTL_S = 60.0
+_HTTP_LOCAL = threading.local()
+_PROXY_REFRESH_MARGIN = timedelta(minutes=5)
+
+
+def clear_signed_in_cache(account: str | None = None) -> None:
+    if account is None:
+        _SIGNED_IN_CACHE.clear()
+    else:
+        for k in [k for k in _SIGNED_IN_CACHE if k[0] == account]:
+            _SIGNED_IN_CACHE.pop(k, None)
 
 
 def signed_in(account: str) -> bool:
-    try:
-        import rcx_keyring
+    """True when `account` has a Colab token in the login Keychain.
 
-        return rcx_keyring.token_present(account)
-    except Exception:
-        return False
+    Retries transient Keychain failures (e.g. while the Mac is locked or waking)
+    and caches positive lookups briefly to avoid spawning /usr/bin/security on
+    every poll/upload inside one process.
+    """
+    key = (account, str(paths.ROOT))
+    if time.monotonic() < _SIGNED_IN_CACHE.get(key, 0.0):
+        return True
+    for attempt in range(4):
+        try:
+            import rcx_keyring
+
+            ok = rcx_keyring.token_present(account)
+            if ok:
+                _SIGNED_IN_CACHE[key] = time.monotonic() + _SIGNED_IN_TTL_S
+            return ok
+        except Exception:
+            if attempt < 3:
+                time.sleep(min(2 ** attempt, 4))
+    return False
 
 
 class ColabError(RuntimeError):
@@ -84,15 +115,239 @@ def run(account: str, args: Sequence[str], *, timeout: float | None = 300, captu
     if check and res.returncode != 0:
         raise ColabError(f"colab {' '.join(args[:2])} failed (exit {res.returncode}): "
                          f"{_tail(res.stderr or res.stdout)}", res)
+    if args and args[0] == "logout":
+        clear_signed_in_cache(account)
     return res
 
 
 def popen(account: str, args: Sequence[str], *, log_path: Path) -> subprocess.Popen:
     """Start a long-running colab command detached from this process group."""
-    log = open(log_path, "ab")
-    return subprocess.Popen(base_cmd(account) + list(args), env=colab_env(account),
-                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                            start_new_session=True)
+    with open(log_path, "ab") as log:
+        return subprocess.Popen(base_cmd(account) + list(args), env=colab_env(account),
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+
+
+# -------------------------------------------- fast Contents API & retries ----
+
+def _http():
+    sess = getattr(_HTTP_LOCAL, "session", None)
+    if sess is None:
+        import requests
+
+        sess = requests.Session()
+        _HTTP_LOCAL.session = sess
+    return sess
+
+
+def _session_record(account: str, name: str, *, refresh: bool = False) -> dict | None:
+    """Return session dict from sessions.json when it points to a real HTTP(S) runtime proxy."""
+    if refresh:
+        try:
+            sessions(account)
+        except ColabError:
+            return None
+    try:
+        data = json.loads(paths.sessions_file(account).read_text() or "{}")
+    except (OSError, json.JSONDecodeError):
+        return None
+    s = data.get(name)
+    if not isinstance(s, dict):
+        return None
+    url = str(s.get("url") or "")
+    token = str(s.get("token") or "")
+    if not (url.startswith(("http://", "https://")) and token):
+        return None
+    exp_raw = s.get("token_expires_at")
+    if not refresh and exp_raw:
+        try:
+            dt = datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            if dt - datetime.now(timezone.utc) <= _PROXY_REFRESH_MARGIN:
+                return _session_record(account, name, refresh=True)
+        except ValueError:
+            pass
+    return s
+
+
+def _contents_req(account: str, session_name: str, method: str, remote_path: str, *,
+                  params: dict | None = None, json_data: dict | None = None,
+                  timeout: tuple[float, float] = (30.0, 300.0)):
+    """Direct Jupyter Contents API request against the runtime proxy (returns None if unavailable)."""
+    import requests
+
+    rec = _session_record(account, session_name)
+    if rec is None:
+        return None
+    quoted = quote(remote_path.strip("/"), safe="/")
+    refreshed = False
+    for attempt in range(3):
+        url = f"{rec['url'].rstrip('/')}/api/contents/{quoted}"
+        req_params = {"authuser": "0", "colab-runtime-proxy-token": rec["token"], **(params or {})}
+        try:
+            r = _http().request(
+                method, url, params=req_params, json=json_data, timeout=timeout,
+                headers={"X-Colab-Client-Agent": "colab-cli"},
+            )
+        except requests.RequestException:
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+                continue
+            return None
+        if r.status_code in (401, 403) and not refreshed:
+            refreshed = True
+            rec = _session_record(account, session_name, refresh=True)
+            if rec is None:
+                return None
+            continue
+        if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+            time.sleep(2 ** attempt)
+            continue
+        return r
+    return None
+
+
+def exec_code(account: str, session: str, code: str, *, timeout: float = 180,
+              retries: int = 3, restart_on_timeout: bool = False) -> str:
+    """Run short Python code on the runtime via `colab exec`, retrying hung cold-kernel startups."""
+    last_err = ""
+    for attempt in range(max(1, retries)):
+        if not signed_in(account):
+            raise ColabError(f"account '{account}' is not signed in; run `rcx auth login {account}` "
+                             "in your own terminal")
+        cmd = base_cmd(account) + ["exec", "-s", session, "--timeout", str(max(15, min(int(timeout), 90)))]
+        try:
+            res = subprocess.run(cmd, input=code, text=True, capture_output=True,
+                                 env=colab_env(account), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            last_err = f"`colab exec` did not answer within {timeout:g} s"
+            if attempt < retries - 1:
+                if restart_on_timeout:
+                    try:
+                        run(account, ["restart-kernel", "-s", session], timeout=60)
+                    except ColabError:
+                        pass
+                time.sleep(min(2 ** attempt, 5))
+                continue
+            raise ColabError(last_err) from None
+        if res.returncode == 0:
+            return res.stdout or ""
+        last_err = _tail(res.stderr or res.stdout)
+        if attempt < retries - 1 and re.search(r"timeout|timed out|connection|502|503|504|429", last_err, re.I):
+            time.sleep(min(2 ** attempt, 5))
+            continue
+        raise ColabError(last_err, res)
+    raise ColabError(last_err)
+
+
+def mkdir_remote(account: str, session: str, remote_dir: str) -> None:
+    """Create a directory tree on the runtime without starting a Jupyter kernel when possible.
+
+    Falls back to retried `colab exec` (with kernel restart on cold-start hang) if the
+    Contents API is unavailable (e.g. fake test CLI) or rejects directory creation.
+    """
+    parts = [p for p in remote_dir.strip("/").split("/") if p]
+    if parts and _session_record(account, session) is not None:
+        ok = True
+        cur = ""
+        for part in parts:
+            cur = f"{cur}/{part}" if cur else part
+            # `/content` always exists on Colab; skip creating the root segment.
+            if cur == "content":
+                continue
+            r = _contents_req(account, session, "PUT", cur, json_data={"type": "directory"}, timeout=(30.0, 60.0))
+            if r is None or r.status_code not in (200, 201, 409):
+                ok = False
+                break
+        if ok:
+            return
+    out = exec_code(account, session, f"import os; os.makedirs({remote_dir!r}, exist_ok=True); print('ok')",
+                    timeout=60, retries=3, restart_on_timeout=True)
+    if "ok" not in out:
+        raise ColabError(f"could not create remote dir {remote_dir}")
+
+
+def upload_file(account: str, session: str, local_path: str | Path, remote_path: str, *,
+                timeout: float = 900, retries: int = 3) -> None:
+    """Upload a file to the runtime (fast persistent Contents API when available, else CLI with retries)."""
+    lp = Path(local_path)
+    if _session_record(account, session) is not None:
+        b64 = base64.b64encode(lp.read_bytes()).decode("ascii")
+        payload = {
+            "name": remote_path.rstrip("/").rsplit("/", 1)[-1],
+            "path": remote_path,
+            "type": "file",
+            "format": "base64",
+            "content": b64,
+            "chunk": 1,
+        }
+        r = _contents_req(account, session, "PUT", remote_path, json_data=payload,
+                          timeout=(30.0, min(timeout, 300.0)))
+        if r is not None and r.status_code in (200, 201):
+            return
+    last_err: Exception | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            run(account, ["upload", "-s", session, str(lp), remote_path], timeout=timeout, check=True)
+            return
+        except ColabError as e:
+            last_err = e
+            if attempt < retries - 1:
+                time.sleep(min(2 ** attempt, 5))
+    assert last_err is not None
+    raise last_err
+
+
+def download_file(account: str, session: str, remote_path: str, local_path: str | Path, *,
+                  timeout: float = 900, retries: int = 3, quiet_missing: bool = False) -> bool:
+    """Download a file from the runtime (fast persistent Contents API when available, else CLI with retries).
+
+    Returns True on success, False if missing and quiet_missing=True, else raises ColabError.
+    """
+    lp = Path(local_path)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    if _session_record(account, session) is not None:
+        r = _contents_req(account, session, "GET", remote_path, params={"content": "1"},
+                          timeout=(30.0, min(timeout, 300.0)))
+        if r is not None:
+            if r.status_code == 404:
+                if quiet_missing:
+                    return False
+                raise ColabError(f"remote file not found: {remote_path}")
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                except ValueError:
+                    data = None
+                if isinstance(data, dict) and data.get("type") != "directory":
+                    content = data.get("content", "")
+                    fmt = data.get("format")
+                    if fmt == "base64":
+                        raw = base64.b64decode(content)
+                    elif fmt == "json":
+                        raw = json.dumps(content, indent=2).encode("utf-8")
+                    else:
+                        raw = str(content).encode("utf-8")
+                    tmp = lp.with_name(f".{lp.name}.part")
+                    tmp.write_bytes(raw)
+                    os.replace(tmp, lp)
+                    return True
+    last_err = ""
+    for attempt in range(max(1, retries)):
+        res = run(account, ["download", "-s", session, remote_path, str(lp)], timeout=timeout)
+        if res.returncode == 0 and lp.exists():
+            return True
+        last_err = _tail(res.stderr or res.stdout)
+        if re.search(r"not found|404|no such file", last_err, re.I):
+            if quiet_missing:
+                return False
+            raise ColabError(last_err, res)
+        if attempt < retries - 1:
+            time.sleep(min(2 ** attempt, 5))
+    if quiet_missing:
+        return False
+    raise ColabError(f"download {remote_path} failed: {last_err}")
 
 
 def _tail(text: str | None, n: int = 6) -> str:

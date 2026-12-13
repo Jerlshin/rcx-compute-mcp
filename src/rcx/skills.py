@@ -46,10 +46,12 @@ LOCAL_POLICY = """
 > guard. It differs from the text below in these ways:
 > - Accounts are separate keychain profiles chosen with `RCX_ACCOUNT=primary|secondary` (default
 >   primary). Use `secondary` only when the user explicitly asks; never to get around a limit.
-> - `--auth=adc`, `-c` and `colab pay` are **disabled**. Ignore the ADC advice below. If a profile
->   is not signed in, ask the user to run `rcx auth login <account>` in their own terminal.
-> - `colab new`, `colab run` and runtime-creating `colab ssh` ask the human for approval (macOS
->   dialog) and check the budget. Exit code 77 means not approved: stop and tell the user.
+> - `--auth=adc`, `-c`, `colab stop --all` and `colab pay` are **disabled**. Ignore the ADC advice
+>   below. If a profile is not signed in, ask the user to run `rcx auth login <account>` in their own
+>   terminal.
+> - `colab new`, `colab run` and runtime-creating `colab ssh` go through the budget checks (approved
+>   automatically when `[approval] mode = "auto"`, or via grant/dialog when `mode = "ask"`; exit code
+>   77 means not approved).
 > - For experiments, prefer the `research-compute` skill (`rcx run/sweep`). It handles snapshots,
 >   checkpoints, Drive sync, artifact retrieval and runtime release.
 

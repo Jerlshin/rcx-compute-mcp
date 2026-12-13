@@ -47,6 +47,8 @@ rcx run  [opts] -- python train.py --epochs 3          # local or cloud (no appr
 rcx status JOB | rcx logs JOB -n 80 | rcx wait JOB --timeout 540   # wait returns at most every ~9 min
 rcx stop JOB            # graceful: SIGTERM, final checkpoint sync, fetch, release (--now = immediate)
 rcx resume JOB          # new job, same snapshot, restores checkpoints from Drive
+rcx pull JOB            # pull outputs (or --checkpoints / --path SUBPATH) from Drive to runs/<job>/outputs/
+rcx runs prune          # dry-run cleanup of old local runs/<job>/ dirs (--older-than DAYS --apply)
 ```
 ## Autonomous operation (nothing for the human to do)
 - **Approvals:** none. Every run, sweep, resume and raw `colab new` is approved automatically and
@@ -54,14 +56,16 @@ rcx resume JOB          # new job, same snapshot, restores checkpoints from Driv
   employer markers are refused). Plan before you spend: `rcx usage`, `rcx budget`, `rcx plan --json`.
   Prefer the smallest GPU that fits, short `--max-hours`, checkpoints and `rcx resume` over long
   single runs, and local runs for anything small.
-- **Unattended Drive storage:** Primary-account runtimes use the Drive API first unless the job
-  requests a Hugging Face cache on the mounted filesystem. The API uploads checkpoints and
-  outputs straight to the primary Google Drive, including multi-GB checkpoints. Jobs can fall back
-  to the laptop relay if the mount requires browser consent or times out.
+- **Unattended Drive storage:** Primary-account runtimes use the Drive API directly (no browser
+  consent needed). Already-synced datasets, resume checkpoints, and HF caches are pulled directly
+  from Google Drive onto the VM at Google-internal speed, and checkpoints + outputs upload straight
+  to primary Google Drive (sha256-verified). After Drive persistence is verified, the GPU is
+  released immediately and outputs are downloaded locally from Google Drive with **no 200 MB cap**
+  (configurable via `[storage] max_fetch_mb` or `--max-fetch-mb`; `0` = unlimited). Checkpoints stay
+  on Drive unless `--fetch-checkpoints` is passed or pulled later with `rcx pull JOB --checkpoints`.
   Secondary-account runtimes use the slower laptop relay (`relay bundle N ... verified and
-  archived`, about 1 h per 9 GB), so keep their checkpoints small. Datasets and resume checkpoints
-  are uploaded from this laptop. If a runtime is lost, `rcx resume` restarts from the newest
-  checkpoint that reached Drive.
+  archived`, about 1 h per 9 GB), so keep their checkpoints small. If a runtime is lost, `rcx resume`
+  restarts from the newest checkpoint that reached Drive.
 - **Secondary + `--data`:** the dataset is uploaded from this laptop straight to that runtime; no
   Drive share or Drive API sign-in is needed. Never use the secondary to avoid a primary limit.
 - The only human steps that remain are Google sign-ins that Google requires in a browser
@@ -92,7 +96,7 @@ provider reports as eligible for the account; `rcx gpus` shows eligibility),
 dataset to the runtime SSD; a path is registered once, content-hashed, and reused if identical data
 is already stored; the dialog lists any upload; the cloud copy is sha256-verified before any GPU), `--experiment NAME`, `--env K=V`, `--setup "pip install -e ."`,
 `--env-mode colab|locked|none`, `--hf-cache stage|persist|both`, `--keep` (reuse runtime),
-`--fetch-checkpoints`, `--dry-run`, `--drive-optional` / `--no-drive` (only if the user accepts that
+`--fetch-checkpoints`, `--max-fetch-mb N` (0 = unlimited), `--dry-run`, `--drive-optional` / `--no-drive` (only if the user accepts that
 checkpoints live only on the runtime until the end).
 
 Sweeps / HPO / ablations / multi-seed (runs share a runtime unless `--parallel N`):

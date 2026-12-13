@@ -70,5 +70,12 @@ def run(live: bool = False) -> int:
     st = os.statvfs(str(paths.REAL_HOME))
     free_gb = st.f_bavail * st.f_frsize / 1e9
     _line(free_gb > 20 or None, "local disk", f"{free_gb:.0f} GB free")
+    min_drive_gb = float((config.load().get("storage") or {}).get("min_drive_free_gb", 50) or 0)
+    if min_drive_gb > 0:
+        q = storage.quota(config.primary_account())
+        if q:
+            rem_gb = q[0]["remaining_bytes"] / 1e9
+            _line(rem_gb >= min_drive_gb or None, "primary Drive quota",
+                  f"{rem_gb:.0f} GB free (threshold {min_drive_gb:g} GB)")
     print("\n(--live also checks identities and provider-reported balances online)" if not live else "")
     return 0 if good else 1

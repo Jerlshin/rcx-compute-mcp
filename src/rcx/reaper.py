@@ -43,7 +43,7 @@ def _local_sessions(account: str) -> dict[str, dict]:
     """endpoint -> {name, last_execution, running, file} across all of the account's session files."""
     out: dict[str, dict] = {}
     for f in paths.profile_dir(account).glob("*.json"):
-        if f.name == "identity.json":
+        if f.name in ("identity.json", "ccu_info.json"):
             continue
         try:
             data = json.loads(f.read_text())
@@ -94,7 +94,10 @@ def reap(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
             ledger.record_usage(name, u.balance, u.rate_hourly, u.assignments)
             server = colabcli.sessions(name)
         except colabcli.ColabError as e:
-            actions.append(f"{name}: cannot query Colab ({e})")
+            msg = str(e)
+            if "To authorize colab-cli" in msg:
+                msg = "auth refresh failed (offline or Keychain locked)"
+            actions.append(f"{name}: cannot query Colab ({msg[:180]})")
             continue
         local = _local_sessions(name)
         open_rt = {r["session"]: r for r in ledger.open_runtimes(name)}
@@ -152,6 +155,14 @@ def reap(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
                 if not dry_run:
                     ledger.runtime_stopped(name, sname)
     util.write_json(seen_file, seen)
+    # Keep Google Colab CLI's unbounded DEBUG log from growing forever.
+    if not dry_run:
+        colab_log = paths.REAL_HOME / ".config" / "colab-cli" / "colab.log"
+        try:
+            if colab_log.exists() and colab_log.stat().st_size > 20 * 1024 * 1024:
+                os.replace(colab_log, colab_log.with_suffix(".log.1"))
+        except OSError:
+            pass
     if not quiet:
         for a in actions or ["nothing to do"]:
             print(a)

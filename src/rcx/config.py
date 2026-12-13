@@ -52,6 +52,7 @@ hard_max_job_hours = 11.5      # Colab runtimes have a maximum lifetime (~12 h)
 max_concurrent_per_account = 2 # provider-reported active assignments
 idle_stop_minutes = 30         # stop idle rcx/wrapper runtimes after this long
 checkpoint_sync_minutes = 10   # VM -> Drive checkpoint/output sync interval
+raw_colab_max_hours = 2        # worst-case budget estimate for raw interactive `colab new/run/ssh`
 
 [budget.monthly_cu]            # optional local caps on estimated monthly use (0 = none)
 primary = 0
@@ -76,10 +77,12 @@ max_total_mb = 300
 extra_excludes = []
 
 [storage]
-min_drive_free_gb = 50
+min_drive_free_gb = 50         # warn when primary Drive free quota drops below this (0 = off)
 dataset_sync_wait_minutes = 30 # wait this long for a dataset upload to finish before refusing the job
 persist_verify_minutes = 5     # before release, wait up to this long (and the job budget) for Google Drive
                                # to hold every run file with the runtime's sha256
+max_fetch_mb = 0               # local output fetch ceiling in MB (0 = unlimited; checkpoints stay on Drive unless --fetch-checkpoints)
+verify_max_gb = 20             # sha256 verify files up to this size (larger files are size-checked)
 
 [capacity]
 # Transient Colab allocation failures include HTTP 503 (seen for G4 and L4 for hours at a time).

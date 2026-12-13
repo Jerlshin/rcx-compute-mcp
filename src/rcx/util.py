@@ -68,8 +68,14 @@ def read_json(path: Path, default: Any = None) -> Any:
 
 def log(message: str, *, level: str = "info", component: str = "rcx") -> None:
     paths.LOGS.mkdir(parents=True, exist_ok=True)
+    log_file = paths.LOGS / "rcx.log"
+    try:
+        if log_file.exists() and log_file.stat().st_size > 5 * 1024 * 1024:
+            os.replace(log_file, log_file.with_suffix(".log.1"))
+    except OSError:
+        pass
     line = f"{datetime.now().isoformat(timespec='seconds')} {level.upper():5} [{component}:{os.getpid()}] {message}\n"
-    with open(paths.LOGS / "rcx.log", "a") as f:
+    with open(log_file, "a") as f:
         f.write(line)
 
 

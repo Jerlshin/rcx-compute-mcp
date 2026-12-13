@@ -55,8 +55,18 @@ class FakeDrive:
                 m = re.fullmatch(r"/drive/v3/files/([^/]+)", u.path)
                 with fake.lock:
                     if m:
-                        it = fake.items.get(m.group(1))
-                        return self._send(200, it) if it else self._send(404, {"error": {"message": "nf"}})
+                        fid = m.group(1)
+                        it = fake.items.get(fid)
+                        if not it:
+                            return self._send(404, {"error": {"message": "nf"}})
+                        if qs.get("alt") == "media":
+                            raw = fake.blobs.get(fid, b"")
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(raw)))
+                            self.end_headers()
+                            self.wfile.write(raw)
+                            return
+                        return self._send(200, it)
                     if u.path == "/drive/v3/files":
                         return self._send(200, {"files": fake.query(qs.get("q", ""))})
                 self._send(404, {"error": {"message": "unknown"}})

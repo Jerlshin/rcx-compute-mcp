@@ -21,8 +21,6 @@ from rcx import colabcli, config, ledger, paths, util
 def has_token(account: str) -> bool:
     """A transient Keychain failure (e.g. while the Mac is locked or waking) is retried before an account
     is reported as signed out, so an unattended job does not fail on one bad read."""
-    import time
-
     for attempt in range(4):
         try:
             import rcx_keyring
@@ -31,7 +29,7 @@ def has_token(account: str) -> bool:
         except Exception as e:  # keychain locked / unavailable
             util.log(f"keychain read failed for {account} (attempt {attempt + 1}): {e}", level="warn")
             if attempt < 3:
-                time.sleep(5)
+                time.sleep(min(2 ** attempt, 5))
     return False
 
 
@@ -125,6 +123,7 @@ The token is stored only in your macOS login keychain under
 def logout(account: str) -> int:
     config.account(account)
     res = colabcli.run(account, ["logout"], timeout=60)
+    colabcli.clear_signed_in_cache(account)
     identity_file(account).unlink(missing_ok=True)
     ledger.event("auth", f"signed out {account}", account=account)
     print((res.stdout or "").strip() or f"Signed out '{account}'.")

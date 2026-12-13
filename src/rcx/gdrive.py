@@ -23,6 +23,7 @@ on every use), and an ``appProperties`` tag on every folder rcx creates.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -241,19 +242,34 @@ def session(account: str):
 
 def _call(s, method: str, path: str, *, params: dict | None = None, body: dict | None = None,
           ok: tuple[int, ...] = (200,)) -> dict:
-    r = s.request(method, API + path, params=params, json=body, timeout=60)
-    if r.status_code in ok:
-        return r.json() if r.content else {}
-    try:
-        err = r.json().get("error", {})
-    except ValueError:
-        err = {}
-    msg = err.get("message") or (r.text or "")[:200]
-    blob = json.dumps(err)
-    if r.status_code == 403 and ("accessNotConfigured" in blob or "SERVICE_DISABLED" in blob):
-        msg = ("the Google Drive API is not enabled in rcx's Google Cloud project: enable "
-               "drive.googleapis.com there (it is free; no billing needed)")
-    raise DriveError(f"Drive API {method} {path.split('?')[0]}: HTTP {r.status_code}: {msg}", r.status_code)
+    last_err: DriveError | None = None
+    for attempt in range(3):
+        try:
+            r = s.request(method, API + path, params=params, json=body, timeout=60)
+        except Exception as e:
+            last_err = DriveError(f"Drive API {method} {path.split('?')[0]}: {e}")
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+                continue
+            raise last_err from None
+        if r.status_code in ok:
+            return r.json() if r.content else {}
+        try:
+            err = r.json().get("error", {})
+        except ValueError:
+            err = {}
+        msg = err.get("message") or (r.text or "")[:200]
+        blob = json.dumps(err)
+        if r.status_code == 403 and ("accessNotConfigured" in blob or "SERVICE_DISABLED" in blob):
+            msg = ("the Google Drive API is not enabled in rcx's Google Cloud project: enable "
+                   "drive.googleapis.com there (it is free; no billing needed)")
+        last_err = DriveError(f"Drive API {method} {path.split('?')[0]}: HTTP {r.status_code}: {msg}", r.status_code)
+        if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+            time.sleep(2 ** attempt)
+            continue
+        raise last_err
+    assert last_err is not None
+    raise last_err
 
 
 def _esc(v: str) -> str:
@@ -306,13 +322,24 @@ def ensure_path(s, parent: str, names: list[str]) -> str:
     return fid
 
 
+def find_path(s, parent: str, names: list[str]) -> str | None:
+    """Walk an existing folder chain below `parent`, returning its folder id or None if missing."""
+    fid = parent
+    for n in names:
+        try:
+            fid = _child_folder(s, fid, n, [])["id"]
+        except Missing:
+            return None
+    return fid
+
+
 def run_folder(account: str, names: list[str]) -> str:
     """The job's run folder (My Drive/<names...>), created if needed."""
     s = session(account)
     return ensure_path(s, _get(s, "root", "id")["id"], names)
 
 
-def access_token(account: str, min_valid_s: float = 1800) -> dict:
+def access_token(account: str, min_valid_s: float = 2700) -> dict:
     """A short-lived (about 1 h) access token for a runtime of this same account. The refresh token and the
     OAuth client secret never leave the Keychain."""
     import calendar
@@ -327,6 +354,129 @@ def access_token(account: str, min_valid_s: float = 1800) -> dict:
         _kc().set_password(*_token_kc(account), creds.to_json())
     expiry = calendar.timegm(creds.expiry.timetuple()) if creds.expiry else time.time() + 3000
     return {"access_token": creds.token, "expiry": expiry}
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download_file(s, fid: str, dst: Path, *, expected_sha256: str | None = None,
+                  timeout: float = 900) -> int:
+    """Stream one Drive file to `dst` in 1 MiB chunks, verifying sha256 if given."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.rcx-part")
+    last_err: DriveError | None = None
+    for attempt in range(3):
+        try:
+            r = s.request("GET", f"{API}/files/{fid}", params={"alt": "media"},
+                          stream=True, timeout=(30, timeout))
+        except Exception as e:
+            last_err = DriveError(f"Drive download {fid}: {e}")
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+                continue
+            raise last_err from None
+        try:
+            if r.status_code != 200:
+                last_err = DriveError(f"Drive download {fid}: HTTP {r.status_code}: {(r.text or '')[:200]}",
+                                      r.status_code)
+                if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise last_err
+            h, n = hashlib.sha256(), 0
+            with open(tmp, "wb") as f:
+                for chunk in r.iter_content(chunk_size=1 << 20):
+                    if chunk:
+                        f.write(chunk)
+                        h.update(chunk)
+                        n += len(chunk)
+            if expected_sha256 and h.hexdigest() != expected_sha256:
+                tmp.unlink(missing_ok=True)
+                last_err = DriveError(f"Drive download {fid}: sha256 mismatch")
+                if attempt < 2:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise last_err
+            os.replace(tmp, dst)
+            return n
+        except DriveError:
+            raise
+        except Exception as e:
+            tmp.unlink(missing_ok=True)
+            last_err = DriveError(f"Drive download {fid}: {e}")
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+                continue
+            raise last_err from None
+        finally:
+            if hasattr(r, "close"):
+                r.close()
+    assert last_err is not None
+    raise last_err
+
+
+def download_folder(account: str, folder_id: str, dst: Path, *, include_checkpoints: bool = False,
+                    max_mb: float = 0, path_filter: str | None = None,
+                    expected_files: dict[str, dict] | None = None) -> dict:
+    """Download run files from a Drive folder into `dst` (streaming, idempotent, sha256-verified).
+
+    max_mb <= 0 means unlimited. Checkpoints are skipped unless include_checkpoints=True
+    (or explicitly matched by path_filter).
+    """
+    s = session(account)
+    found = walk(s, folder_id)
+    dst.mkdir(parents=True, exist_ok=True)
+    limit = float(max_mb) * 1e6 if max_mb and float(max_mb) > 0 else None
+    filt = path_filter.strip("/") if path_filter else None
+    skipped: list[list] = []
+    total_bytes, dl_bytes, downloaded, reused = 0, 0, 0, 0
+    verified, mismatched = 0, []
+    # Always fetch small metadata (_rcx/*) first when not filtering to another subpath.
+    ordered = sorted(found.items(), key=lambda kv: (0 if kv[0].startswith("_rcx/") else 1, kv[0]))
+    for rel, meta in ordered:
+        rel_p = Path(rel)
+        if ".." in rel_p.parts or rel.startswith("/"):
+            continue
+        is_meta = rel_p.parts[:1] == ("_rcx",)
+        if filt and not (rel == filt or rel.startswith(filt + "/")):
+            continue
+        if not is_meta and not include_checkpoints and "checkpoints" in rel_p.parts and not filt:
+            skipped.append([rel, int(meta.get("size") or 0), "checkpoint (on Drive)"])
+            continue
+        size = int(meta.get("size") or 0)
+        if not is_meta and limit is not None and total_bytes + size > limit:
+            skipped.append([rel, size, f"over max_fetch_mb={max_mb:g}"])
+            continue
+        want_sha = (expected_files or {}).get(rel, {}).get("sha256") or meta.get("sha256Checksum")
+        target = dst / rel
+        if target.is_file() and want_sha and target.stat().st_size == size and _file_sha256(target) == want_sha:
+            reused += 1
+            if not is_meta:
+                total_bytes += size
+                verified += 1
+            continue
+        try:
+            n = download_file(s, meta["id"], target, expected_sha256=want_sha)
+        except DriveError:
+            if not is_meta:
+                mismatched.append(rel)
+            continue
+        downloaded += 1
+        dl_bytes += n
+        if not is_meta:
+            total_bytes += size
+            if want_sha:
+                verified += 1
+    return {
+        "fetched": True, "dir": str(dst), "bytes": total_bytes, "downloaded_bytes": dl_bytes,
+        "downloaded_files": downloaded, "reused_files": reused, "skipped": skipped,
+        "verified_files": verified, "mismatched_files": mismatched, "source": "drive-api",
+    }
 
 
 # -------------------------------------------------------------- discovery ----

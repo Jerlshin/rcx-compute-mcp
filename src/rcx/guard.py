@@ -144,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     gpu, tpu = _opt(rest, "--gpu"), _opt(rest, "--tpu")
     accel = (tpu or gpu or "CPU").upper()
     b = config.budget()
-    hours = float(b["max_job_hours"])
+    hours = min(float(b["max_job_hours"]), float(b.get("raw_colab_max_hours", 2.0)))
     chk, est, rate = budget.check_job(account, accel, hours)
     if not chk.ok:
         _die("budget policy refused this runtime:\n  " + "\n  ".join(chk.violations + chk.facts), 3)

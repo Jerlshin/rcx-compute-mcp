@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import tarfile
+import tempfile
 import time
 import tomllib
 from dataclasses import asdict, dataclass, field
@@ -39,9 +40,11 @@ SECRET_FILES = [
     "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "*.ppk", ".netrc", "_netrc", ".npmrc", ".pypirc",
     ".git-credentials", "credentials", "credentials*.json", "*credentials*.json", "client_secret*.json",
     "service-account*.json", "*service_account*.json", "*serviceaccount*.json", "token.json",
-    "*token*.json", "*token*.txt", "oauth_token", "oauth*.json", "*.kdbx", "secrets.*", "*secret*.json",
-    "*secret*.yaml", "*secret*.yml", "*secret*.toml", "*secret*.txt", "kaggle.json", ".htpasswd",
-    ".ssh/", ".aws/", ".gnupg/", ".kaggle/", ".docker/", ".config/gcloud/", ".streamlit/secrets.toml",
+    "*_token.json", "*-token.json", "auth_token*", "access_token*", "refresh_token*", "oauth_token*",
+    "api_token*", "id_token*", "token.txt", "*_token.txt", "*-token.txt", "oauth*.json", "*.kdbx",
+    "secrets.*", "*secret*.json", "*secret*.yaml", "*secret*.yml", "*secret*.toml", "*secret*.txt",
+    "kaggle.json", ".htpasswd", ".ssh/", ".aws/", ".gnupg/", ".kaggle/", ".docker/", ".config/gcloud/",
+    ".streamlit/secrets.toml",
 ]
 ENV_CACHE = [
     ".git/", ".venv/", "venv/", ".conda/", "conda-env/", "__pycache__/", "*.pyc", "*.pyo",
@@ -192,7 +195,8 @@ def scan_content(data: bytes) -> tuple[str | None, bool]:
     """(secret kind or None, suspicious) for text-like content."""
     if b"\x00" in data[:8192]:
         return None, False
-    text = data.decode("utf-8", errors="ignore")
+    sample = data if len(data) <= 4_000_000 else (data[:2_000_000] + b"\n" + data[-2_000_000:])
+    text = sample.decode("utf-8", errors="ignore")
     for name, rx in SECRET_CONTENT:
         if rx.search(text):
             return name, True
@@ -236,18 +240,32 @@ def provenance(root: Path, mode: str) -> dict:
     return p
 
 
-def _committed_files(root: Path) -> list[tuple[str, bytes, int]]:
-    """(path, content, mode) for every blob at HEAD (submodules skipped)."""
+def _committed_files(root: Path, repo_excl: list[str], repo_incl: list[str],
+                     max_file: float, max_file_mb: float, excluded: list[dict]) -> list[tuple[str, bytes, int]]:
+    """(path, content, mode) for kept blobs at HEAD, filtering exclusions & size BEFORE reading content."""
     out = []
-    raw = subprocess.run(["git", "-C", str(root), "archive", "--format=tar", "HEAD"],
-                         capture_output=True)
-    if raw.returncode != 0:
-        raise SystemExit(f"rcx: git archive failed: {raw.stderr.decode(errors='ignore').strip()}")
-    with tarfile.open(fileobj=io.BytesIO(raw.stdout)) as tf:
-        for m in tf.getmembers():
-            if m.isfile():
+    proc = subprocess.Popen(["git", "-C", str(root), "archive", "--format=tar", "HEAD"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout and proc.stderr
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+            for m in tf:
+                if not m.isfile():
+                    continue
+                reason = classify(m.name, repo_excl, repo_incl)
+                if reason:
+                    excluded.append({"path": m.name, "reason": reason})
+                    continue
+                if m.size > max_file:
+                    excluded.append({"path": m.name, "reason": f"size>{max_file_mb}MB"})
+                    continue
                 f = tf.extractfile(m)
                 out.append((m.name, f.read() if f else b"", 0o755 if m.mode & 0o111 else 0o644))
+    finally:
+        err = proc.stderr.read().decode(errors="ignore").strip()
+        rc = proc.wait()
+    if rc != 0:
+        raise SystemExit(f"rcx: git archive failed: {err}")
     return out
 
 
@@ -310,7 +328,8 @@ def build(path: str | Path, *, mode: str = "committed", includes: list[str] | No
 
     candidates: list[tuple[str, bytes, int, str]] = []
     if mode == "committed":
-        for rel, data, fmode in _committed_files(root):
+        for rel, data, fmode in _committed_files(root, repo_excl, repo_incl, max_file, scfg["max_file_mb"],
+                                                 snap.excluded):
             candidates.append((rel, data, fmode, "head"))
     else:
         root_real = root.resolve()
@@ -320,8 +339,15 @@ def build(path: str | Path, *, mode: str = "committed", includes: list[str] | No
                 if fp.is_symlink() or (fp.exists() and fp.resolve() != fp.absolute()):
                     snap.excluded.append({"path": rel, "reason": "symlink/outside-repo"})
                 continue
+            reason = classify(rel, repo_excl, repo_incl)
+            if reason:
+                snap.excluded.append({"path": rel, "reason": reason})
+                continue
+            if fp.stat().st_size > max_file:
+                snap.excluded.append({"path": rel, "reason": f"size>{scfg['max_file_mb']}MB"})
+                continue
             candidates.append((rel, fp.read_bytes(), 0o755 if os.access(fp, os.X_OK) else 0o644, "worktree"))
-    seen = {c[0] for c in candidates}
+    seen = {c[0] for c in candidates} | {e["path"] for e in snap.excluded}
     for inc in includes or []:
         for rel in _expand_include(root, inc):
             if rel in seen:
@@ -330,31 +356,30 @@ def build(path: str | Path, *, mode: str = "committed", includes: list[str] | No
             if not _inside(root.resolve(), fp):
                 snap.excluded.append({"path": rel, "reason": "symlink/outside-repo"})
                 continue
+            reason = classify(rel, repo_excl, repo_incl)
+            if reason:
+                snap.excluded.append({"path": rel, "reason": reason})
+                continue
+            if fp.stat().st_size > max_file:
+                snap.excluded.append({"path": rel, "reason": f"size>{scfg['max_file_mb']}MB"})
+                continue
             candidates.append((rel, fp.read_bytes(), 0o755 if os.access(fp, os.X_OK) else 0o644, "include"))
             seen.add(rel)
 
     kept: list[tuple[str, bytes, int]] = []
     for rel, data, fmode, source in sorted(candidates, key=lambda c: c[0]):
-        reason = classify(rel, repo_excl, repo_incl)
-        if reason:
-            snap.excluded.append({"path": rel, "reason": reason})
+        secret, suspicious = scan_content(data)
+        if secret:
+            snap.blocked.append({"path": rel, "reason": secret})
             continue
-        if len(data) > max_file:
-            snap.excluded.append({"path": rel, "reason": f"size>{scfg['max_file_mb']}MB"})
-            continue
-        if len(data) <= 2_000_000:
-            secret, suspicious = scan_content(data)
-            if secret:
-                snap.blocked.append({"path": rel, "reason": secret})
-                continue
-            if suspicious:
-                snap.warnings.append(f"{rel}: looks like it may hard-code a credential (not blocked)")
+        if suspicious:
+            snap.warnings.append(f"{rel}: looks like it may hard-code a credential (not blocked)")
         sha = hashlib.sha256(data).hexdigest()
         snap.files.append({"path": rel, "size": len(data), "sha256": sha, "mode": fmode, "source": source})
         kept.append((rel, data, fmode))
 
     # Dependency manifest for the remote side.
-    req = _requirements(root, kept)
+    req = _requirements(root, kept, mode=mode, dirty=bool(snap.provenance.get("dirty")))
     if req is not None:
         name, content = req
         kept.append((name, content, 0o644))
@@ -381,37 +406,49 @@ def build(path: str | Path, *, mode: str = "committed", includes: list[str] | No
     return snap
 
 
-def _requirements(root: Path, kept: list[tuple[str, bytes, int]]) -> tuple[str, bytes] | None:
+def _requirements(root: Path, kept: list[tuple[str, bytes, int]], *, mode: str = "committed",
+                  dirty: bool = False) -> tuple[str, bytes] | None:
     """Produce rcx-requirements.txt from the repo's dependency manifests."""
-    names = {k[0] for k in kept}
-    if "uv.lock" in names and "pyproject.toml" in names:
-        res = subprocess.run(["uv", "export", "--frozen", "--no-hashes", "--no-dev",
-                              "--no-emit-project", "--no-header"],
-                             cwd=root, capture_output=True, text=True, timeout=120)
-        if res.returncode == 0 and res.stdout.strip():
+    by_name = {k[0]: k[1] for k in kept}
+    if "uv.lock" in by_name and "pyproject.toml" in by_name:
+        res = None
+        try:
+            if mode == "committed" and dirty:
+                # Export from the committed manifests, never from uncommitted local edits on disk.
+                with tempfile.TemporaryDirectory(prefix="rcx-uv-") as td:
+                    tdp = Path(td)
+                    (tdp / "pyproject.toml").write_bytes(by_name["pyproject.toml"])
+                    (tdp / "uv.lock").write_bytes(by_name["uv.lock"])
+                    res = subprocess.run(["uv", "export", "--frozen", "--no-hashes", "--no-dev",
+                                          "--no-emit-project", "--no-header"],
+                                         cwd=tdp, capture_output=True, text=True, timeout=120)
+            else:
+                res = subprocess.run(["uv", "export", "--frozen", "--no-hashes", "--no-dev",
+                                      "--no-emit-project", "--no-header"],
+                                     cwd=root, capture_output=True, text=True, timeout=120)
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            res = None
+        if res is not None and res.returncode == 0 and res.stdout.strip():
             # The lock pins every transitive dependency. Record what the repo itself declares, so
             # the VM (env-mode colab) can keep compatible preinstalled versions instead of
             # reinstalling Colab's whole stack (see runner.colab_requirements).
             try:
-                deps = tomllib.loads(dict((k[0], k[1]) for k in kept)["pyproject.toml"].decode()) \
-                    .get("project", {}).get("dependencies", [])
+                deps = tomllib.loads(by_name["pyproject.toml"].decode()).get("project", {}).get("dependencies", [])
             except (tomllib.TOMLDecodeError, UnicodeDecodeError):
                 deps = []
             head = "# generated by rcx from uv.lock\n" + "".join(f"# rcx-declared: {d}\n" for d in deps)
             return "rcx-requirements.txt", (head + res.stdout).encode()
-    if "pyproject.toml" in names:
-        data = dict((k[0], k[1]) for k in kept)["pyproject.toml"]
+    if "pyproject.toml" in by_name:
         try:
-            deps = tomllib.loads(data.decode()).get("project", {}).get("dependencies", [])
-        except tomllib.TOMLDecodeError:
+            deps = tomllib.loads(by_name["pyproject.toml"].decode()).get("project", {}).get("dependencies", [])
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError):
             deps = []
         if deps:
             return "rcx-requirements.txt", ("# generated by rcx from pyproject.toml\n"
                                             + "\n".join(deps) + "\n").encode()
     for cand in ("requirements.txt", "requirements/base.txt"):
-        if cand in names:
-            data = dict((k[0], k[1]) for k in kept)[cand]
-            return "rcx-requirements.txt", (f"# copied by rcx from {cand}\n").encode() + data
+        if cand in by_name:
+            return "rcx-requirements.txt", (f"# copied by rcx from {cand}\n").encode() + by_name[cand]
     return None
 
 

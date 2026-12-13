@@ -7,6 +7,7 @@ from explicit flags first, then from a cheap static scan of the repository
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -54,6 +55,27 @@ class Decision:
     scan: dict = field(default_factory=dict)
 
 
+_SKIP_SCAN_DIRS = frozenset({
+    "venv", "node_modules", "__pycache__", "site-packages", "build", "dist",
+    "data", "datasets", "outputs", "checkpoints", "runs", "weights",
+    "wandb", "mlruns", "lightning_logs", "htmlcov",
+})
+
+
+def _notebook_code(text: str) -> str:
+    """Extract only code cells from a .ipynb file (never markdown prose or outputs)."""
+    try:
+        nb = json.loads(text)
+    except ValueError:
+        return ""
+    cells = []
+    for c in nb.get("cells") or []:
+        if c.get("cell_type") == "code":
+            src = c.get("source") or ""
+            cells.append("".join(src) if isinstance(src, list) else str(src))
+    return "\n".join(cells)
+
+
 def scan_repo(repo: str | None, command: str, limit: int = 3000) -> dict:
     """Static scan: which CUDA-only / MLX / framework imports exist?"""
     found = {"cuda_only": set(), "cuda_hints": 0, "mlx": False, "jax": False, "tensorflow": False,
@@ -61,23 +83,28 @@ def scan_repo(repo: str | None, command: str, limit: int = 3000) -> dict:
     if not repo:
         return {k: (sorted(v) if isinstance(v, set) else v) for k, v in found.items()}
     root = Path(repo)
-    texts = []
+    manifest_texts: list[str] = []
+    code_texts: list[str] = []
     # Declared dependencies only: lockfiles list transitive, all-platform deps (torch pulls in
     # triton on Linux), which would make every PyTorch project look CUDA-only.
     for name in ("pyproject.toml", "requirements.txt", "environment.yml", "setup.py"):
         p = root / name
         if p.exists() and p.stat().st_size < 5_000_000:
-            texts.append(p.read_text(errors="ignore"))
+            raw = p.read_text(errors="ignore")
+            # Strip full-line comments so "# don't install triton" never triggers CUDA-only.
+            cleaned = "\n".join(ln for ln in raw.splitlines() if not ln.lstrip().startswith("#"))
+            manifest_texts.append(cleaned)
     n = 0
     for dp, dns, fns in os.walk(root):
-        dns[:] = [d for d in dns if not d.startswith(".") and d not in ("venv", "node_modules", "__pycache__",
-                                                                          "site-packages", "build", "dist")]
+        dns[:] = [d for d in dns if not d.startswith(".") and d not in _SKIP_SCAN_DIRS
+                  and not d.endswith(".egg-info")]
         for fn in fns:
             if fn.endswith((".py", ".ipynb")):
                 p = Path(dp) / fn
                 try:
                     if p.stat().st_size < 1_000_000:
-                        texts.append(p.read_text(errors="ignore"))
+                        raw = p.read_text(errors="ignore")
+                        code_texts.append(_notebook_code(raw) if fn.endswith(".ipynb") else raw)
                 except OSError:
                     continue
                 n += 1
@@ -85,16 +112,27 @@ def scan_repo(repo: str | None, command: str, limit: int = 3000) -> dict:
                     break
         if n >= limit:
             break
-    texts.append(command)
-    blob = "\n".join(texts)
+    manifest_blob = "\n".join(manifest_texts)
+    code_blob = "\n".join(code_texts)
+    cmd_blob = command or ""
     for lib in CUDA_ONLY:
-        if re.search(rf"(^|[\s\"'=<>~!,\[])(import\s+{lib}|from\s+{lib}|{lib.replace('_', '[-_]')}\b)", blob, re.M):
+        pkg = lib.replace("_", "[-_]")
+        # In Python source: match real imports only (never comments, docstrings, or variable names like `apex_score`).
+        if re.search(rf"^\s*(?:import|from)\s+{re.escape(lib)}(?:\b|\.)", code_blob, re.M):
             found["cuda_only"].add(lib)
-    found["cuda_hints"] = len(CUDA_HINTS.findall(blob))
-    found["mlx"] = bool(re.search(r"^\s*(import|from)\s+mlx\b", blob, re.M))
-    found["jax"] = bool(re.search(r"^\s*(import|from)\s+jax\b", blob, re.M))
-    found["tensorflow"] = bool(re.search(r"^\s*(import|from)\s+tensorflow\b", blob, re.M))
-    found["torch"] = bool(re.search(r"^\s*(import|from)\s+torch\b", blob, re.M))
+            continue
+        # In dependency manifests: match declared package names.
+        if re.search(rf"(?:^|[\s\"'\[,=<>~!]){pkg}(?=\s*(?:[=<>!~\[\];\"',\s]|$))", manifest_blob, re.M | re.I):
+            found["cuda_only"].add(lib)
+            continue
+        # In the explicit command line: match CLI invocation or `import <lib>`.
+        if re.search(rf"(?:^|[\s;&|])(?:{pkg}\b|(?:import|from)\s+{re.escape(lib)}\b)", cmd_blob):
+            found["cuda_only"].add(lib)
+    found["cuda_hints"] = len(CUDA_HINTS.findall(code_blob))
+    found["mlx"] = bool(re.search(r"^\s*(import|from)\s+mlx\b", code_blob, re.M))
+    found["jax"] = bool(re.search(r"^\s*(import|from)\s+jax\b", code_blob, re.M))
+    found["tensorflow"] = bool(re.search(r"^\s*(import|from)\s+tensorflow\b", code_blob, re.M))
+    found["torch"] = bool(re.search(r"^\s*(import|from)\s+torch\b", code_blob, re.M))
     return {k: (sorted(v) if isinstance(v, set) else v) for k, v in found.items()}
 
 
@@ -158,6 +196,7 @@ def route(w: Workload) -> Decision:
             return d
         fits_local = vram is not None and vram <= float(rcfg["local_usable_gpu_gb"])
         short = hours <= float(rcfg["local_max_hours"])
+        cpu_ok = hours <= float(rcfg.get("cpu_ok_hours", 0.25))
         if not needs_cuda and short and (fits_local or vram is None) and w.kind not in ("train", "finetune",
                                                                                          "sweep", "hpo"):
             d.target = "mps" if scan["torch"] else "cpu"
@@ -168,6 +207,11 @@ def route(w: Workload) -> Decision:
             d.target = "mps" if scan["torch"] else "cpu"
             d.accelerator = d.target.upper()
             d.reasons.append("fits in local unified memory and is short")
+            return d
+        if not needs_cuda and not scan["torch"] and not scan["jax"] and not scan["tensorflow"] \
+                and vram is None and cpu_ok:
+            d.target, d.accelerator = "cpu", "CPU"
+            d.reasons.append(f"short CPU-only workload ({hours:g} h <= cpu_ok_hours={rcfg.get('cpu_ok_hours', 0.25)} h)")
             return d
 
     # 3. cloud: choose accelerator
@@ -192,7 +236,7 @@ def route(w: Workload) -> Decision:
                              "QLoRA/LoRA, or shard. (Largest: G4 96 GB, H100 80 GB nominal)")
         fitting.sort(key=lambda a: budget.rate_for(a).cu_per_hour)
         d.accelerator = fitting[0]
-        d.alternatives = fitting[1:4]
+        d.alternatives = fitting[1:]
         d.reasons.append(f"cheapest accelerator with >= {need:.0f} GB "
                          f"({'TPU: JAX/TF workload' if prefer_tpu else 'GPU'}): {d.accelerator}"
                          + (" [VRAM unknown: assumed ~12 GB; pass --params-b/--vram-gb]" if vram is None else ""))
