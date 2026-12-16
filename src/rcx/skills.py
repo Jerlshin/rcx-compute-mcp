@@ -44,16 +44,18 @@ def refresh_official() -> bool:
 LOCAL_POLICY = """
 > **Local policy on this machine (research-compute).** The `colab` on PATH is the official CLI behind a
 > guard. It differs from the text below in these ways:
-> - Accounts are separate keychain profiles chosen with `RCX_ACCOUNT=primary|secondary` (default
->   primary). Use `secondary` only when the user explicitly asks; never to get around a limit.
+> - Accounts are separate keychain profiles chosen with `RCX_ACCOUNT=<alias>` (default: configured
+>   default/primary; run `rcx accounts list`). Use non-primary accounts only when explicitly requested
+>   for independent work; never switch accounts to work around a limit or HTTP 503.
 > - `--auth=adc`, `-c`, `colab stop --all` and `colab pay` are **disabled**. Ignore the ADC advice
 >   below. If a profile is not signed in, ask the user to run `rcx auth login <account>` in their own
 >   terminal.
 > - `colab new`, `colab run` and runtime-creating `colab ssh` go through the budget checks (approved
 >   automatically when `[approval] mode = "auto"`, or via grant/dialog when `mode = "ask"`; exit code
 >   77 means not approved).
-> - For experiments, prefer the `research-compute` skill (`rcx run/sweep`). It handles snapshots,
->   checkpoints, Drive sync, artifact retrieval and runtime release.
+> - For experiments, prefer the `research-compute` skill (`rcx plan` / `rcx run` / `rcx sweep`). It
+>   handles snapshots, scheduling, priority queues, checkpoints, Drive sync, failure classification,
+>   artifact retrieval, and verified runtime release.
 
 """
 

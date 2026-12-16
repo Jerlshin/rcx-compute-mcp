@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import plistlib
@@ -21,7 +20,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from rcx import accounts, colabcli, config, jobs, ledger, paths, util
+from rcx import accounts, colabcli, config, jobs, ledger, paths, queue_mgr, util
 
 LABEL = "com.user.research-compute.reaper"
 PLIST = paths.REAL_HOME / "Library" / "LaunchAgents" / f"{LABEL}.plist"
@@ -69,24 +68,41 @@ def _last_activity(local: dict, created: float | None) -> float:
 
 def reap(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
     paths.ensure_dirs()
-    lock = open(paths.STATE / "reaper.lock", "a")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return ["another reaper is running"]
+    with util.try_file_lock(paths.STATE / "reaper.lock") as got_lock:
+        if not got_lock:
+            return ["another reaper is running"]
+        return _reap_locked(dry_run=dry_run, quiet=quiet)
+
+
+def _reap_locked(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
     actions: list[str] = []
     seen_file = paths.STATE / "reaper.json"
     seen = util.read_json(seen_file, {"orphans": {}}) or {"orphans": {}}
     idle_limit = float(config.budget()["idle_stop_minutes"]) * 60
 
-    # 1. job engines that died
-    for job in ledger.list_jobs(states=jobs.ACTIVE, limit=200):
+    # 0. Reclaim expired reservations and dead queue claims.
+    if not dry_run:
+        expired_res = queue_mgr.reclaim_stale_reservations(terminal_states=jobs.TERMINAL)
+        if expired_res:
+            actions.append(f"reclaimed {expired_res} stale reservation(s)")
+        requeued = queue_mgr.reclaim_dead_claims(_pid_alive)
+        for qid in requeued:
+            actions.append(f"requeued {qid} (claimer process died)")
+
+    # 1. Job engines that died (never bypass queue for 'queued' jobs; dispatch handles those).
+    non_queued_active = tuple(s for s in jobs.ACTIVE if s != "queued")
+    for job in ledger.list_jobs(states=non_queued_active, limit=200):
         if job["target"] == "colab" and not _pid_alive(job.get("pid")):
             actions.append(f"restart engine for {job['id']} (was {job['state']})")
             if not dry_run:
                 jobs.spawn_engine(job["id"])
 
-    for name in config.accounts():
+    # 2. Check every configured account (including disabled ones that still have open ledger runtimes
+    #    so disabling an account can never orphan an active VM).
+    for name, acct in config.accounts(include_disabled=True).items():
+        open_rt = {r["session"]: r for r in ledger.open_runtimes(name)}
+        if not acct.enabled and not open_rt:
+            continue
         if not accounts.has_token(name):
             continue
         try:
@@ -100,7 +116,6 @@ def reap(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
             actions.append(f"{name}: cannot query Colab ({msg[:180]})")
             continue
         local = _local_sessions(name)
-        open_rt = {r["session"]: r for r in ledger.open_runtimes(name)}
         # A runtime rcx created stays ours even if the CLI dropped its local name record
         # (e.g. `colab stop` removed it but the server call failed): match by server endpoint.
         open_by_ep = {r["endpoint"]: r for r in open_rt.values() if r["endpoint"]}
@@ -131,6 +146,7 @@ def reap(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
                     rel = colabcli.release_verified(name, stop_target, a.endpoint)
                     if rel["verified"]:
                         ledger.runtime_stopped(name, sname)
+                        queue_mgr.release_reservation(job["id"], state="released")
                     else:
                         actions.append(f"{name}: release of {sname} NOT verified ({rel.get('detail')})")
                 continue
@@ -146,6 +162,8 @@ def reap(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
                     rel = colabcli.release_verified(name, stop_target, a.endpoint)
                     if rel["verified"]:
                         ledger.runtime_stopped(name, sname)
+                        if rt and rt["job_id"]:
+                            queue_mgr.release_reservation(rt["job_id"], state="released")
                     ledger.event("reaper", f"stopped idle runtime {sname} (verified={rel['verified']})",
                                  account=name)
                     util.notify("rcx: idle runtime stopped", f"{name}/{sname} idle {util.dur(idle_for)}")
@@ -154,6 +172,15 @@ def reap(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
                 actions.append(f"{name}: ledger closes {sname} (no longer on the server)")
                 if not dry_run:
                     ledger.runtime_stopped(name, sname)
+                    if rt["job_id"]:
+                        queue_mgr.release_reservation(rt["job_id"], state="released")
+
+    # 3. Dispatch eligible queued jobs now that stale runtimes/reservations have been cleaned up.
+    if not dry_run:
+        dispatched = jobs.dispatch_queue(max_dispatches=8)
+        for dj in dispatched:
+            actions.append(f"dispatched queued job {dj}")
+
     util.write_json(seen_file, seen)
     # Keep Google Colab CLI's unbounded DEBUG log from growing forever.
     if not dry_run:

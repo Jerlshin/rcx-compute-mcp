@@ -146,7 +146,8 @@ class Runner:
 
     # ------------------------------------------------------------ status ----
     def log(self, msg: str) -> None:
-        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+        safe = _redact(msg)
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {safe}"
         with open(self.log_path, "a") as f:
             f.write(line + "\n")
         print(line, flush=True)
@@ -269,14 +270,37 @@ class Runner:
             return None
 
     def _api_token(self) -> str | None:
+        tp = self.base / "drive_token.json"
         for attempt in range(3):
             try:
-                t = json.loads((self.base / "drive_token.json").read_text())
-                return t.get("access_token") if float(t.get("expiry", 0)) - _now() > 60 else None
+                if tp.exists():
+                    try:
+                        os.chmod(tp, 0o600)
+                    except OSError:
+                        pass
+                t = json.loads(tp.read_text())
+                tok = t.get("access_token")
+                return tok if tok and float(t.get("expiry", 0)) - _now() > 60 else None
             except (OSError, ValueError):
                 if attempt < 2:
                     time.sleep(0.3)
         return None
+
+    def _scrub_api_token(self) -> None:
+        """Wipe the short-lived bearer token value after final Drive sync while keeping schema auditability."""
+        tp = self.base / "drive_token.json"
+        if not tp.exists():
+            return
+        try:
+            tmp = tp.with_name(".drive_token.scrub")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, json.dumps({"access_token": "", "expiry": 0}).encode())
+            finally:
+                os.close(fd)
+            os.replace(tmp, tp)
+        except OSError:
+            pass
 
     def _api(self, method: str, url: str, *, params: dict | None = None, body: dict | None = None,
              data: bytes | None = None, headers: dict | None = None, timeout: float = 300):
@@ -316,6 +340,12 @@ class Runner:
         raise last_err or RuntimeError("Drive API request failed")
 
     def _api_folder(self, rel_dir: str) -> str:
+        if not rel_dir:
+            fid = self.api_ids.get("") or (self.drive_api() or {}).get("folder_id")
+            if fid:
+                self.api_ids[""] = fid
+                return fid
+            raise RuntimeError("Drive API root folder_id is not configured")
         if rel_dir in self.api_ids:
             return self.api_ids[rel_dir]
         parent_rel, _, name = rel_dir.rpartition("/")
@@ -382,6 +412,7 @@ class Runner:
                 return out, local_sha
             raise RuntimeError(f"Drive API unexpected status {st} for {rel}")
         chunk, off, hashed_to = 64 * 1024 * 1024, 0, 0
+        chunk_errors, max_chunk_errors = 0, 8
         hasher = hashlib.sha256()
         with open(path, "rb") as f:
             while True:
@@ -397,8 +428,12 @@ class Runner:
                 rng = f"bytes {off}-{end}/{size}" if data else f"bytes */{size}"
                 try:
                     st, h, raw = self._api("PUT", session, data=data, headers={"Content-Range": rng}, timeout=900)
-                except RuntimeError:
-                    # Query the resumable session for the server's confirmed offset before giving up.
+                except RuntimeError as e:
+                    chunk_errors += 1
+                    if chunk_errors >= max_chunk_errors:
+                        raise RuntimeError(f"{rel}: resumable upload failed after {chunk_errors} chunk retries: {e}") from None
+                    # Query the resumable session for the server's confirmed offset before retrying.
+                    time.sleep(min(2 ** min(chunk_errors, 4), 16))
                     qst, qh, qraw = self._api("PUT", session, data=b"",
                                               headers={"Content-Range": f"bytes */{size}"}, timeout=120)
                     if qst in (200, 201):
@@ -874,6 +909,15 @@ class Runner:
                 self.event("downloaded resume checkpoints directly from Google Drive API")
             if not rsrc.exists():
                 raise RuntimeError(f"resume source {rsrc} not found on Drive")
+            manifest_files: dict[str, dict] = {}
+            mf = rsrc / "_rcx" / "files.json"
+            if mf.is_file():
+                try:
+                    raw_mf = json.loads(mf.read_text())
+                    if isinstance(raw_mf, dict):
+                        manifest_files = raw_mf
+                except ValueError:
+                    manifest_files = {}
             restored = 0
             single = len(self.job["runs"]) == 1
             for r in self.job["runs"]:
@@ -884,6 +928,16 @@ class Runner:
                         raise RuntimeError(f"resume requested but {src} holds no checkpoint files; refusing to "
                                            "silently restart run " + r["id"] + " from scratch")
                     continue
+                for f in files:
+                    rel_key = f.relative_to(rsrc).as_posix()
+                    expected = manifest_files.get(rel_key)
+                    if isinstance(expected, dict) and expected.get("sha256"):
+                        got_sha = _sha256(f)
+                        if got_sha != expected["sha256"]:
+                            raise RuntimeError(
+                                f"corrupted resume checkpoint {rel_key}: sha256 mismatch "
+                                f"(expected {expected['sha256'][:12]}, got {got_sha[:12]})"
+                            )
                 dst = self.run_root / r["id"] / "checkpoints"
                 dst.mkdir(parents=True, exist_ok=True)
                 subprocess.run(["cp", "-a", f"{src}/.", str(dst)], check=True)
@@ -1107,6 +1161,7 @@ class Runner:
                 final_status_bytes = json.dumps(self.status, indent=1, default=str).encode()
             if self.drive_api():
                 self.api_sync(final=True, extra_meta={"status.json": final_status_bytes})
+                self._scrub_api_token()
             elif self.drive_ready():
                 try:
                     meta = self.drive_dir / "_rcx"
@@ -1120,6 +1175,21 @@ class Runner:
             tmp.write_bytes(final_status_bytes)
             os.replace(tmp, self.status_path)
         return 0 if final == "succeeded" else 1
+
+
+_REDACT_PATTERNS = (
+    (re.compile(r"\bya29\.[A-Za-z0-9._-]{15,}"), "[REDACTED_ACCESS_TOKEN]"),
+    (re.compile(r"\b1//0[A-Za-z0-9._-]{15,}"), "[REDACTED_REFRESH_TOKEN]"),
+    (re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{12,}"), r"\1[REDACTED]"),
+    (re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{8,}"), "[REDACTED_CLIENT_SECRET]"),
+)
+
+
+def _redact(text: str) -> str:
+    out = str(text)
+    for rx, repl in _REDACT_PATTERNS:
+        out = rx.sub(repl, out)
+    return out
 
 
 def _safe_int(val: str, default: int = 0) -> int:

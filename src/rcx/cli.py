@@ -1,4 +1,4 @@
-"""rcx - unified compute CLI for research repositories (local Apple Silicon + Google Colab)."""
+"""rcx - unified multi-account compute CLI for research repositories (local Apple Silicon + cloud)."""
 
 from __future__ import annotations
 
@@ -15,13 +15,15 @@ from rcx import __version__, paths, util
 
 EPILOG = """examples:
   rcx doctor                                  health check of the whole setup
+  rcx accounts list | rcx accounts status     configured accounts, health, balances, eligibility
+  rcx capacity                                unified fleet + local Apple Silicon capacity view
   rcx auth status                             accounts, identities, provider-reported balances
   rcx plan -- python train.py --epochs 3      where would this run and what would it cost?
   rcx run --kind test -- pytest -q            stays local (never spends compute units)
   rcx run --gpu L4 --max-hours 2 -- python train.py
   rcx sweep --grid lr=1e-4,3e-4 --seeds 1,2,3 -- python train.py --lr {lr} --seed {seed}
-  rcx status | rcx logs JOB | rcx wait JOB | rcx stop JOB | rcx resume JOB
-  rcx approve --gpus T4,L4 --max-jobs 5 --max-cu 30 --max-hours 3   (pre-approved batch)
+  rcx queue | rcx jobs | rcx status | rcx logs JOB | rcx wait JOB | rcx stop JOB | rcx resume JOB
+  rcx config validate | rcx config migrate    validate or migrate schema v1 -> v2
 docs: ~/.research-compute/docs/README.md"""
 
 
@@ -37,7 +39,17 @@ def _job_args(p: argparse.ArgumentParser, sweep: bool = False) -> None:
     g.add_argument("--capacity-wait", type=float, default=None, metavar="MIN",
                    help="retry transient Colab allocation failures for up to MIN minutes "
                         "(default [capacity] wait_minutes; 0 = one pass over the allowed accelerators)")
-    g.add_argument("--account", default=None, help="primary (default) | secondary - never chosen automatically")
+    g.add_argument("--account", default=None,
+                   help="account alias (default: configured default/primary); non-primary requires explicit selection")
+    g.add_argument("--accounts", default=None,
+                   help="explicit comma-separated account pool for authorized multi-account planning/sweeps")
+    g.add_argument("--schedule-mode", default=None,
+                   choices=["explicit", "primary_preference", "lowest_cost", "earliest_available",
+                            "load_aware", "authorized_multi_account"],
+                   help="scheduling policy mode (default from config [scheduling] mode)")
+    g.add_argument("--priority", type=int, default=50, help="queue priority 0..100 (higher runs sooner; default 50)")
+    g.add_argument("--queue", dest="enqueue", action="store_true",
+                   help="enqueue job in the persistent priority queue and dispatch up to concurrency limits")
     g.add_argument("--max-hours", type=float, default=None, help="wall-clock ceiling enforced on the VM")
     g.add_argument("--budget-cu", type=float, default=None, help="per-job compute-unit ceiling")
     g.add_argument("--high-mem", action="store_true")
@@ -78,7 +90,6 @@ def _job_args(p: argparse.ArgumentParser, sweep: bool = False) -> None:
         d.add_argument("--grid", action="append", default=[], help="name=v1,v2 ; use {name} in the command")
         d.add_argument("--seeds", default="", help="comma-separated seeds; use {seed}")
         d.add_argument("--parallel", type=int, default=1, help="split runs across N runtimes (default: 1, reuse)")
-        d.add_argument("--accounts", default=None, help="explicit list for a parallel batch, e.g. primary,secondary")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--wait", action="store_true", help="block until the job finishes")
     p.add_argument("--detach", action="store_true", help="(local) do not stream output")
@@ -99,6 +110,7 @@ def _spec_from(args, runs: list[dict]):
     for r in runs:
         r.setdefault("env", {}).update(env)
     hf = args.hf_cache
+    auth_accts = [a.strip() for a in args.accounts.split(",") if a.strip()] if getattr(args, "accounts", None) else []
     return jobs.JobSpec(
         runs=runs, repo=str(root) if root else None, kind=args.kind, target=args.target,
         accelerator=args.accelerator, account=args.account, max_hours=args.max_hours, budget_cu=args.budget_cu,
@@ -106,10 +118,13 @@ def _spec_from(args, runs: list[dict]):
         keep_frameworks=args.keep_frameworks, setup=args.setup, datasets=args.data, experiment=args.experiment,
         keep_runtime=args.keep_runtime, fetch_checkpoints=args.fetch_checkpoints, max_fetch_mb=args.max_fetch_mb,
         require_drive=args.require_drive, use_drive=args.use_drive, secret_env=args.secret_env,
-        fallback_accelerators=[a.upper() for a in args.fallback_gpu], capacity_wait_minutes=args.capacity_wait, stage_hf_cache=hf in ("stage", "both"),
-        persist_hf_cache=hf in ("persist", "both"), params_b=args.params_b, method=args.method,
-        precision=args.precision, vram_gb=args.vram_gb, ram_gb=args.ram_gb, needs_cuda=args.needs_cuda,
-        stop_on_failure=not args.continue_on_failure)
+        fallback_accelerators=[a.upper() for a in args.fallback_gpu], capacity_wait_minutes=args.capacity_wait,
+        stage_hf_cache=hf in ("stage", "both"), persist_hf_cache=hf in ("persist", "both"),
+        params_b=args.params_b, method=args.method, precision=args.precision, vram_gb=args.vram_gb,
+        ram_gb=args.ram_gb, needs_cuda=args.needs_cuda, stop_on_failure=not args.continue_on_failure,
+        schedule_mode=getattr(args, "schedule_mode", None), authorized_accounts=auth_accts,
+        priority=int(getattr(args, "priority", 50)), queue_if_busy=bool(getattr(args, "enqueue", False)),
+    )
 
 
 def _command(args) -> str:
@@ -135,26 +150,40 @@ def _json(args, data) -> bool:
 # ------------------------------------------------------------- commands ----
 
 def cmd_run(args) -> int:
-    from rcx import jobs, router
-
+    from rcx import jobs, ledger, router
 
     spec = _spec_from(args, [{"id": "r0", "command": _command(args)}])
     d = router.route(jobs._workload(spec))
     if d.target != "colab":
         print(f"rcx: route -> local {d.target.upper()}: " + "; ".join(d.reasons))
         if args.dry_run:
-            _json(args, {"route": asdict(d), "jobs": [], "dry_run": True})
+            _json(args, {"route": asdict(d), "jobs": [], "dry_run": True,
+                         "selected_account": None, "selected_accelerator": d.accelerator})
             return 0
         rc = jobs.run_local(spec, d, detach=args.detach)
-        _json(args, {"route": asdict(d), "local_exit_code": rc})
+        _json(args, {"route": asdict(d), "local_exit_code": rc,
+                     "selected_account": None, "selected_accelerator": d.accelerator})
         return rc
-    ids = jobs.submit([spec], dry_run=args.dry_run, wait=args.wait)
-    _json(args, {"route": asdict(d), "jobs": ids or [], "dry_run": bool(args.dry_run)})
+    ids = jobs.submit([spec], dry_run=args.dry_run, wait=args.wait, enqueue_only=bool(args.enqueue))
+    j = ledger.get_job(ids[0]) if ids else None
+    res = (j.get("result") or {}) if j else {}
+    _json(args, {
+        "route": asdict(d),
+        "jobs": ids or [],
+        "job_id": ids[0] if ids else None,
+        "selected_account": j["account"] if j else None,
+        "selected_accelerator": j["accelerator"] if j else d.accelerator,
+        "state": j["state"] if j else None,
+        "scheduling": res.get("scheduling"),
+        "estimated_resources": {"max_hours": j["max_hours"], "budget_cu": j["budget_cu"],
+                                "vram_est_gb": d.vram_est_gb} if j else None,
+        "dry_run": bool(args.dry_run),
+    })
     return 0
 
 
 def cmd_sweep(args) -> int:
-    from rcx import jobs, router
+    from rcx import config, jobs, ledger, router
 
     seeds = [int(s) for s in args.seeds.split(",") if s.strip()] if args.seeds else None
     runs = jobs.sweep_runs(_command(args), args.grid, seeds)
@@ -169,16 +198,29 @@ def cmd_sweep(args) -> int:
         _json(args, {"route": asdict(d), "runs": len(runs), "local_exit_code": rc})
         return rc
     n = max(1, min(args.parallel, len(runs)))
-    accts = [a.strip() for a in args.accounts.split(",")] if args.accounts else [spec.account]
+    if args.accounts:
+        accts = [a.strip() for a in args.accounts.split(",") if a.strip()]
+        for a in accts:
+            config.account(a, require_enabled=True)
+    else:
+        accts = [spec.account]
     specs = []
     for i in range(n):
         chunk = runs[i::n]
         s = _spec_from(args, chunk)
         s.account = accts[i % len(accts)]
+        s.authorized_accounts = []
         s.experiment = args.experiment
         specs.append(s)
-    ids = jobs.submit(specs, dry_run=args.dry_run, wait=args.wait)
-    _json(args, {"runs": len(runs), "jobs": ids or [], "dry_run": bool(args.dry_run)})
+    ids = jobs.submit(specs, dry_run=args.dry_run, wait=args.wait, enqueue_only=bool(args.enqueue))
+    job_rows = [ledger.get_job(jid) for jid in (ids or [])]
+    _json(args, {
+        "runs": len(runs),
+        "jobs": ids or [],
+        "assignments": [{"job_id": j["id"], "account": j["account"], "accelerator": j["accelerator"],
+                         "state": j["state"]} for j in job_rows if j],
+        "dry_run": bool(args.dry_run),
+    })
     return 0
 
 
@@ -189,6 +231,211 @@ def cmd_plan(args) -> int:
     p = jobs.plan(spec)
     if not _json(args, p):
         print(jobs.format_plan(p))
+        sched = p.get("scheduling") or {}
+        if sched.get("rationale"):
+            print("scheduling:")
+            for ln in sched["rationale"][-3:]:
+                print(f"  - {ln}")
+    return 0
+
+
+def cmd_accounts(args) -> int:
+    from rcx import config, inventory, registry, util
+
+    act = args.action
+    if act == "list":
+        accts = list(config.accounts(include_disabled=not args.enabled_only).values())
+        vr = registry.validate()
+        if _json(args, {"accounts": [asdict(a) for a in accts], "validation": vr.to_dict()}):
+            return 0 if vr.ok else 1
+        rows = [[a.name, a.role, "yes" if a.enabled else "NO", a.provider, a.email or "(unset)",
+                 a.priority, a.max_concurrent or config.budget()["max_concurrent_per_account"],
+                 ",".join(a.tags) or "-"] for a in accts]
+        print(util.table(rows, ["account", "role", "enabled", "provider", "email", "prio", "max-conc", "tags"]))
+        if not vr.ok:
+            print("\nVALIDATION ERRORS:\n  - " + "\n  - ".join(vr.errors))
+            return 1
+        return 0
+    if act == "validate":
+        vr = registry.validate()
+        if _json(args, vr.to_dict()):
+            return 0 if vr.ok else 1
+        print(f"registry valid: {'yes' if vr.ok else 'NO'} ({vr.enabled_count}/{vr.total_count} enabled; "
+              f"primary={vr.primary_account})")
+        for e in vr.errors:
+            print(f"  ERROR: {e}")
+        for w in vr.warnings:
+            print(f"  WARN:  {w}")
+        return 0 if vr.ok else 1
+    if act in ("status", "show"):
+        names = [args.account] if args.account else None
+        items = inventory.probe_all(live=args.live, account_names=names, include_disabled=not args.enabled_only)
+        data = [x.to_dict() for x in items]
+        if _json(args, data[0] if (act == "show" and data) else data):
+            return 0
+        rows = []
+        for x in items:
+            bal = "-" if x.balance_cu is None else f"{x.balance_cu:.1f}"
+            rate = "-" if x.burn_rate_cu_hr is None else f"{x.burn_rate_cu_hr:.2f}"
+            slots = f"{int(x.active_assignments or 0)}+{x.reserved_slots}/{x.constraints.get('max_concurrent', '?')}"
+            rows.append([x.account, x.role, "yes" if x.enabled else "NO", x.health,
+                         "yes" if x.auth_verified else "NO", bal, rate, slots,
+                         ",".join(x.effective_accelerators[:5]) or "-", (x.last_sync_error or x.auth_detail)[:48]])
+        print(util.table(rows, ["account", "role", "en", "health", "auth", "CU", "CU/h", "slots", "eligible", "detail"]))
+        return 0
+    if act == "add":
+        if not args.account or not args.email:
+            raise SystemExit("rcx: accounts add ALIAS --email EMAIL")
+        res = registry.add_account(
+            args.account, email=args.email, role=args.role, enabled=not args.disabled,
+            provider=args.provider, plan=args.plan, drive_root=args.drive_root,
+            local_drive_mount=args.local_drive_mount or "", priority=args.priority,
+            max_concurrent=args.max_concurrent, reserve_cu=args.reserve_cu,
+            max_job_cu=args.max_job_cu, max_job_hours=args.max_job_hours,
+            monthly_cu_cap=args.monthly_cu_cap,
+            allowed_accelerators=args.allow_gpu or (), denied_accelerators=args.deny_gpu or (),
+            tags=args.tag or (), notes=args.note or "",
+        )
+        if not _json(args, res):
+            print(f"added account '{args.account}' ({args.role}, enabled={not args.disabled}); "
+                  f"next: rcx auth login {args.account}")
+        return 0
+    if act == "enable":
+        if not args.account:
+            raise SystemExit("rcx: accounts enable ALIAS")
+        res = registry.set_enabled(args.account, True)
+        if not _json(args, res):
+            print(f"enabled account '{args.account}'")
+        return 0
+    if act == "disable":
+        if not args.account:
+            raise SystemExit("rcx: accounts disable ALIAS")
+        res = registry.set_enabled(args.account, False)
+        if not _json(args, res):
+            print(f"disabled account '{args.account}'")
+        return 0
+    if act == "remove":
+        if not args.account:
+            raise SystemExit("rcx: accounts remove ALIAS")
+        res = registry.remove_account(args.account, force=args.force)
+        if not _json(args, res):
+            print(f"removed account '{args.account}' from config.toml (Keychain credentials and ledger history kept)")
+        return 0
+    raise SystemExit(f"rcx: unknown accounts action {act}")
+
+
+def cmd_capacity(args) -> int:
+    from rcx import inventory, util
+
+    names = [a.strip() for a in args.account.split(",") if a.strip()] if args.account else None
+    summary = inventory.fleet_summary(live=args.live, account_names=names)
+    if args.accelerator:
+        acc_u = args.accelerator.upper()
+        summary["filter_accelerator"] = acc_u
+        summary["matching_accounts"] = [
+            a["account"] for a in summary["accounts"]
+            if a["enabled"] and acc_u in (a.get("effective_accelerators") or [])
+        ]
+    if _json(args, summary):
+        return 0
+    agg = summary["aggregate"]
+    print(f"fleet: {agg['healthy_accounts']}/{agg['enabled_accounts']} healthy enabled accounts "
+          f"({agg['total_accounts']} configured) | active runtimes: {agg['total_active_runtimes']} | "
+          f"reserved slots: {agg['total_reserved_slots']} | free slots: {agg['total_available_slots']}")
+    if agg["total_balance_cu"] is not None:
+        print(f"total balance (observability only, non-transferable): {agg['total_balance_cu']:.2f} CU | "
+              f"burn: {agg['total_burn_rate_cu_hr']:.2f} CU/h")
+    rows = []
+    for a in summary["accounts"]:
+        bal = "-" if a["balance_cu"] is None else f"{a['balance_cu']:.1f}"
+        avail_cu = "-" if a["available_cu_after_reserve"] is None else f"{a['available_cu_after_reserve']:.1f}"
+        rows.append([
+            a["account"], a["role"], a["health"], bal, avail_cu,
+            f"{a['available_slots']}/{a['constraints'].get('max_concurrent', '?')}",
+            ",".join(a["effective_accelerators"]) or "-",
+        ])
+    print(util.table(rows, ["account", "role", "health", "balance CU", "spendable CU", "free slots", "eligible accels"]))
+    loc = summary["local"]
+    print(f"\nlocal: {loc['platform']}/{loc['machine']} ({loc['cpu_count']} CPUs, "
+          f"devices={','.join(loc['devices'])}, usable_gpu={loc['usable_gpu_gb']:g} GB, "
+          f"active_local_jobs={loc['active_local_jobs']})")
+    q = summary["queue"]
+    print(f"queue: {q['queued']} queued, {q['claimed']} claimed")
+    return 0
+
+
+def cmd_queue(args) -> int:
+    from rcx import jobs, queue_mgr, util
+
+    act = args.action or "list"
+    if act == "dispatch":
+        dispatched = jobs.dispatch_queue(account=args.account)
+        if not _json(args, {"dispatched": dispatched}):
+            print(f"dispatched {len(dispatched)} job(s): {', '.join(dispatched) or 'none'}")
+        return 0
+    if act == "cancel":
+        if not args.job:
+            raise SystemExit("rcx: queue cancel JOB")
+        jobs.stop(args.job)
+        _json(args, {"cancelled": args.job})
+        return 0
+    items = queue_mgr.list_queue(account=args.account)
+    if _json(args, {"queue": items, "reservations": queue_mgr.active_reservations(args.account)}):
+        return 0
+    if not items:
+        print("queue is empty")
+        return 0
+    rows = [[q["job_id"], q["state"], q["priority"], q["account"], q["accelerator"], q["attempts"],
+             util.iso(q["created"]), (q.get("reason") or "")[:50]] for q in items]
+    print(util.table(rows, ["job", "state", "prio", "account", "accel", "tries", "queued", "reason"]))
+    return 0
+
+
+def cmd_config(args) -> int:
+    from rcx import registry
+
+    if args.action == "validate":
+        vr = registry.validate()
+        if not _json(args, vr.to_dict()):
+            print(f"config valid: {'yes' if vr.ok else 'NO'} (primary={vr.primary_account}, "
+                  f"{vr.enabled_count}/{vr.total_count} enabled)")
+            for e in vr.errors:
+                print(f"  ERROR: {e}")
+            for w in vr.warnings:
+                print(f"  WARN:  {w}")
+        return 0 if vr.ok else 1
+    if args.action == "migrate":
+        res = registry.migrate_config(dry_run=args.dry_run)
+        if not _json(args, res):
+            if res.get("already_current"):
+                print(f"config.toml is already at schema {res['schema']}; nothing to migrate")
+            else:
+                verb = "would migrate" if args.dry_run else "migrated"
+                print(f"{verb} schema {res['from_schema']} -> {res['to_schema']}:")
+                for ch in res["changes"]:
+                    print(f"  - {ch}")
+                if res.get("backup"):
+                    print(f"backup saved to: {res['backup']}")
+        return 0
+    if args.action == "rollback":
+        res = registry.rollback_config(args.backup)
+        if not _json(args, res):
+            print(f"restored config.toml from {res['restored_from']} (schema {res['schema']})")
+        return 0
+    raise SystemExit(f"rcx: unknown config action {args.action}")
+
+
+def cmd_mcp(args) -> int:
+    from rcx import mcp_server
+
+    if args.action == "serve":
+        return mcp_server.serve()
+    info = mcp_server.server_info()
+    if not _json(args, info):
+        print(f"MCP adapter: {info['name']} v{info['version']} (protocol {info['protocol_version']}, stdio)")
+        print(f"launch: {' '.join(info['launch_command'])}")
+        print(f"tools ({len(info['tools'])}): {', '.join(info['tools'])}")
+        print(f"resources ({len(info['resources'])}): {', '.join(info['resources'])}")
     return 0
 
 
@@ -204,11 +451,12 @@ def cmd_auth(args) -> int:
     rows = accounts.status(live=not args.offline)
     if _json(args, rows):
         return 0
-    print(util.table([[r["account"], r["email"], "yes" if r["signed_in"] else "no", "yes" if r["verified"] else "NO",
+    print(util.table([[r["account"], r["role"], "yes" if r.get("enabled", True) else "NO", r["email"],
+                       "yes" if r["signed_in"] else "no", "yes" if r["verified"] else "NO",
                        "-" if r.get("balance") is None else f"{r['balance']:.2f}",
                        "-" if r.get("rate") is None else f"{r['rate']:.2f}",
                        r.get("assignments", "-"), r.get("detail") or ""] for r in rows],
-                     ["account", "email", "signed-in", "verified", "balance CU", "burn CU/h", "runtimes", "detail"]))
+                     ["account", "role", "en", "email", "signed-in", "verified", "balance CU", "burn CU/h", "runtimes", "detail"]))
     print("(balance / burn rate / runtimes are provider-reported by `colab usage`)")
     return 0
 
@@ -217,23 +465,36 @@ def cmd_usage(args) -> int:
     from rcx import budget, config, ledger, util
 
     rows, data = [], []
-    for name in ([args.account] if args.account else list(config.accounts())):
+    target_accts = [args.account] if args.account else list(config.accounts(include_disabled=True))
+    total_bal = 0.0
+    have_bal = False
+    for name in target_accts:
+        acct = config.account(name)
+        if not acct.enabled and not args.account:
+            rows.append([name, "-", "-", "-", "disabled"])
+            data.append({"account": name, "enabled": False, "role": acct.role})
+            continue
         try:
             u = budget.balance(name, max_age_s=0 if args.live else 600)
+            total_bal += u.balance
+            have_bal = True
             rows.append([name, f"{u.balance:.2f}", f"{u.rate_hourly:.2f}", u.assignments,
                          f"{ledger.estimated_month_cu(name):.2f}"])
-            data.append({"account": name, "balance_cu": u.balance, "burn_cu_per_hour": u.rate_hourly,
+            data.append({"account": name, "role": acct.role, "enabled": acct.enabled,
+                         "balance_cu": u.balance, "burn_cu_per_hour": u.rate_hourly,
                          "active_runtimes": u.assignments, "source": "provider (colab usage)",
                          "month_cu_local_estimate": ledger.estimated_month_cu(name)})
         except Exception as e:
             rows.append([name, "-", "-", "-", f"unavailable: {e}"[:60]])
-            data.append({"account": name, "error": str(e)})
+            data.append({"account": name, "role": acct.role, "enabled": acct.enabled, "error": str(e)})
     if _json(args, data):
         return 0
     print(util.table(rows, ["account", "balance CU [provider]", "burn CU/h [provider]", "runtimes [provider]",
                             "this month CU [local estimate]"]))
+    if have_bal and len(target_accts) > 1:
+        print(f"(observability total across enabled accounts: {total_bal:.2f} CU — balances are independent and non-transferable)")
     if args.history:
-        for name in ([args.account] if args.account else list(config.accounts())):
+        for name in target_accts:
             hist = ledger.usage_history(name, since=time.time() - args.history * 86400)
             print(f"\n{name}: {len(hist)} samples in the last {args.history} day(s)")
             for h in hist[-40:]:
@@ -251,12 +512,13 @@ def cmd_budget(args) -> int:
     rows = []
     for r in budget.summary():
         dep = r["inferred_deposits"]
-        rows.append([r["account"], "-" if r["balance"] is None else f"{r['balance']:.2f}",
-                     util.iso(r["sampled"]), f"{r['month_est']:.2f}",
+        rows.append([r["account"], r["role"], "yes" if r["enabled"] else "NO",
+                     "-" if r["balance"] is None else f"{r['balance']:.2f}",
+                     util.iso(r["sampled"]), f"{r['month_est']:.2f}", f"{r['reserved_cu']:.1f}",
                      r["allocation"] or "unknown", r["renewal_day"] or "unknown",
                      f"{util.iso(dep[-1][0])} (+{dep[-1][1]:.0f})" if dep else "-"])
-    print(util.table(rows, ["account", "last balance [provider]", "sampled", "month CU [estimate]",
-                            "allocation [declared]", "renewal day [declared]", "last deposit [inferred]"]))
+    print(util.table(rows, ["account", "role", "en", "last balance [provider]", "sampled", "month CU [est]",
+                            "reserved CU", "allocation [decl]", "renewal [decl]", "last deposit [inferred]"]))
     print(f"\npolicy: reserve {b['reserve_cu']} CU | per-job <= {b['max_job_cu']} CU, <= {b['max_job_hours']} h | "
           f"<= {b['max_concurrent_per_account']} runtimes/account | idle stop {b['idle_stop_minutes']} min | "
           f"monthly caps {dict(b.get('monthly_cu', {}))}")
@@ -265,36 +527,55 @@ def cmd_budget(args) -> int:
 
 
 def cmd_gpus(args) -> int:
-    from rcx import budget, config, ledger, util
+    from concurrent.futures import ThreadPoolExecutor
 
-    from rcx import colabcli
+    from rcx import budget, colabcli, config, failures, ledger, util
 
-    elig = {name: colabcli.eligibility(name, refresh=True) for name in config.accounts()}
+    accts = list(config.enabled_accounts().keys())
+    elig: dict[str, dict | None] = {}
+    if len(accts) > 1:
+        workers = max(1, min(int(config.resilience().get("probe_max_workers", 4)), len(accts)))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(colabcli.eligibility, name, refresh=True): name for name in accts}
+            for fut, name in futs.items():
+                try:
+                    elig[name] = fut.result(timeout=35)
+                except Exception:
+                    elig[name] = colabcli.eligibility(name, refresh=False)
+    else:
+        for name in accts:
+            elig[name] = colabcli.eligibility(name, refresh=True)
+
     rows, data = [], []
     for acc, info in config.accelerator_catalog().items():
         r = budget.rate_for(acc)
         obs = ledger.observed_gpu(acc)
-        el = {n: colabcli.accelerator_eligible(e, acc) for n, e in elig.items()}
+        el = {n: colabcli.accelerator_eligible(elig.get(n), acc) for n in accts}
+        breakers = {n: failures.breaker_status(n, acc) for n in accts}
         data.append({"accelerator": acc, "kind": info["kind"], "nominal_mem_gb": info["mem_gb"],
                      "observed_gpu": dict(obs) if obs else None, "cu_per_hour": r.cu_per_hour,
-                     "rate_source": r.source, "eligible": el,
+                     "rate_source": r.source, "eligible": el, "breakers": breakers,
                      "last_allocation": {n: (dict(a) if (a := ledger.last_availability(n, acc)) else None)
-                                         for n in config.accounts()}})
+                                         for n in accts}})
         avail = []
-        for name in config.accounts():
+        for name in accts:
             a = ledger.last_availability(name, acc)
+            brk = breakers[name]
+            btag = f"[OPEN {brk['cooldown_remaining_s']:.0f}s]" if brk["state"] == "open" else ""
             if a:
                 st = ledger.availability_streak(name, acc)
                 streak = (f" ({st['count']}x since {util.iso(st['since'])[11:16]})"
                           if st["count"] > 1 and not st["ok"] else "")
-                avail.append(f"{name}:{'ok' if a['ok'] else 'NO'}@{util.iso(a['ts'])[5:]}{streak}")
+                avail.append(f"{name}:{'ok' if a['ok'] else 'NO'}@{util.iso(a['ts'])[5:]}{streak}{btag}")
+            elif btag:
+                avail.append(f"{name}:{btag}")
         el_txt = " ".join(f"{n}:{'yes' if v else ('NO' if v is False else '?')}" for n, v in el.items())
         rows.append([acc, info["kind"], f"{info['mem_gb']:g}" + (f" ({obs['mem_mb']//1024} seen)" if obs else ""),
                      el_txt, f"{r.cu_per_hour:.2f}", r.source[:42], " ".join(avail) or "never tried"])
     if _json(args, data):
         return 0
     print(util.table(rows, ["accel", "kind", "mem GB", "eligible [provider]", "CU/h", "rate source",
-                            "last allocation attempt"]))
+                            "last allocation attempt / breaker"]))
     print("\nAvailability is only known when Google allocates a runtime; nothing here is a promise.")
     return 0
 
@@ -302,7 +583,7 @@ def cmd_gpus(args) -> int:
 def cmd_jobs(args) -> int:
     from rcx import ledger, util
 
-    js = ledger.list_jobs(limit=args.limit)
+    js = ledger.list_jobs(limit=args.limit, account=getattr(args, "account", None))
     if not args.all:
         js = [j for j in js if j["created"] > time.time() - 7 * 86400]
     if _json(args, js):
@@ -314,18 +595,20 @@ def cmd_jobs(args) -> int:
 
 
 def cmd_status(args) -> int:
-    from rcx import jobs, ledger, util
+    from rcx import failures, jobs, ledger, queue_mgr, util
 
     if not args.job:
         active = ledger.list_jobs(states=jobs.ACTIVE)
-        if _json(args, {"active_jobs": active, "open_runtimes": [dict(r) for r in ledger.open_runtimes()]}):
+        rts = [dict(r) for r in ledger.open_runtimes()]
+        q = queue_mgr.list_queue()
+        res_list = queue_mgr.active_reservations()
+        if _json(args, {"active_jobs": active, "open_runtimes": rts, "queue": q, "reservations": res_list}):
             return 0
-        print(f"active jobs: {len(active)}")
+        print(f"active jobs: {len(active)} (queued: {len(q)})")
         for j in active:
             st = util.read_json(paths.RUNS / j["id"] / "status.json", {}) or {}
             print(f"  {j['id']} {j['state']:<12} {j['account']}/{j['accelerator']} ~{j['est_cu'] or 0:.2f} CU"
                   f" remote={st.get('state', '-')} elapsed={util.dur(st.get('elapsed_s'))}")
-        rts = ledger.open_runtimes()
         print(f"open runtimes (ledger): {len(rts)}")
         for r in rts:
             print(f"  {r['account']}/{r['session']} {r['accelerator']} since {util.iso(r['created'])} "
@@ -336,13 +619,46 @@ def cmd_status(args) -> int:
         raise SystemExit(f"rcx: unknown job {args.job}")
     st = util.read_json(paths.RUNS / j["id"] / "status.json", {}) or {}
     out_dir = paths.RUNS / j["id"] / ("outputs" if j["target"] == "colab" else "run")
-    art = (j.get("result") or {}).get("artifacts") or {}
+    res = j.get("result") or {}
+    art = res.get("artifacts") or {}
     skipped_outputs = [s for s in (art.get("skipped") or []) if not str(s[2]).startswith("checkpoint")]
-    if _json(args, {"job": j, "remote_status": st, "outputs_dir": str(out_dir) if out_dir.exists() else None,
-                    "skipped_outputs": skipped_outputs}):
+    brk = failures.breaker_status(j["account"], j["accelerator"]) if j.get("account") else None
+    q_item = queue_mgr.get_queue_item(j["id"])
+    fclass = res.get("failure_classification")
+    payload = {
+        "job_id": j["id"],
+        "state": j["state"],
+        "selected_account": j.get("account"),
+        "selected_accelerator": j.get("accelerator"),
+        "scheduling_rationale": (res.get("scheduling") or {}).get("rationale"),
+        "estimated_resources": {"est_cu": j.get("est_cu"), "budget_cu": j.get("budget_cu"),
+                                "max_hours": j.get("max_hours")},
+        "failure_classification": fclass,
+        "retry_status": res.get("retry_status"),
+        "circuit_breaker": brk,
+        "queue_item": q_item,
+        "artifact_locations": {
+            "local_outputs": str(out_dir) if out_dir.exists() else None,
+            "primary_copy": res.get("primary_copy"),
+            "drive_api_folder": res.get("drive_api_folder"),
+        },
+        "action_hint": (fclass or {}).get("action_hint"),
+        "job": j,
+        "remote_status": st,
+        "outputs_dir": str(out_dir) if out_dir.exists() else None,
+        "skipped_outputs": skipped_outputs,
+    }
+    if _json(args, payload):
         return 0
     print(json.dumps({k: j[k] for k in ("id", "state", "target", "account", "accelerator", "session", "repo",
                                         "snapshot_hash", "est_cu", "budget_cu", "max_hours")}, indent=1, default=str))
+    if fclass:
+        print(f"failure: [{fclass.get('kind')}] {fclass.get('summary')}")
+        if fclass.get("action_hint"):
+            print(f"  hint: {fclass['action_hint']}")
+    if res.get("retry_status"):
+        rs = res["retry_status"]
+        print(f"retry: attempt {rs.get('attempt')}, backoff {rs.get('backoff_s')}s, next {util.iso(rs.get('next_try'))}")
     if out_dir.exists():
         print(f"outputs: {out_dir}")
     if skipped_outputs:
@@ -387,7 +703,7 @@ def cmd_logs(args) -> int:
         else:
             st = util.read_json(jd / "status.json", {}) or {}
             tail_matches = (run_id is None or run_id == st.get("current_run"))
-            if not st and j["state"] in ("approved", "waiting", "provisioning", "uploading", "launching"):
+            if not st and j["state"] in ("queued", "approved", "waiting", "provisioning", "uploading", "launching"):
                 print("==> engine.log")
                 print("\n".join(engine_log.read_text(errors="replace").splitlines()[-args.n:])
                       if engine_log.exists() else "(engine log not available yet)")
@@ -402,7 +718,6 @@ def cmd_logs(args) -> int:
                 if ok and tmp.exists():
                     print("\n".join(tmp.read_text(errors="replace").splitlines()[-args.n:]))
                 else:
-                    # During setup/staging before stdout.log exists, show setup.log / runner.log / engine.log.
                     shown = False
                     for fname in ("setup.log", "runner.log"):
                         ftmp = jd / f"live-{fname}"
@@ -430,27 +745,33 @@ def cmd_wait(args) -> int:
 
     state = jobs.wait_for(args.job, timeout=args.timeout)
     j = ledger.get_job(args.job) or {}
-    art = (j.get("result") or {}).get("artifacts") or {}
+    res = j.get("result") or {}
+    art = res.get("artifacts") or {}
     out_dir = paths.RUNS / j["id"] / ("outputs" if j.get("target") == "colab" else "run") if j.get("id") else None
     _json(args, {
         "job_id": j.get("id", args.job), "state": state, "est_cu": j.get("est_cu"),
+        "selected_account": j.get("account"), "selected_accelerator": j.get("accelerator"),
+        "failure_classification": res.get("failure_classification"),
         "outputs_dir": str(out_dir) if out_dir and out_dir.exists() else None,
-        "skipped": art.get("skipped") or [], "persistence": (j.get("result") or {}).get("persistence"),
+        "skipped": art.get("skipped") or [], "persistence": res.get("persistence"),
     })
     return 0 if state == "succeeded" else (0 if state not in jobs.TERMINAL else 1)
 
 
 def cmd_stop(args) -> int:
-    from rcx import jobs
+    from rcx import jobs, ledger
 
     jobs.stop(args.job, now=args.now)
+    j = ledger.get_job(args.job)
+    _json(args, {"job_id": args.job, "state": j["state"] if j else None, "now": bool(args.now)})
     return 0
 
 
 def cmd_resume(args) -> int:
     from rcx import jobs
 
-    ids = jobs.resume(args.job, max_hours=args.max_hours, accelerator=args.gpu)
+    ids = jobs.resume(args.job, max_hours=args.max_hours, accelerator=args.gpu,
+                      account=getattr(args, "account", None))
     _json(args, {"jobs": ids or []})
     return 0
 
@@ -498,7 +819,7 @@ def cmd_approve(args) -> int:
 
     accts = [a.strip() for a in (args.accounts or config.default_account()).split(",")]
     for a in accts:
-        config.account(a)
+        config.account(a, require_enabled=True)
     g = approval.create_grant(accounts=accts, accelerators=args.gpus.split(","), max_jobs=args.max_jobs,
                               max_cu=args.max_cu, max_hours_per_job=args.max_hours, hours_valid=args.valid_hours,
                               repos=args.repo or None, note=args.note)
@@ -618,6 +939,7 @@ def cmd_drive(args) -> int:
         if args.action == "setup":
             if not args.account or not args.client_json:
                 raise SystemExit("rcx: rcx drive setup ACCOUNT --client-json FILE (each account has its own client)")
+            config.account(args.account)
             r = gdrive.import_client(args.account, args.client_json)
             if not _json(args, r):
                 print(f"rcx: Drive OAuth client for {args.account} (project {r['project_id']}) stored in the keychain"
@@ -625,7 +947,7 @@ def cmd_drive(args) -> int:
                       + f". Delete {r['source']} now.\nNext (one browser consent): rcx drive login {args.account}")
             return 0
         if args.action == "login":
-            names = [args.account] if args.account else list(config.accounts())
+            names = [args.account] if args.account else list(config.enabled_accounts())
             for n in names:
                 r = gdrive.login(n)
                 if not _json(args, r):
@@ -641,11 +963,12 @@ def cmd_drive(args) -> int:
     rows = gdrive.status(live=not args.offline)
     if _json(args, rows):
         return 0
-    print(util.table([[r["account"], r["email"], r["project"] or "NO", "yes" if r["token"] else "no",
+    print(util.table([[r["account"], r.get("role", "-"), "yes" if r.get("enabled", True) else "NO",
+                       r["email"], r["project"] or "NO", "yes" if r["token"] else "no",
                        {True: "yes", False: "NO", None: "-"}[r["verified"]], " ".join(x.rsplit("/", 1)[-1]
                                                                                     for x in r["scopes"]),
                        (r["error"] or "")[:70]] for r in rows],
-                     ["account", "email", "client project", "token", "verified", "scopes", "detail"]))
+                     ["account", "role", "en", "email", "client project", "token", "verified", "scopes", "detail"]))
     return 0
 
 
@@ -664,7 +987,19 @@ def cmd_data(args) -> int:
                 if not _json(args, r):
                     print(json.dumps(r, indent=1, default=str))
                 return 0 if r.get("ok") else 1
-            acct = args.to or next(a for a in config.accounts() if a != config.primary_account())
+            if args.to:
+                acct = config.account(args.to, require_enabled=(args.action == "share")).name
+            else:
+                secondaries = list(config.secondary_accounts(include_disabled=(args.action == "unshare")))
+                if len(secondaries) == 1:
+                    acct = secondaries[0]
+                elif len(secondaries) == 0:
+                    raise SystemExit("rcx: no secondary compute accounts configured; add one with `rcx accounts add`")
+                else:
+                    raise SystemExit(
+                        f"rcx: multiple secondary accounts configured ({', '.join(secondaries)}); "
+                        "specify the target explicitly with `--to ACCOUNT`"
+                    )
             if args.action == "unshare":
                 r = gdrive.unshare(d["name"], d["version"], acct)
                 storage.forget_share(d["name"], d["version"], acct)
@@ -702,7 +1037,8 @@ def cmd_data(args) -> int:
 def cmd_reap(args) -> int:
     from rcx import reaper
 
-    reaper.reap(dry_run=args.dry_run, quiet=args.quiet)
+    actions = reaper.reap(dry_run=args.dry_run, quiet=args.quiet)
+    _json(args, {"dry_run": bool(args.dry_run), "actions": actions})
     return 0
 
 
@@ -753,6 +1089,10 @@ def cmd_skills(args) -> int:
 def cmd_doctor(args) -> int:
     from rcx import doctor
 
+    if getattr(args, "json", False):
+        report = doctor.check(live=args.live)
+        _json(args, report)
+        return 0 if report["ok"] else 1
     return doctor.run(live=args.live)
 
 
@@ -767,6 +1107,53 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("doctor", help="check the whole installation")
     s.add_argument("--live", action="store_true", help="also verify identities/balances online")
     s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("accounts", help="manage configured compute accounts dynamically")
+    s.add_argument("action", choices=["list", "status", "show", "add", "enable", "disable", "remove", "validate"])
+    s.add_argument("account", nargs="?", help="account alias")
+    s.add_argument("--email", default=None)
+    s.add_argument("--role", default="secondary", choices=["primary", "secondary"])
+    s.add_argument("--provider", default="colab")
+    s.add_argument("--plan", default="Google AI Pro")
+    s.add_argument("--drive-root", default=None)
+    s.add_argument("--local-drive-mount", default="")
+    s.add_argument("--priority", type=int, default=None)
+    s.add_argument("--max-concurrent", type=int, default=None)
+    s.add_argument("--reserve-cu", type=float, default=None)
+    s.add_argument("--max-job-cu", type=float, default=None)
+    s.add_argument("--max-job-hours", type=float, default=None)
+    s.add_argument("--monthly-cu-cap", type=float, default=None)
+    s.add_argument("--allow-gpu", action="append", default=[])
+    s.add_argument("--deny-gpu", action="append", default=[])
+    s.add_argument("--tag", action="append", default=[])
+    s.add_argument("--note", default="")
+    s.add_argument("--disabled", action="store_true")
+    s.add_argument("--enabled-only", action="store_true")
+    s.add_argument("--live", action="store_true")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(func=cmd_accounts)
+
+    s = sub.add_parser("capacity", help="unified per-account, aggregated, and local compute capacity")
+    s.add_argument("--live", action="store_true", help="refresh live non-allocating provider probes")
+    s.add_argument("--account", default=None, help="comma-separated account aliases to include")
+    s.add_argument("--accelerator", default=None, help="filter for accounts eligible for this accelerator")
+    s.set_defaults(func=cmd_capacity)
+
+    s = sub.add_parser("queue", help="inspect, dispatch, or cancel jobs in the persistent priority queue")
+    s.add_argument("action", nargs="?", default="list", choices=["list", "dispatch", "cancel"])
+    s.add_argument("job", nargs="?", help="job id (for cancel)")
+    s.add_argument("--account", default=None)
+    s.set_defaults(func=cmd_queue)
+
+    s = sub.add_parser("config", help="validate, migrate (v1 -> v2), or roll back config.toml")
+    s.add_argument("action", choices=["validate", "migrate", "rollback"])
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--backup", default=None, help="backup file path for rollback (default: latest)")
+    s.set_defaults(func=cmd_config)
+
+    s = sub.add_parser("mcp", help="optional stdio MCP server adapter over the shared RCX core")
+    s.add_argument("action", choices=["serve", "info"])
+    s.set_defaults(func=cmd_mcp)
 
     s = sub.add_parser("auth", help="sign in / verify / sign out a Google account")
     s.add_argument("action", choices=["login", "status", "logout"])
@@ -785,7 +1172,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("gpus", help="accelerator catalog, observed rates and availability").set_defaults(func=cmd_gpus)
 
     for name, fn, sweep in (("plan", cmd_plan, False), ("run", cmd_run, False), ("sweep", cmd_sweep, True)):
-        s = sub.add_parser(name, help={"plan": "route + cost estimate, no side effects",
+        s = sub.add_parser(name, help={"plan": "route + schedule + cost estimate, no side effects",
                                        "run": "run a command locally or on Colab",
                                        "sweep": "grid / multi-seed runs (one approval)"}[name])
         _job_args(s, sweep=sweep)
@@ -793,6 +1180,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("jobs", help="list jobs")
     s.add_argument("--all", action="store_true")
+    s.add_argument("--account", default=None)
     s.add_argument("--limit", type=int, default=30)
     s.set_defaults(func=cmd_jobs)
     s = sub.add_parser("status", help="overall or per-job status")
@@ -816,6 +1204,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("job")
     s.add_argument("--max-hours", type=float)
     s.add_argument("--gpu")
+    s.add_argument("--account", default=None, help="optional explicit target account for cross-runtime resume")
     s.set_defaults(func=cmd_resume)
     s = sub.add_parser("pull", help="pull job outputs or checkpoints from Google Drive to local runs/<job>/outputs/")
     s.add_argument("job")
@@ -883,17 +1272,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--classification", default="research", choices=["research", "personal", "open-source",
                                                                      "corporate", "confidential"],
                    help="corporate/confidential data is refused (never uploaded or shared by rcx)")
-    s.add_argument("--to", help="account for share/unshare (default: the secondary)")
+    s.add_argument("--to", help="target secondary account alias for share/unshare")
     s.set_defaults(func=cmd_data)
 
-    s = sub.add_parser("drive", help="Google Drive API access for automatic cross-account dataset sharing")
+    s = sub.add_parser("drive", help="Google Drive API access for primary uploads & cross-account dataset sharing")
     s.add_argument("action", choices=["setup", "login", "logout", "status"])
     s.add_argument("account", nargs="?")
     s.add_argument("--client-json", help="this account's Desktop-app OAuth client JSON (from its own project)")
     s.add_argument("--offline", action="store_true")
     s.set_defaults(func=cmd_drive)
 
-    s = sub.add_parser("reap", help="stop idle runtimes, report orphans, repair monitors")
+    s = sub.add_parser("reap", help="stop idle runtimes, report orphans, repair monitors, dispatch queue")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--quiet", action="store_true")
     s.set_defaults(func=cmd_reap)
@@ -916,11 +1305,16 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-JSON_COMMANDS = ("auth", "usage", "budget", "gpus", "plan", "run", "sweep", "jobs", "status", "wait",
-                 "resume", "pull", "runs", "grants", "repo", "snapshot", "storage", "data", "drive")
+JSON_COMMANDS = (
+    "doctor", "accounts", "capacity", "queue", "config", "mcp",
+    "auth", "usage", "budget", "gpus", "plan", "run", "sweep", "jobs", "status", "wait",
+    "stop", "resume", "pull", "runs", "grants", "repo", "snapshot", "storage", "data", "drive", "reap",
+)
 
 
 def main(argv: list[str] | None = None) -> int:
+    from rcx import config
+
     paths.pin_real_home()
     paths.ensure_dirs()
     if not os.environ.get("RCX_NO_AUDIT"):
@@ -939,13 +1333,19 @@ def main(argv: list[str] | None = None) -> int:
         try:
             with contextlib.redirect_stdout(sys.stderr):
                 rc = int(args.func(args) or 0)
+        except config.ConfigError as e:
+            real.write(json.dumps(util.redact_obj({"error": f"rcx: {e}", "exit_code": 2})) + "\n")
+            raise SystemExit(2) from None
         except SystemExit as e:
-            real.write(json.dumps({"error": str(e.code) if not isinstance(e.code, int) else None,
-                                   "exit_code": e.code if isinstance(e.code, int) else 1}) + "\n")
+            err_msg = util.redact_secrets(str(e.code)) if not isinstance(e.code, int) else None
+            real.write(json.dumps({"error": err_msg, "exit_code": e.code if isinstance(e.code, int) else 1}) + "\n")
             raise
-        real.write(json.dumps(_JSON[-1] if _JSON else {"exit_code": rc}, indent=1, default=str) + "\n")
+        out_obj = util.redact_obj(_JSON[-1] if _JSON else {"exit_code": rc})
+        real.write(json.dumps(out_obj, indent=1, default=str) + "\n")
         return rc
     try:
         return int(args.func(args) or 0)
+    except config.ConfigError as e:
+        raise SystemExit(f"rcx: {e}") from None
     except KeyboardInterrupt:
         return 130

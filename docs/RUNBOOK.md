@@ -1,11 +1,21 @@
 # Runbook
 
-## 1. Sign in (human only)
+## 1. Manage accounts and sign in (human only)
+
+RCX supports any number of accounts (1, 2, 4, 10+) with arbitrary lowercase aliases and exactly one
+enabled `role = "primary"` storage account. Manage accounts without editing code:
 
 ```bash
+rcx accounts list             # configured accounts, roles, priorities, validation status
+rcx accounts add compute_03 --email you.three@example.com --role secondary --priority 30
+rcx accounts disable compute_03
+rcx accounts enable compute_03
+rcx config validate           # verify registry invariants (exactly one enabled primary)
+
 rcx auth login primary        # opens a URL; sign in as <primary-account>, paste the code back
-rcx auth login secondary      # same, as <secondary-account>
+rcx auth login compute_03     # same, for any secondary account alias
 rcx auth status               # verified email per account + provider-reported balance / burn rate / runtimes
+rcx capacity --live           # bounded concurrent fleet inventory + local Apple Silicon + queue
 ```
 - Run this in your own terminal. Login refuses to run without a TTY, so agents cannot start it.
 - Pick the right Google account on the consent page. If the email doesn't match the config, `rcx`
@@ -217,12 +227,16 @@ exists, a secondary `--data` job is refused before approval.
 ## 6. Running and following jobs
 
 ```bash
-rcx plan …                      # always first: route, accelerator, max hours, worst-case CU
+rcx plan …                      # always first: explainable schedule, rationale, worst-case CU
 rcx run --gpu L4 --max-hours 2 --experiment baseline -- python train.py
-rcx jobs                        # recent jobs     rcx status JOB    rcx logs JOB -n 100
+rcx run --account compute_03 --gpu T4 --queue --priority 80 -- python train.py
+rcx queue                       # queued jobs and active atomic reservations
+rcx queue dispatch              # dispatch eligible queued jobs up to concurrency caps
+rcx queue cancel JOB            # cancel a queued job and free pending reservation
+rcx jobs                        # recent jobs     rcx status JOB --json   rcx logs JOB -n 100
 rcx wait JOB --timeout 540      # bounded wait (agents: loop on this)
 rcx stop JOB                    # graceful (SIGTERM → final sync → fetch → release)   --now: immediate
-rcx resume JOB                  # new job from the same snapshot, restores checkpoints from Drive
+rcx resume JOB [--account X]    # new job from same snapshot, restores verified checkpoints from primary Drive
 rcx monitor JOB                 # restart a dead engine (the reaper also does this)
 ```
 
@@ -260,8 +274,12 @@ Run it manually with `rcx reap --dry-run`. Logs go to `state/logs/reaper.*.log`.
 | `not signed in` (exit 4) | `rcx auth login <account>` in a terminal |
 | exit 77 `NOT APPROVED` | dialog denied or timed out; or no GUI and an agent context. Approve, or create a grant. |
 | `budget policy refused` | read the listed violation; lower `--max-hours`, use a cheaper accelerator, wait for runtimes to end |
-| `waiting` | Colab returned a transient allocation error or the account's runtime slots are taken. This job has no runtime. `rcx logs JOB` shows the response. rcx retries every `[capacity] retry_minutes` (10) for up to `wait_minutes` (180), or `--capacity-wait MIN`. `--gpu auto` jobs try the other GPUs that fit and move GPUs with repeated recent failures to the end of the order. `rcx stop JOB` cancels. |
-| `unavailable` | The allowed accelerators could not be allocated. `rcx logs JOB` shows the last allocation attempts. Use `--gpu auto --vram-gb N` or `--fallback-gpu` when the same workload can run on multiple GPUs. |
+| `waiting` | Colab returned a retryable failure (`transient_capacity`, `ambiguous_provider`, `rate_limited`, `concurrency_limit`, or `network_failure`). `rcx status JOB --json` reports `failure_classification` and `retry_status` (attempt, backoff, next retry, deadline). `rcx stop JOB` cancels within 1 s. |
+| `ambiguous_provider` (HTTP 503 on a new account) | If an account has never succeeded on Colab before, HTTP 503 may mean Colab Terms of Service have not been accepted yet. Open `https://colab.research.google.com/` once in a browser as that account, then retry. RCX bounds ambiguous 503 retries (`[resilience] ambiguous_503_max_retries`) instead of looping for hours. |
+| `account_restricted` / circuit breaker open | Colab returned HTTP 403 or abuse/restriction text, or repeated failures tripped the breaker. Inspect `rcx capacity --json` and `rcx doctor --json`; RCX fails fast and never routes around a Colab restriction onto another account. |
+| `corrupted resume checkpoint … sha256 mismatch` | `runner.py` verified restored checkpoints against `_rcx/files.json` and detected corruption. Inspect the Drive run folder and recover an intact checkpoint before resuming. |
+| `multiple secondary accounts exist … pass --to` | When 2+ secondary accounts are configured, pass `--to <alias>` explicitly on `rcx data share` / `unshare`. |
+| `unavailable` | The allowed accelerators could not be allocated. `rcx status JOB --json` and `rcx logs JOB` show classified failure details and hints. Use `--gpu auto --vram-gb N` or `--fallback-gpu` for same-account alternatives. |
 | `snapshot blocked` | a credential-looking string is in a tracked file; remove it, or exclude the file in `.rcxignore` |
 | `lost` | Colab reclaimed the runtime; `rcx resume JOB` restores from Drive checkpoints |
 | 401/403 from the CLI | `rcx auth status`; then `rcx auth login <account> --force` |

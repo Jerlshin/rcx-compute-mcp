@@ -1,8 +1,13 @@
-"""Configuration: ~/.research-compute/config.toml merged over built-in defaults."""
+"""Configuration: ~/.research-compute/config.toml merged over built-in defaults.
+
+Supports schema v1 (legacy primary/secondary configs) and schema v2 (arbitrary N-account
+registry, scheduling policy, resilience settings, and per-account resource constraints).
+"""
 
 from __future__ import annotations
 
 import copy
+import re
 import tomllib
 from dataclasses import dataclass
 from functools import lru_cache
@@ -10,53 +15,99 @@ from typing import Any
 
 from rcx import paths
 
+SCHEMA_VERSION = 2
+VALID_ALIAS_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+RESERVED_ALIASES = frozenset({"all", "local", "auto", "none", "cpu", "mps", "mlx", "default"})
+VALID_ROLES = frozenset({"primary", "secondary"})
+VALID_SCHEDULING_MODES = frozenset({
+    "explicit",
+    "primary_preference",
+    "lowest_cost",
+    "earliest_available",
+    "load_aware",
+    "authorized_multi_account",
+})
+VALID_FAIRNESS_POLICIES = frozenset({"fifo", "priority", "round_robin", "fair_share"})
+
+
+class ConfigError(ValueError):
+    """Raised when configuration violates an RCX registry or policy invariant."""
+
+
 DEFAULT_TOML = """\
-# research-compute configuration. Edit freely; run `rcx doctor` afterwards.
+# research-compute configuration. Edit freely; run `rcx doctor` or `rcx config validate` afterwards.
 # Values marked "user-declared" are NOT verified by Google: `colab usage` only
 # reports the current compute-unit balance, burn rate and active runtimes.
-schema = 1
+# Supports 1, 2, 3, 4 or any number of accounts with arbitrary lowercase aliases
+# ([accounts.<alias>]). Exactly one enabled account must have role = "primary"
+# to serve as the authoritative Google Drive storage account.
+schema = 2
 
 [defaults]
-account = "primary"            # used when no --account / RCX_ACCOUNT is given
+account = "primary"            # default compute account alias when --account / RCX_ACCOUNT is omitted
 # Colab FAQ: "using multiple accounts to work around access or resource usage
 # restrictions" is disallowed on all managed runtimes. Keep this false unless
-# you have decided the secondary account's use is legitimate for a workload;
-# even when true, rcx never switches accounts because of a provider limit.
+# you have explicitly authorized independent multi-account scheduling; even when
+# true, rcx never switches Colab accounts to bypass a provider limit or 503.
 allow_auto_secondary = false
 
+[scheduling]
+# Scheduling modes:
+#   primary_preference       (default) use the designated primary account unless --account is given
+#   explicit                 require an explicit --account (or defaults.account)
+#   lowest_cost              pick the authorized account with lowest estimated CU cost
+#   earliest_available       prefer authorized accounts with open slots and healthy availability
+#   load_aware               spread independent jobs across authorized accounts by load & fairness
+#   authorized_multi_account explicitly authorized multi-account pool placement
+mode = "primary_preference"
+# Must be true (or --accounts passed explicitly) before non-primary accounts participate in
+# automatic multi-account placement. On Google Colab, cross-account failover on capacity/quota
+# errors and speculative allocation races are ALWAYS prohibited regardless of this setting.
+allow_multi_account = false
+authorized_accounts = []       # optional allowlist of account aliases for multi-account modes ([] = all enabled)
+global_max_concurrent = 0      # global concurrent cloud jobs cap across all accounts (0 = sum of account limits)
+fairness = "round_robin"       # fifo | priority | round_robin | fair_share
+queue_poll_seconds = 10
+
 [accounts.primary]
-email = ""                     # REQUIRED: the Google account that owns research storage
+email = ""                     # REQUIRED: the Google account that owns authoritative research storage
+role = "primary"               # exactly one enabled account must have role = "primary"
+enabled = true
+provider = "colab"
+priority = 10                  # lower number = higher scheduling preference on ties
 antigravity_alias = ""         # optional: the agent wrapper that signs in as this account
-role = "primary"
 plan = "Google AI Pro"
 monthly_allocation_cu = 0      # user-declared; 0 = unknown
 renewal_day = 0                # user-declared day of month units are deposited; 0 = unknown
 drive_root = "ResearchCompute" # folder in this account's My Drive
 local_drive_mount = ""         # Drive for desktop path, e.g. "~/Library/CloudStorage/GoogleDrive-EMAIL/My Drive"
+tags = []                      # optional labels, e.g. ["storage", "default"]
 
-[accounts.secondary]           # optional second account; delete this table if you have one account
+[accounts.secondary]           # optional additional account; delete this table or add [accounts.compute_02], etc.
 email = ""
-antigravity_alias = ""
 role = "secondary"
+enabled = true
+provider = "colab"
+priority = 100
+antigravity_alias = ""
 plan = "Google AI Pro"
 monthly_allocation_cu = 0
 renewal_day = 0
 drive_root = "ResearchCompute-secondary"
-local_drive_mount = ""         # not synced locally; outputs are copied to primary storage
+local_drive_mount = ""         # not synced locally; outputs are archived to primary storage
+tags = []
 
 [budget]
 reserve_cu = 15                # refuse work that would leave less than this balance
 max_job_cu = 40                # per-job ceiling (estimate, enforced live)
 max_job_hours = 6              # wall-clock ceiling; remote watchdog enforces it
 hard_max_job_hours = 11.5      # Colab runtimes have a maximum lifetime (~12 h)
-max_concurrent_per_account = 2 # provider-reported active assignments
+max_concurrent_per_account = 2 # provider-reported active assignments + in-flight reservations
 idle_stop_minutes = 30         # stop idle rcx/wrapper runtimes after this long
 checkpoint_sync_minutes = 10   # VM -> Drive checkpoint/output sync interval
 raw_colab_max_hours = 2        # worst-case budget estimate for raw interactive `colab new/run/ssh`
 
-[budget.monthly_cu]            # optional local caps on estimated monthly use (0 = none)
-primary = 0
-secondary = 0
+[budget.monthly_cu]            # optional local caps on estimated monthly use per account alias (0 = none)
 
 [approval]
 # "auto" (default): nobody is asked. Every run, sweep, resume, raw `colab new`, dataset share and repository
@@ -86,13 +137,26 @@ verify_max_gb = 20             # sha256 verify files up to this size (larger fil
 
 [capacity]
 # Transient Colab allocation failures include HTTP 503 (seen for G4 and L4 for hours at a time).
-# The job retries every retry_minutes for up to wait_minutes
+# The job retries with exponential backoff + jitter up to wait_minutes
 # (no runtime exists while it waits, so waiting costs nothing). `--capacity-wait MIN` overrides per job.
 wait_minutes = 180
 retry_minutes = 10
 # A GPU chosen by rcx (--gpu auto) also falls back to the other accelerators that fit the job's memory,
 # cheapest first, on the same account; GPUs that failed this many times in a row recently are tried last.
 deprioritise_after_failures = 2
+
+[resilience]
+base_backoff_seconds = 60          # initial backoff on transient failure (bounded by retry_minutes)
+max_backoff_seconds = 900          # cap on exponential backoff delay
+jitter_fraction = 0.25             # +/- random jitter fraction on retry sleep
+circuit_breaker_threshold = 3      # consecutive failures before opening per-(account, accelerator) breaker
+circuit_breaker_cooldown_seconds = 1800
+rate_limit_cooldown_seconds = 600  # cooldown after HTTP 429 rate-limit response
+availability_cache_ttl_seconds = 300
+ambiguous_503_max_retries = 3      # cap retries on ambiguous HTTP 503 when account has never succeeded
+probe_max_workers = 4              # bounded parallelism for non-allocating account health probes
+probe_timeout_seconds = 30
+reservation_ttl_seconds = 1800     # stale un-provisioned reservation expiry for crash recovery
 
 [autonomy]
 # Google asks for a browser consent click on every new Colab runtime that mounts Drive. Unattended jobs
@@ -102,8 +166,8 @@ deprioritise_after_failures = 2
 unattended_drive = "relay"     # "relay" (above) or "wait" (require Drive and wait for the consent click)
 drive_consent_wait_minutes = 0 # optional wait for a consent click before falling back to the relay
 # Primary-account runtimes without a mount upload straight to the primary's Drive through the Drive API
-# (needs `rcx drive login primary`): Google-internal bandwidth, the laptop only refreshes a 1-hour access
-# token. Secondary-account runtimes never get primary credentials and use the relay.
+# (needs `rcx drive login <primary>`): Google-internal bandwidth, the laptop only refreshes a 1-hour access
+# token (refresh token and client secret never leave Keychain). Secondary runtimes never get primary tokens.
 drive_api_upload = true
 # Mode "ask" only: when no grant covers an agent's request, false = deny at once (exit 77) and notify you;
 # true = show the approval dialog and let the agent wait for it.
@@ -158,7 +222,20 @@ def _merge(base: dict, over: dict) -> dict:
         if isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _merge(out[k], v)
         else:
-            out[k] = v
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _merge_config(base: dict, user: dict) -> dict:
+    """Merge user config over defaults WITHOUT re-injecting phantom example accounts."""
+    out = _merge(base, user)
+    if "accounts" in user and isinstance(user["accounts"], dict):
+        # User explicitly defined [accounts.*]: never inject phantom primary/secondary tables from defaults.
+        out["accounts"] = copy.deepcopy(user["accounts"])
+    if isinstance(user.get("budget"), dict) and "monthly_cu" in user["budget"]:
+        out["budget"]["monthly_cu"] = copy.deepcopy(user["budget"]["monthly_cu"])
+    elif "accounts" in user:
+        out["budget"]["monthly_cu"] = {}
     return out
 
 
@@ -173,62 +250,216 @@ class Account:
     renewal_day: int
     drive_root: str
     local_drive_mount: str
+    enabled: bool = True
+    provider: str = "colab"
+    priority: int = 100
+    max_concurrent: int | None = None
+    reserve_cu: float | None = None
+    max_job_cu: float | None = None
+    max_job_hours: float | None = None
+    monthly_cu_cap: float | None = None
+    allowed_accelerators: tuple[str, ...] = ()
+    denied_accelerators: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    notes: str = ""
+
+    @property
+    def is_primary(self) -> bool:
+        return self.role == "primary"
+
+    @property
+    def is_secondary(self) -> bool:
+        return self.role == "secondary"
 
 
 @lru_cache(maxsize=1)
 def load() -> dict[str, Any]:
     if paths.CONFIG.exists():
-        user = tomllib.loads(paths.CONFIG.read_text())
-        return _merge(_DEFAULTS, user)
+        user = tomllib.loads(paths.CONFIG.read_text(encoding="utf-8"))
+        return _merge_config(_DEFAULTS, user)
     return copy.deepcopy(_DEFAULTS)
+
+
+def reload() -> dict[str, Any]:
+    """Clear the cached configuration and reload from disk."""
+    load.cache_clear()
+    return load()
+
+
+def raw_user_config() -> dict[str, Any]:
+    """Return the unmerged user config.toml dict (or empty dict if absent)."""
+    if paths.CONFIG.exists():
+        return tomllib.loads(paths.CONFIG.read_text(encoding="utf-8"))
+    return {}
 
 
 def write_default_if_missing() -> bool:
     if paths.CONFIG.exists():
         return False
-    paths.CONFIG.write_text(DEFAULT_TOML)
+    paths.CONFIG.write_text(DEFAULT_TOML, encoding="utf-8")
+    reload()
     return True
 
 
-def accounts() -> dict[str, Account]:
+def _opt_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    return float(val)
+
+
+def _opt_int(val: Any) -> int | None:
+    if val is None or val == "":
+        return None
+    return int(val)
+
+
+def _str_tuple(val: Any, *, upper: bool = False) -> tuple[str, ...]:
+    if not val:
+        return ()
+    if isinstance(val, str):
+        items = [x.strip() for x in val.split(",") if x.strip()]
+    else:
+        items = [str(x).strip() for x in val if str(x).strip()]
+    return tuple(x.upper() if upper else x for x in items)
+
+
+def accounts(*, include_disabled: bool = True) -> dict[str, Account]:
+    """Return configured accounts as Account objects (ordered by config declaration)."""
     cfg = load()
-    out = {}
-    for name, a in cfg.get("accounts", {}).items():
+    raw_accounts = cfg.get("accounts", {})
+    explicit_primaries = {
+        n for n, a in raw_accounts.items()
+        if isinstance(a, dict) and str(a.get("role", "")).strip().lower() == "primary"
+    }
+    monthly_caps = (cfg.get("budget") or {}).get("monthly_cu") or {}
+    out: dict[str, Account] = {}
+    for name, a in raw_accounts.items():
+        if not isinstance(a, dict):
+            continue
+        raw_role = str(a.get("role") or "").strip().lower()
+        if not raw_role:
+            # Backwards compatibility for legacy v1 configs that omitted role on [accounts.primary].
+            raw_role = "primary" if (name == "primary" and not explicit_primaries) else "secondary"
+        default_drive = "ResearchCompute" if raw_role == "primary" else f"ResearchCompute-{name}"
+        default_prio = 10 if raw_role == "primary" else 100
+        enabled = bool(a.get("enabled", True))
+        if not include_disabled and not enabled:
+            continue
+        mcap = _opt_float(a.get("monthly_cu_cap"))
+        if mcap is None and name in monthly_caps and monthly_caps[name]:
+            mcap = float(monthly_caps[name])
         out[name] = Account(
             name=name,
-            email=str(a.get("email", "")).lower(),
-            role=a.get("role", name),
-            alias=a.get("antigravity_alias", ""),
-            plan=a.get("plan", ""),
+            email=str(a.get("email", "")).strip().lower(),
+            role=raw_role,
+            alias=str(a.get("antigravity_alias", a.get("alias", "")) or ""),
+            plan=str(a.get("plan", "") or ""),
             monthly_allocation_cu=float(a.get("monthly_allocation_cu", 0) or 0),
             renewal_day=int(a.get("renewal_day", 0) or 0),
-            drive_root=a.get("drive_root", "ResearchCompute"),
-            local_drive_mount=a.get("local_drive_mount", ""),
+            drive_root=str(a.get("drive_root", default_drive) or default_drive),
+            local_drive_mount=str(a.get("local_drive_mount", "") or ""),
+            enabled=enabled,
+            provider=str(a.get("provider", "colab") or "colab").strip().lower(),
+            priority=int(a.get("priority", default_prio) if a.get("priority") is not None else default_prio),
+            max_concurrent=_opt_int(a.get("max_concurrent")),
+            reserve_cu=_opt_float(a.get("reserve_cu")),
+            max_job_cu=_opt_float(a.get("max_job_cu")),
+            max_job_hours=_opt_float(a.get("max_job_hours")),
+            monthly_cu_cap=mcap,
+            allowed_accelerators=_str_tuple(a.get("allowed_accelerators"), upper=True),
+            denied_accelerators=_str_tuple(a.get("denied_accelerators"), upper=True),
+            tags=_str_tuple(a.get("tags")),
+            notes=str(a.get("notes", "") or ""),
         )
     return out
 
 
-def account(name: str | None) -> Account:
-    accts = accounts()
-    name = name or default_account()
-    if name not in accts:
-        raise SystemExit(f"rcx: unknown account {name!r}; configured: {', '.join(accts)}")
-    return accts[name]
+def enabled_accounts() -> dict[str, Account]:
+    """Return only enabled configured accounts."""
+    return accounts(include_disabled=False)
 
 
-def default_account() -> str:
-    return load()["defaults"].get("account", "primary")
+def secondary_accounts(*, include_disabled: bool = False) -> dict[str, Account]:
+    """Return configured secondary compute accounts."""
+    return {n: a for n, a in accounts(include_disabled=include_disabled).items() if a.role == "secondary"}
+
+
+def account(name: str | None, *, require_enabled: bool = False) -> Account:
+    accts = accounts(include_disabled=True)
+    resolved = name or default_account()
+    if resolved not in accts:
+        raise SystemExit(f"rcx: unknown account {resolved!r}; configured: {', '.join(accts) or '(none)'}")
+    acct = accts[resolved]
+    if require_enabled and not acct.enabled:
+        raise SystemExit(f"rcx: account {resolved!r} is disabled; enable it with `rcx accounts enable {resolved}`")
+    return acct
 
 
 def primary_account() -> str:
-    for a in accounts().values():
-        if a.role == "primary":
-            return a.name
-    return default_account()
+    """Return the single enabled account with role = 'primary' (never inferred from account name alone)."""
+    accts = accounts(include_disabled=True)
+    primaries = [a for a in accts.values() if a.role == "primary"]
+    if not primaries:
+        raise ConfigError(
+            "no account with role = 'primary' is configured; exactly one enabled primary storage account is required"
+        )
+    if len(primaries) > 1:
+        names = ", ".join(a.name for a in primaries)
+        raise ConfigError(
+            f"multiple accounts declare role = 'primary' ({names}); exactly one primary storage account is allowed"
+        )
+    if not primaries[0].enabled:
+        raise ConfigError(
+            f"primary storage account {primaries[0].name!r} is disabled; the designated primary account must be enabled"
+        )
+    return primaries[0].name
+
+
+def default_account() -> str:
+    cfg = load()
+    accts = accounts(include_disabled=True)
+    configured = (cfg.get("defaults") or {}).get("account")
+    if configured and configured in accts:
+        return str(configured)
+    # If user renamed the primary account and left [defaults].account unset, use the primary account.
+    try:
+        return primary_account()
+    except ConfigError:
+        if configured:
+            return str(configured)
+        return next(iter(accts), "primary")
 
 
 def budget() -> dict[str, Any]:
     return load()["budget"]
+
+
+def effective_budget(account_name: str) -> dict[str, Any]:
+    """Budget policy for a specific account, merging global [budget] with per-account overrides."""
+    b = dict(budget())
+    acct = account(account_name)
+    if acct.reserve_cu is not None:
+        b["reserve_cu"] = acct.reserve_cu
+    if acct.max_job_cu is not None:
+        b["max_job_cu"] = acct.max_job_cu
+    if acct.max_job_hours is not None:
+        b["max_job_hours"] = min(acct.max_job_hours, float(b["hard_max_job_hours"]))
+    if acct.max_concurrent is not None:
+        b["max_concurrent_per_account"] = acct.max_concurrent
+    monthly_caps = dict(b.get("monthly_cu") or {})
+    if acct.monthly_cu_cap is not None:
+        monthly_caps[account_name] = acct.monthly_cu_cap
+    b["monthly_cu"] = monthly_caps
+    b["account_monthly_cap"] = float(monthly_caps.get(account_name, 0) or 0)
+    return b
+
+
+def scheduling() -> dict[str, Any]:
+    return dict(load().get("scheduling") or {})
+
+
+def resilience() -> dict[str, Any]:
+    return dict(load().get("resilience") or {})
 
 
 def accelerator_catalog() -> dict[str, dict[str, Any]]:

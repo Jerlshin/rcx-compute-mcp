@@ -31,20 +31,39 @@ from pathlib import Path
 
 from rcx import config, paths, util
 
-SUBDIRS = ("datasets", "registry", "models", "hf-cache/hub", "runs", "exports", "archives", "exchange/secondary")
+SUBDIRS = ("datasets", "registry", "models", "hf-cache/hub", "runs", "checkpoints", "exports", "archives", "exchange/secondary")
 README = """# ResearchCompute (managed by research-compute / rcx)
 
-Authoritative persistent storage for experiments run from the laptop's repositories.
+Authoritative persistent storage for experiments run from the laptop's repositories
+across any number of configured compute accounts.
 
 - datasets/<name>/<hash12>/  immutable dataset versions (content-hashed; see registry/datasets.json)
 - runs/<repo>/<experiment>/<job_id>/  outputs, checkpoints, logs, metrics (+ _rcx/ provenance)
+- checkpoints/  promoted or shared cross-run checkpoints
 - models/, hf-cache/hub/  model weights and cached Hugging Face downloads
 - exports/<project>/  final deliverables (exported/merged models, ONNX, reports) copied from runs/
 - archives/  cold storage
-- exchange/secondary/  folders shared read-only with the secondary account (least privilege)
+- exchange/secondary/  optional folders shared read-only with secondary compute accounts (least privilege)
 
 Do not rename folders by hand; rcx records paths in its ledger.
 """
+
+
+def _registry_lock():
+    """Lock dataset registry mutations on local APFS (avoiding flock caveats on DriveFS mounts)."""
+    return util.file_lock(paths.STATE / "dataset-registry.lock")
+
+
+def atomic_copy_file(src: Path, dst: Path) -> None:
+    """Copy a file atomically via a same-directory temp file + os.replace."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.rcx-part")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def slug(text: str) -> str:
@@ -141,37 +160,38 @@ def dataset_add(src: str, name: str, *, note: str = "", move: bool = False, clas
     util.eprint(f"rcx: hashing {srcp} ...")
     man = manifest or _tree_manifest(srcp)
     version = man["hash"][:12]
-    reg = _registry(root)
-    entry = reg["datasets"].setdefault(name, {"versions": {}})
-    for other, e in reg["datasets"].items():
-        for v, info in e["versions"].items():
-            if info["hash"] == man["hash"]:
-                util.eprint(f"rcx: identical content already registered as {other}@{v}; not copying again")
-                if other != name:
-                    entry["versions"][v] = dict(info, alias_of=f"{other}@{v}")
-                    util.write_json(root / "registry" / "datasets.json", reg, mode=0o644)
-                return {"name": name, "version": v, "dedup": True, **info}
-    dst = root / "datasets" / name / version
-    if dst.exists():
-        shutil.rmtree(dst)
-    util.eprint(f"rcx: copying {man['bytes']/1e6:.1f} MB into Drive ({dst}); Drive for desktop uploads it "
-                "in the background")
-    # Copy exactly the files that were hashed (never a symlinked directory's contents or other extras).
-    dst.mkdir(parents=True)
-    base = srcp if srcp.is_dir() else srcp.parent
-    for f in man["files"]:
-        out = dst / f["path"]
-        out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(base / f["path"], out)
-        if out.stat().st_size != f["size"]:
-            raise SystemExit(f"rcx: {base / f['path']} changed while it was being registered; try again")
-    (dst / "manifest.json").write_text(json.dumps({"name": name, "version": version, **man}, indent=1))
-    info = {"hash": man["hash"], "bytes": man["bytes"], "files": len(man["files"]), "created": time.time(),
-            "source": str(srcp), "path": f"datasets/{name}/{version}", "note": note,
-            "classification": classification}
-    entry["versions"][version] = info
-    entry["latest"] = version
-    util.write_json(root / "registry" / "datasets.json", reg, mode=0o644)
+    with _registry_lock():
+        reg = _registry(root)
+        entry = reg["datasets"].setdefault(name, {"versions": {}})
+        for other, e in reg["datasets"].items():
+            for v, info in e["versions"].items():
+                if info["hash"] == man["hash"]:
+                    util.eprint(f"rcx: identical content already registered as {other}@{v}; not copying again")
+                    if other != name:
+                        entry["versions"][v] = dict(info, alias_of=f"{other}@{v}")
+                        util.write_json(root / "registry" / "datasets.json", reg, mode=0o644)
+                    return {"name": name, "version": v, "dedup": True, **info}
+        dst = root / "datasets" / name / version
+        if dst.exists():
+            shutil.rmtree(dst)
+        util.eprint(f"rcx: copying {man['bytes']/1e6:.1f} MB into Drive ({dst}); Drive for desktop uploads it "
+                    "in the background")
+        # Copy exactly the files that were hashed (never a symlinked directory's contents or other extras).
+        dst.mkdir(parents=True)
+        base = srcp if srcp.is_dir() else srcp.parent
+        for f in man["files"]:
+            out = dst / f["path"]
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(base / f["path"], out)
+            if out.stat().st_size != f["size"]:
+                raise SystemExit(f"rcx: {base / f['path']} changed while it was being registered; try again")
+        util.write_json(dst / "manifest.json", {"name": name, "version": version, **man}, mode=0o644)
+        info = {"hash": man["hash"], "bytes": man["bytes"], "files": len(man["files"]), "created": time.time(),
+                "source": str(srcp), "path": f"datasets/{name}/{version}", "note": note,
+                "classification": classification}
+        entry["versions"][version] = info
+        entry["latest"] = version
+        util.write_json(root / "registry" / "datasets.json", reg, mode=0o644)
     if move:
         util.eprint("rcx: --move was given but rcx never deletes your source data; remove it yourself once "
                     "Drive shows the upload as complete.")
@@ -223,18 +243,20 @@ def dataset_resolve(ref: str) -> dict:
 
 def record_share(name: str, version: str, account: str, rec: dict) -> None:
     root = local_root(config.primary_account())
-    reg = _registry(root)
-    info = reg["datasets"][name]["versions"][version]
-    keep = {k: rec.get(k) for k in ("email", "folder_id", "permission_id", "role", "shortcut_id", "ok")}
-    info.setdefault("shared_with", {})[account] = keep | {"ts": time.time()}
-    util.write_json(root / "registry" / "datasets.json", reg, mode=0o644)
+    with _registry_lock():
+        reg = _registry(root)
+        info = reg["datasets"][name]["versions"][version]
+        keep = {k: rec.get(k) for k in ("email", "folder_id", "permission_id", "role", "shortcut_id", "ok")}
+        info.setdefault("shared_with", {})[account] = keep | {"ts": time.time()}
+        util.write_json(root / "registry" / "datasets.json", reg, mode=0o644)
 
 
 def forget_share(name: str, version: str, account: str) -> None:
     root = local_root(config.primary_account())
-    reg = _registry(root)
-    reg["datasets"][name]["versions"][version].get("shared_with", {}).pop(account, None)
-    util.write_json(root / "registry" / "datasets.json", reg, mode=0o644)
+    with _registry_lock():
+        reg = _registry(root)
+        reg["datasets"][name]["versions"][version].get("shared_with", {}).pop(account, None)
+        util.write_json(root / "registry" / "datasets.json", reg, mode=0o644)
 
 
 def cloud_copy_state(ref: str) -> dict:
@@ -280,27 +302,17 @@ def cloud_copy_state(ref: str) -> dict:
 
 def dataset_for_job(ref: str, account: str) -> dict:
     """Resolve 'name' or 'name@version' to the runtime path for a job on `account`."""
-    name, _, version = ref.partition("@")
-    name = slug(name)
+    d = dataset_resolve(ref)
+    name, version, info = d["name"], d["version"], d["info"]
     primary = config.primary_account()
-    root = local_root(primary)
-    reg = _registry(root) if root else {"datasets": {}}
-    e = reg["datasets"].get(name)
-    if not e:
-        raise SystemExit(f"rcx: dataset '{name}' is not registered (rcx data add PATH --name {name})")
-    version = version or e.get("latest")
-    info = e["versions"].get(version)
-    if not info:
-        raise SystemExit(f"rcx: dataset {name} has no version {version}")
     rel = info.get("path") or f"datasets/{name}/{version}"
     if account == primary:
         drive_path = f"{vm_root(primary)}/{rel}"
     else:
-        # Least privilege: the secondary account only sees folders the primary explicitly shared with it
-        # and that it added to its own My Drive as a shortcut named <primary drive_root>-shared.
+        # Least privilege: secondary accounts only see dataset versions the primary explicitly shared
+        # and linked via a shortcut under My Drive/<primary drive_root>-shared.
         drive_path = f"{paths.VM_DRIVE}/MyDrive/{config.account(primary).drive_root}-shared/{rel}"
-    man = util.read_json(root / rel / "manifest.json", default=None) if root else None
-    files = (man or {}).get("files")
+    files = d.get("files")
     out = {"name": name, "version": version, "drive_path": drive_path, "verify": True}
     if files is not None and len(files) <= 20000:
         out["files"] = files       # the runner verifies against this, not only against Drive's manifest.json

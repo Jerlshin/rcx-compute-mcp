@@ -14,12 +14,16 @@ user's Keychain.
 | credential | stored | used by | never |
 |---|---|---|---|
 | Colab CLI OAuth token, per account | login Keychain, `research-compute/colab/<account>/google-colab-cli` | the official CLI, run by rcx on the laptop | written to a file, printed, sent to a runtime |
-| Drive API OAuth client (Personal mode), per account | login Keychain, `research-compute/drive/<account>` / `oauth_client` | `gdrive.py` on the laptop | shared between accounts (import refuses a client already used by the other account) |
-| Drive API token, per account | login Keychain, `research-compute/drive/<account>` / `oauth_token` | `gdrive.py` on the laptop | written to a job file or sent to any runtime (a test scans job files and the fake VM for it) |
+| Drive API OAuth client (Personal mode), per account | login Keychain, `research-compute/drive/<account>` / `oauth_client` | `gdrive.py` on the laptop | shared between accounts (import refuses a client already used by any other account) |
+| Drive API refresh token, per account | login Keychain, `research-compute/drive/<account>` / `oauth_token` | `gdrive.py` on the laptop | written to a job file, printed, or sent to any runtime |
+| Drive API short-lived access token (~1 h), **primary account only** | minted in memory by `gdrive.py` on the laptop; written to `drive_token.json` (`0600`) on a **primary** runtime only when `[autonomy] drive_api_upload = true` and Drive is not mounted | `remote/runner.py` on primary runtimes (refreshed every 30 min; scrubbed to `{"access_token": "", "expiry": 0}` in `finally:` after final sync) | **never** sent to any secondary runtime (`PermissionError` defense-in-depth in `_push_token()`); opt out completely with `[autonomy] drive_api_upload = false` |
 | Approval HMAC key | login Keychain, `research-compute/approval-key` | signing grants and repository authorisations | exposed in files (grants carry only the signature) |
 
 Downloaded OAuth client JSON files should be deleted after `rcx drive setup` imports them. rcx
-keeps no token files. A legacy shared Colab `token.json` blocks every call until removed.
+keeps no long-lived token files on the laptop. A legacy shared Colab `token.json` blocks every call
+until removed. Secret patterns (`ya29.*`, `1//0*`, `GOCSPX-*`, bearer headers, `hf_*`, API keys)
+are automatically redacted from `rcx.log`, `runner.log`, SQLite ledger events, notifications, JSON
+CLI outputs, and optional MCP server responses.
 
 ## Least privilege
 
@@ -31,9 +35,18 @@ keeps no token files. A legacy shared Colab `token.json` blocks every call until
 - Drive API, secondary: `drive.file` + `drive.metadata.readonly`. It can create its own
   shortcut folder and verify the shared files' metadata. It cannot modify or re-share the
   primary's data.
-- Sharing: `reader` permission for one named account on one dataset version folder, with no
-  notification e-mail. Never `anyone` or `domain`. Only after a human approval that names it. Only
-  for datasets classified `personal`, `research` or `open-source`.
+- Account isolation across arbitrary N accounts: every configured alias has its own Keychain
+  service (`research-compute/colab/<alias>/google-colab-cli`), Drive Keychain item
+  (`research-compute/drive/<alias>`), session state file (`state/profiles/<alias>/sessions.json`),
+  and independent ledger accounting. Disabled accounts are refused by both `rcx` and the guarded
+  `colab` wrapper.
+- Sharing: `reader` permission for one named secondary account on one dataset version folder, with
+  no notification e-mail. Never `anyone` or `domain`. Only after approval naming the share. Only
+  for datasets classified `personal`, `research` or `open-source`. With 2+ secondary accounts,
+  `rcx data share` / `unshare` requires an explicit `--to <account>` target.
+- Configuration integrity: `registry.py` validates account aliases against strict regexes, round-trip
+  parses serialized TOML with `tomllib.loads()` before atomic writes under `state/config.lock`, and
+  writes `0600` backups before every mutation.
 
 ## Data that is never uploaded
 

@@ -1,40 +1,47 @@
 # Architecture
 
 ```
- agents / you ──► rcx (unified CLI) ──► router ──► local (CPU / MPS / MLX, repo's own env)
-                    │                      └────► Colab job:
-                    │   plan → snapshot → budget → approval → engine (detached, caffeinate)
-                    │                                   │
-                    │        official colab CLI (per-account Keychain profile, guarded)
-                    │                                   ▼
-                    │      Colab VM: runner.py (busy kernel cell) ── Drive mount ── primary/secondary Drive
-                    │                                   │
-                    └── ledger.sqlite ◄── status / usage / rates / GPUs ◄── monitor, fetch, release
- colab (guard) ──► same isolation + approval + budget for raw CLI use (colab-operator skill)
- reaper (LaunchAgent, 15 min) ──► idle stop, orphan report, dead-engine restart, ledger repair
+ agents / you ──► rcx CLI / optional MCP ──► scheduler + inventory ──► local (CPU / MPS / MLX, repo's own env)
+                    │                                   └────────────► cloud job (1..N accounts):
+                    │   plan → snapshot → budget/reservation → approval → queue/engine (detached, caffeinate)
+                    │                                                              │
+                    │               provider abstraction (ColabProvider: per-alias Keychain profile, guarded)
+                    │                                                              ▼
+                    │        Colab VM: runner.py (busy kernel cell) ── Drive / API / relay ── primary storage
+                    │                                                              │
+                    └── ledger.sqlite (WAL) ◄── reservations · queue · breakers · health · decisions · jobs
+ colab (guard) ──► same isolation + disabled check + approval + budget for raw CLI use (colab-operator skill)
+ reaper (LaunchAgent, 15 min) ──► idle stop, orphan report, dead-engine restart, stale reservation/claim reclaim
 ```
 
 ## Components (`src/rcx/`)
 
 | module | responsibility |
 |---|---|
-| `cli.py` | unified CLI (`rcx …`) |
-| `paths.py`, `config.py` | layout and settings. Paths are derived from the *real* home directory, so agents that run with a different `$HOME` (e.g. a second-account wrapper) share one install. |
-| `colabcli.py` | the only place that calls the official CLI. It sets the per-account keyring profile, the per-account session file (`--config`) and the real `HOME`, and it parses `usage` / `sessions` / `whoami`. |
-| `rcx_keyring` | keyring backend. It namespaces the CLI's Keychain entry per account and **fails closed** when no valid profile is set. |
-| `accounts.py` | auth manager. Sign-in runs in a TTY only and the identity is verified against the configured email. On a mismatch it signs out that profile only. It also reads the Drive quota. |
-| `guard.py` | the `colab` on PATH. Runtime-creating commands (`new`, `run`, `ssh` without a session) need a verified account, a budget check and an approval. `pay`, `--auth adc`, `-c` and `update --install` are refused. Everything else passes straight through. |
-| `approval.py` | `[approval] mode = "auto"` (default): every request is approved automatically and logged; the budget is the gate. Mode `ask` — approvals (in priority order): (1) a signed, scoped, expiring grant, (2) a macOS dialog, (3) a TTY prompt, which is used only when there is no GUI and the process isn't an agent. Agents never get (2) or (3): outside a grant they are **denied** at once (exit 77) and you are notified (`[autonomy] agent_dialogs` restores the dialog). Creating grants and authorising repos always need your click. Also handles repo authorisation, per repository or per folder tree. |
-| `budget.py` | the provider-reported balance, burn rate and active runtimes (`colab usage`, read fresh for every decision). Local estimates are kept clearly labelled. Rate per accelerator comes from the observed burn-rate delta, falling back to a seed marked *unverified*. Checks: reserve, per-job cap, max hours, concurrency, optional monthly cap. |
-| `router.py` | routing: local vs Colab, cheapest accelerator that fits the VRAM estimate, CUDA-only library detection, MLX. |
-| `snapshot.py` | repo snapshot. Modes: committed (`git archive`), worktree, or explicit includes. Exclusion categories: secret-file, env/cache, data/weights, repo policy (`.rcxignore`, `.rcx.toml`), size. A content scan **blocks** on credentials. Output is a deterministic tar plus a manifest with sha256 and provenance (commit, dirty-diff hash, sanitized remote). |
-| `jobs.py` | job planning, submission and the **engine** (an idempotent phase machine, below). |
-| `remote/runner.py` | supervisor on the VM: heartbeat, STOP flag, max-hours watchdog, periodic Drive sync, dependency install, dataset and HF-cache staging, artifact packaging. |
-| `storage.py` | primary Drive tree, content-hashed dataset registry with dedup and classification, cloud-copy verification, retention/prune (dry-run by default), quota. |
-| `gdrive.py` | Drive API on the laptop only: one Personal-mode OAuth client per account (each in that account's own Google Cloud project), client and token in the Keychain (`research-compute/drive/<account>`), folder discovery by file ID, idempotent read-only dataset sharing and secondary shortcuts, verification from both accounts' side. |
-| `ledger.py` | SQLite (WAL): usage samples, rate and GPU observations, availability, jobs, runtimes, events. |
-| `reaper.py` | stops idle rcx/wrapper runtimes, *reports* orphans and never stops them, restarts dead engines, closes stale ledger rows. |
-| `skills.py`, `doctor.py` | agent integration and health checks. |
+| `cli.py` | unified CLI (`rcx …`) with structured `--json` output across all operational commands and secret redaction |
+| `mcp_server.py` | optional zero-dependency JSON-RPC 2.0 stdio MCP server adapter (`rcx mcp serve`) delegating directly to RCX core |
+| `paths.py`, `config.py` | layout and schema v2 settings (backwards compatible with v1). Anchors state to the *real* home directory so agents running with isolated `$HOME` wrappers share one install; prevents phantom example accounts when user defines `[accounts.*]`. |
+| `registry.py` | dynamic N-account registry (`add`, `remove`, `enable`, `disable`, `update`, `validate`), safe round-trip-validated TOML serialization under `state/config.lock`, automatic `0600` backups, idempotent v1→v2 `migrate_config`, and `rollback_config`. |
+| `provider.py` | provider abstraction (`ComputeProvider`, `ProviderCapabilities`, `ColabProvider`, injectable `ProviderRegistry`). `ColabProvider` hardcodes cross-account failover, speculative provisioning, parallel races, and first-available selection to `False`, and performs timeout session reconciliation. |
+| `failures.py` | canonical 10-class `FailureKind` taxonomy, smart HTTP 503/412 disambiguation, exponential backoff with jitter, persistent circuit breakers (`circuit_breakers`), and TTL availability cache (`availability_cache`). |
+| `inventory.py` | centralized fleet resource inventory (`inspect_account`, bounded concurrent `probe_all`, `local_inventory`, `fleet_summary`) with strictly independent per-account accounting and observability-only aggregates. |
+| `scheduler.py` | explainable, auditable compute scheduler supporting 6 modes (`explicit`, `primary_preference`, `lowest_cost`, `earliest_available`, `load_aware`, `authorized_multi_account`), breaker-aware accelerator ordering, fail-closed Colab anti-circumvention checks, and provider-agnostic `select_first_available_authorized()`. |
+| `queue_mgr.py` | atomic SQLite `BEGIN IMMEDIATE` CU/slot reservations (per-account + global caps, reserve protection, stale expiry) and durable priority queue (`fifo`, `priority`, `round_robin`, `fair_share`, dead-claimer recovery). |
+| `colabcli.py` | the only place that calls the official CLI. Sets per-alias keyring profile, per-alias session file (`--config`), and real `HOME`; atomic `eligibility()` cache; verified release with endpoint discovery fallback. |
+| `rcx_keyring` | keyring backend. Namespaces the CLI's Keychain entry per account alias (`research-compute/colab/<alias>/google-colab-cli`) and **fails closed** when no valid profile is set. |
+| `accounts.py` | auth manager. Sign-in runs in a TTY only, verifies email against config, rejects disabled accounts, and supports bounded concurrent `status()`. |
+| `guard.py` | the `colab` on PATH. Rejects disabled accounts, enforces verified account + effective budget + approval on runtime-creating commands, and refuses `pay`, `--auth adc`, `-c`, and `update --install`. |
+| `approval.py` | `[approval] mode = "auto"` (default) or `"ask"` (signed grant → macOS dialog → TTY prompt; agents never stall on dialogs). Handles repo and folder-tree authorization. |
+| `budget.py` | provider-reported balance, burn rate, and active runtimes (`colab usage`, read fresh) combined with active/pending atomic reservations, per-account overrides (`effective_budget`), and accelerator allow/deny lists. |
+| `router.py` | hardware routing: local Apple Silicon (CPU / MPS / MLX) vs Colab, cheapest accelerator fitting VRAM estimate, CUDA-only library detection. |
+| `snapshot.py` | deterministic repo snapshot with exclusion categories, `.rcxignore`/`.rcx.toml`, blocking credential content scan, and SHA-256 provenance manifest. |
+| `jobs.py` | job planning, scheduling integration, submission/queue dispatch, and the crash-resumable **engine** (phase machine with resilience loop, verified release, and atomic idempotent primary archival). |
+| `remote/runner.py` | VM supervisor: heartbeat, STOP flag, max-hours watchdog, resume checkpoint SHA-256 verification, periodic Drive/API/relay sync, bounded resumable uploads, log secret redaction, and `drive_token.json` scrubbing on exit. |
+| `storage.py` | centralized primary Drive tree (`ResearchCompute/{datasets,registry,runs,checkpoints,models,hf-cache,exports,archives}`), local APFS-locked dataset registry, atomic copy helper, cloud-copy verification, retention/prune, quota. |
+| `gdrive.py` | Drive API on the laptop: one Personal-mode OAuth client per account in Keychain (`research-compute/drive/<alias>`), locked `drive_ids.json`, least-privilege per-version read-only sharing & secondary shortcuts, and short-lived primary-only access token minting when `drive_api_upload = true`. |
+| `ledger.py` | SQLite (WAL, `busy_timeout=30000`, serialized first-boot init, `BEGIN IMMEDIATE` transactions, column allowlists, redacted events): usage samples, rates, availability, jobs, runtimes, events, reservations, queue, circuit breakers, account health, availability cache, scheduling decisions. |
+| `reaper.py` | stops idle RCX runtimes, reports unmanaged orphans, restarts dead engines, reclaims stale reservations & dead queue claims, dispatches queued jobs, and inspects disabled accounts that still have open ledger runtimes. |
+| `skills.py`, `doctor.py`, `util.py` | agent skill installation, structured health diagnostics (`doctor --json`), atomic writes, file locking, and centralized secret redaction. |
 
 ## Account isolation
 
@@ -48,11 +55,22 @@ accounts would overwrite each other's token. `rcx` runs the CLI with:
 - `GOOGLE_APPLICATION_CREDENTIALS` is removed and `--auth adc` / `-c` are refused, so ambient
   credentials can never stand in for the selected account.
 
-Drive API clients and tokens are separate Keychain items per account (`research-compute/drive/<account>`),
-used only by the laptop-side `gdrive.py`. Each account authorises only its own Personal-mode client
-(Google refuses any other account for it), and rcx refuses to import one account's client for another. No Drive token, primary or secondary, is ever written to
-a job file or sent to a runtime. Runtimes reach data only through their own account's Drive mount,
-and a secondary runtime sees exactly the dataset versions shared with that account.
+Drive API clients and refresh tokens are separate Keychain items per account
+(`research-compute/drive/<account>`), used only by laptop-side `gdrive.py`. Each account authorises
+only its own Personal-mode client (Google refuses any other account for it), and rcx refuses to
+import one account's client for any other account.
+
+**Direct Drive API token boundary (reconciled):**
+- **Secondary accounts** never receive any primary credentials or Drive API tokens (`_push_token()`
+  and `setup_drive_api()` enforce `is_primary` defense-in-depth and raise `PermissionError` for
+  non-primary accounts). Secondary runtimes read authorized datasets only via per-version Viewer
+  shares + shortcuts or laptop relay.
+- **Primary account only:** when `[autonomy] drive_api_upload = true` (default) and Drive is not
+  mounted, the laptop engine uploads a short-lived (~1 h) primary-only OAuth access token
+  (`drive_token.json`, mode `0600`) to the primary runtime and refreshes it every 30 min. Refresh
+  tokens and client secrets never leave the Keychain, and `runner.py` scrubs `drive_token.json` to
+  `{"access_token": "", "expiry": 0}` in `finally:` immediately after final sync. Set
+  `drive_api_upload = false` to disable this path entirely.
 
 Other agents' credentials (Antigravity's `~/.gemini`, Claude Code and Codex configs) are never read or modified.
 
@@ -80,8 +98,8 @@ Other agents' credentials (Antigravity's `~/.gemini`, Claude Code and Codex conf
 
 ## Job lifecycle (engine phases, resumable)
 
-`submitted → datasets → provisioning → provisioned → uploaded → drive → launching → running → fetching → done`
-(terminal alternatives: `refused`, `rejected`, `unavailable`, `aborted`, `failed`, `timeout`, `error`, `lost`, `stopped`)
+`submitted → [queued] → datasets → provisioning → [waiting] → provisioned → uploaded → drive → launching → running → fetching → done`
+(terminal alternatives: `refused`, `rejected`, `unavailable`, `aborted`, `failed`, `timeout`, `error`, `lost`, `stopped`, `cancelled`)
 
 0. **Datasets** (only with `--data`, before any runtime exists). The primary's cloud copy of each
    dataset is verified (sha256 from the Drive API, or Drive for desktop's upload state without API
@@ -156,8 +174,9 @@ Nothing is ever installed globally on the Mac.
 ```
 My Drive/ResearchCompute/
   datasets/<name>/<hash12>/       content-addressed versions (dedup by tree hash)
-  registry/datasets.json          names, versions, sizes, hashes, provenance
+  registry/datasets.json          names, versions, sizes, hashes, provenance (APFS-locked writes)
   runs/<repo>/<experiment>/<job>/ outputs, checkpoints, logs, metrics, _rcx/ (status, env, manifest, files.json)
+  checkpoints/                    shared / promoted checkpoint hierarchy
   models/   hf-cache/hub/   exports/<project>/   archives/   exchange/secondary/
 ```
 

@@ -426,9 +426,13 @@ def parse_whoami(text: str) -> Identity:
 
 def hardware_to_accelerator(hardware: str) -> str:
     """Map `Hardware: ...` labels from `colab sessions` to accelerator ids."""
+    from rcx import config
+
     h = (hardware or "").upper()
-    for acc in ("H100", "A100", "L4", "T4", "G4", "V5E1", "V6E1"):
-        if acc in h.replace("-", "").replace(" ", ""):
+    norm = h.replace("-", "").replace(" ", "")
+    known = list(dict.fromkeys(["H100", "A100", "L4", "T4", "G4", "V5E1", "V6E1", *config.accelerator_catalog().keys()]))
+    for acc in known:
+        if acc in norm:
             return acc
     return "CPU" if not h or "CPU" in h or "NONE" in h else h
 
@@ -485,6 +489,15 @@ def release_verified(account: str, name: str, endpoint: str | None, attempts: in
     """
     wait_s = float(os.environ.get("RCX_RELEASE_WAIT_S", 8.0)) if wait_s is None else wait_s
     log = []
+    if endpoint is None:
+        # Discover endpoint from provider session list before stopping so release can still be verified.
+        try:
+            for a in sessions(account):
+                if a.name == name:
+                    endpoint = a.endpoint
+                    break
+        except ColabError:
+            pass
     target = name
     for i in range(attempts):
         res = run(account, ["stop", "-s", target], timeout=300)
@@ -530,6 +543,8 @@ def ccu_info(account: str, timeout: float = 90) -> dict:
 
 def eligibility(account: str, max_age_s: float = 6 * 3600, refresh: bool = True) -> dict | None:
     """Cached provider-reported accelerator eligibility for an account (None if unknown)."""
+    from rcx import util
+
     f = paths.profile_dir(account) / "ccu_info.json"
     cached = None
     try:
@@ -545,9 +560,7 @@ def eligibility(account: str, max_age_s: float = 6 * 3600, refresh: bool = True)
     except ColabError:
         return cached
     info["ts"] = time.time()
-    tmp = f.with_suffix(".tmp")
-    tmp.write_text(json.dumps(info))
-    os.replace(tmp, f)
+    util.write_json(f, info)
     return info
 
 

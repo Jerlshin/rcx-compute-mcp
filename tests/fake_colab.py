@@ -25,7 +25,10 @@ calls_file = Path(os.environ["FAKE_COLAB_STATE"]) / "calls.log"
 
 
 def load():
-    return json.loads(server_file.read_text()) if server_file.exists() else {"balance": 100.0, "sessions": {}}
+    if server_file.exists():
+        return json.loads(server_file.read_text())
+    bal_env = os.environ.get(f"FAKE_BALANCE_{os.environ.get('RCX_COLAB_PROFILE', '').upper()}")
+    return {"balance": float(bal_env) if bal_env is not None else 100.0, "sessions": {}}
 
 
 def save(s):
@@ -71,6 +74,31 @@ elif sub == "usage":
 elif sub == "new":
     name = opt(rest, "-s")
     acc = (opt(rest, "--gpu") or opt(rest, "--tpu") or "NONE").upper()
+    prof = os.environ.get("RCX_COLAB_PROFILE", "")
+    # Optional fault injection for resilience tests (non-breaking; unset by default).
+    if prof in filter(None, os.environ.get("FAKE_RESTRICTED", "").split(",")):
+        print("[colab] HTTP 403: This account has been blocked from accessing Colab runtimes due to suspected abusive activity.",
+              file=sys.stderr)
+        sys.exit(1)
+    if prof in filter(None, os.environ.get("FAKE_AUTH_FAIL", "").split(",")):
+        print("[colab] HTTP 401: Token expired or revoked. To authorize colab-cli, run colab whoami.", file=sys.stderr)
+        sys.exit(1)
+    if prof in filter(None, os.environ.get("FAKE_429", "").split(",")):
+        print("[colab] HTTP 429: Too many requests / rate limit exceeded.", file=sys.stderr)
+        sys.exit(1)
+    if prof in filter(None, os.environ.get("FAKE_AMBIGUOUS_503", "").split(",")):
+        print(f"[colab] Backend returned HTTP 503 while allocating {acc}. If this is a newly entitled or "
+              "first-time Colab account, open https://colab.research.google.com/ once in a browser to accept "
+              "the Colab Terms of Service.", file=sys.stderr)
+        sys.exit(1)
+    if prof in filter(None, os.environ.get("FAKE_TIMEOUT_AFTER_CREATE", "").split(",")):
+        ep = f"ep-{name}"
+        s["sessions"][name] = {"acc": acc, "endpoint": ep}
+        save(s)
+        local[name] = {"name": name, "token": "t", "url": "u", "endpoint": ep, "accelerator": acc}
+        cfg.write_text(json.dumps(local))
+        print(f"[colab] Allocation request for {acc} timed out (ReadTimeout).", file=sys.stderr)
+        sys.exit(1)
     for kv in filter(None, os.environ.get("FAKE_503", "").upper().split(",")):   # e.g. G4=99,L4=2
         busy_acc, _, times = kv.partition("=")
         counter = Path(os.environ["FAKE_COLAB_STATE"]) / f"503-{busy_acc}"

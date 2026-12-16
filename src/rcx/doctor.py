@@ -1,4 +1,4 @@
-"""`rcx doctor`: one-screen health check of the whole infrastructure."""
+"""`rcx doctor`: one-screen health check of the whole infrastructure (human and --json)."""
 
 from __future__ import annotations
 
@@ -6,35 +6,70 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
-from rcx import colabcli, accounts, config, paths, reaper, skills, storage
-
-
-def _line(ok: bool | None, what: str, detail: str = "") -> bool:
-    mark = {True: "ok  ", False: "FAIL", None: "warn"}[ok]
-    print(f"[{mark}] {what}" + (f" - {detail}" if detail else ""))
-    return ok is not False
+from rcx import accounts, colabcli, config, failures, paths, queue_mgr, reaper, registry, skills, storage
 
 
-def run(live: bool = False) -> int:
-    good = True
+def _item(ok: bool | None, what: str, detail: str = "") -> dict[str, Any]:
+    status = {True: "ok", False: "fail", None: "warn"}[ok]
+    return {"status": status, "ok": ok, "check": what, "detail": detail}
+
+
+def check(*, live: bool = False) -> dict[str, Any]:
+    """Run full non-allocating installation, registry, auth, storage, and resilience checks."""
+    items: list[dict[str, Any]] = []
+
     res = subprocess.run([str(paths.COLAB_BIN), "version"], capture_output=True, text=True)
-    good &= _line(res.returncode == 0, "official Colab CLI", (res.stdout or res.stderr).strip().splitlines()[-1]
-                  if (res.stdout or res.stderr) else str(paths.COLAB_BIN))
+    items.append(_item(
+        res.returncode == 0,
+        "official Colab CLI",
+        (res.stdout or res.stderr).strip().splitlines()[-1] if (res.stdout or res.stderr) else str(paths.COLAB_BIN),
+    ))
+
     py = paths.VENV / "bin" / "python"
-    res = subprocess.run([str(py), "-c", "import rcx_keyring, keyring; print(keyring.__name__)"],
-                         capture_output=True, text=True)
-    good &= _line(res.returncode == 0, "per-account keychain backend importable in the CLI venv",
-                  res.stderr.strip()[-200:])
+    if py.exists():
+        res2 = subprocess.run([str(py), "-c", "import rcx_keyring, keyring; print(keyring.__name__)"],
+                              capture_output=True, text=True)
+        items.append(_item(res2.returncode == 0, "per-account keychain backend importable in the CLI venv",
+                           res2.stderr.strip()[-200:]))
+    else:
+        items.append(_item(None, "per-account keychain backend importable in the CLI venv", f"{py} absent"))
+
     which = shutil.which("colab")
-    good &= _line(which is not None and Path(which).resolve() == (paths.ROOT / "bin" / "colab").resolve(),
-                  "`colab` on PATH is the research-compute guard", which or "not on PATH")
-    _line(shutil.which("rcx") is not None, "`rcx` on PATH", shutil.which("rcx") or "missing")
-    _line(paths.CONFIG.exists(), "config", str(paths.CONFIG))
-    for name, acct in config.accounts().items():
+    items.append(_item(
+        which is not None and Path(which).resolve() == (paths.ROOT / "bin" / "colab").resolve(),
+        "`colab` on PATH is the research-compute guard",
+        which or "not on PATH",
+    ))
+    items.append(_item(shutil.which("rcx") is not None, "`rcx` on PATH", shutil.which("rcx") or "missing"))
+    items.append(_item(paths.CONFIG.exists(), "config", str(paths.CONFIG)))
+
+    # Registry invariants
+    vr = registry.validate()
+    if vr.ok:
+        items.append(_item(
+            True, "account registry",
+            f"{vr.enabled_count}/{vr.total_count} enabled; primary storage = {vr.primary_account}",
+        ))
+    else:
+        items.append(_item(False, "account registry", "; ".join(vr.errors)))
+    for w in vr.warnings:
+        items.append(_item(None, "config warning", w))
+    if registry.needs_migration():
+        items.append(_item(None, "config schema", "schema v1 detected -> optional upgrade with `rcx config migrate`"))
+
+    # Per-account auth + circuit breaker health
+    for name, acct in config.accounts(include_disabled=True).items():
+        role_tag = f"{acct.role}, {acct.provider}"
+        if not acct.enabled:
+            items.append(_item(None, f"account {name} ({role_tag})", "disabled in config.toml"))
+            continue
         if not acct.email:
-            good &= _line(False, f"account {name}", f"accounts.{name}.email is not set in {paths.CONFIG} "
-                          "(delete the table if you don't use this account)")
+            items.append(_item(
+                False, f"account {name} ({role_tag})",
+                f"accounts.{name}.email is not set in {paths.CONFIG} (disable or remove if unused)",
+            ))
             continue
         tok = accounts.has_token(name)
         v = accounts.verify(name, live=live) if tok else {"ok": False, "reason": "not signed in"}
@@ -42,40 +77,86 @@ def run(live: bool = False) -> int:
         detail = f"{acct.email}: " + ("verified" + (" (live)" if live else " (cached)") if v["ok"] else v["reason"])
         if not tok:
             detail += f"  -> run `rcx auth login {name}` in a terminal"
-        _line(ok, f"account {name}", detail)
-    m = storage.local_mount(config.primary_account())
-    _line(m is not None, "primary Google Drive (Drive for desktop)", str(m) if m else "not mounted")
-    root = storage.local_root(config.primary_account())
-    synced, why = storage.primary_storage_synced()
-    _line(synced or None, "primary storage really syncing to Google Drive", why)
+        brk = failures.breaker_status(name, None)
+        if brk["state"] == "open":
+            ok = None
+            detail += f" [breaker OPEN {brk['cooldown_remaining_s']:.0f}s: {brk.get('last_failure_kind')}]"
+        items.append(_item(ok, f"account {name} ({role_tag})", detail))
+
+    # Primary storage checks
+    try:
+        prim = config.primary_account()
+    except config.ConfigError as e:
+        prim = None
+        items.append(_item(False, "primary storage account", str(e)))
+
+    if prim:
+        m = storage.local_mount(prim)
+        items.append(_item(m is not None, f"primary Google Drive ({prim}, Drive for desktop)", str(m) if m else "not mounted"))
+        root = storage.local_root(prim)
+        synced, why = storage.primary_storage_synced()
+        items.append(_item(synced or None, "primary storage really syncing to Google Drive", why))
+        items.append(_item(bool(root and root.exists()) or None, "primary storage tree",
+                           str(root) + ("" if root and root.exists() else "  -> rcx storage init")))
+
     from rcx import gdrive
 
     for r in gdrive.status(live=live):
+        if not r.get("enabled", True):
+            continue
         if not r["client"]:
-            _line(None, f"Drive API access {r['account']} (automatic dataset sharing)",
-                  f"not set up -> rcx drive setup {r['account']} --client-json FILE (docs/RUNBOOK.md section 5)")
+            items.append(_item(None, f"Drive API access {r['account']}",
+                               f"not set up -> rcx drive setup {r['account']} --client-json FILE (docs/RUNBOOK.md section 5)"))
             continue
         ok = (r["verified"] if live else r["token"]) and not r["error"]
-        _line(ok or None, f"Drive API access {r['account']}", (r["error"] or ("verified" if r["verified"] else
-              "token stored" if r["token"] else f"-> rcx drive login {r['account']}")))
-    _line(not colabcli.legacy_token_present(), "no shared legacy Colab token file",
-          str(colabcli.LEGACY_TOKEN) + (" EXISTS - move it away" if colabcli.legacy_token_present() else " absent"))
-    _line(bool(root and root.exists()) or None, "primary storage tree", str(root) + ("" if root and root.exists()
-                                                                            else "  -> rcx storage init"))
+        items.append(_item(ok or None, f"Drive API access {r['account']}", (r["error"] or ("verified" if r["verified"] else
+              "token stored" if r["token"] else f"-> rcx drive login {r['account']}"))))
+
+    items.append(_item(
+        not colabcli.legacy_token_present(),
+        "no shared legacy Colab token file",
+        str(colabcli.LEGACY_TOKEN) + (" EXISTS - move it away" if colabcli.legacy_token_present() else " absent"),
+    ))
+
+    # Open circuit breakers & queue/reservations visibility
+    open_breakers = [b for b in failures.list_breakers() if b["state"] == "open"]
+    if open_breakers:
+        summary_b = ", ".join(f"{b['scope_key']} ({b['cooldown_remaining_s']:.0f}s)" for b in open_breakers[:6])
+        items.append(_item(None, "open circuit breakers", summary_b))
+    q = queue_mgr.list_queue()
+    res_active = queue_mgr.active_reservations()
+    items.append(_item(True, "queue & reservations", f"{len(q)} queued/claimed, {len(res_active)} active reservation(s)"))
+
     for line in skills.status():
-        _line(line.startswith("ok"), "skill " + line.split(None, 1)[1].strip())
-    _line(reaper.agent_status() == "loaded" or None, "reaper LaunchAgent", reaper.agent_status())
+        items.append(_item(line.startswith("ok"), "skill " + line.split(None, 1)[1].strip()))
+    items.append(_item(reaper.agent_status() == "loaded" or None, "reaper LaunchAgent", reaper.agent_status()))
     ssh_key = any((paths.REAL_HOME / ".ssh" / k).exists() for k in ("id_ed25519.pub", "id_ecdsa.pub"))
-    _line(ssh_key or None, "ssh key for `colab ssh -- CMD`", "~/.ssh/id_ed25519.pub" if ssh_key else "none")
+    items.append(_item(ssh_key or None, "ssh key for `colab ssh -- CMD`", "~/.ssh/id_ed25519.pub" if ssh_key else "none"))
     st = os.statvfs(str(paths.REAL_HOME))
     free_gb = st.f_bavail * st.f_frsize / 1e9
-    _line(free_gb > 20 or None, "local disk", f"{free_gb:.0f} GB free")
+    items.append(_item(free_gb > 20 or None, "local disk", f"{free_gb:.0f} GB free"))
     min_drive_gb = float((config.load().get("storage") or {}).get("min_drive_free_gb", 50) or 0)
-    if min_drive_gb > 0:
-        q = storage.quota(config.primary_account())
-        if q:
-            rem_gb = q[0]["remaining_bytes"] / 1e9
-            _line(rem_gb >= min_drive_gb or None, "primary Drive quota",
-                  f"{rem_gb:.0f} GB free (threshold {min_drive_gb:g} GB)")
+    if prim and min_drive_gb > 0:
+        qinfo = storage.quota(prim)
+        if qinfo:
+            rem_gb = qinfo[0]["remaining_bytes"] / 1e9
+            items.append(_item(rem_gb >= min_drive_gb or None, "primary Drive quota",
+                               f"{rem_gb:.0f} GB free (threshold {min_drive_gb:g} GB)"))
+
+    good = all(it["ok"] is not False for it in items)
+    return {
+        "ok": good,
+        "live": live,
+        "validation": vr.to_dict(),
+        "checks": items,
+    }
+
+
+def run(live: bool = False) -> int:
+    report = check(live=live)
+    for it in report["checks"]:
+        mark = {"ok": "ok  ", "fail": "FAIL", "warn": "warn"}[it["status"]]
+        detail = it["detail"]
+        print(f"[{mark}] {it['check']}" + (f" - {detail}" if detail else ""))
     print("\n(--live also checks identities and provider-reported balances online)" if not live else "")
-    return 0 if good else 1
+    return 0 if report["ok"] else 1

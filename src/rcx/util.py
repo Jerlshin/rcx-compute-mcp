@@ -1,12 +1,12 @@
-"""Small shared helpers: atomic files, logging, notifications, formatting."""
+"""Small shared helpers: atomic files, locks, secret redaction, logging, notifications, formatting."""
 
 from __future__ import annotations
 
 import contextlib
 import fcntl
-
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -17,6 +17,64 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from rcx import paths
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+     "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"(?i)(Authorization\s*[:=]\s*Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{16,}"), r"\1[REDACTED]"),
+    (re.compile(r"\bya29\.[A-Za-z0-9._-]{15,}"), "[REDACTED_ACCESS_TOKEN]"),
+    (re.compile(r"\b1//0[A-Za-z0-9._-]{15,}"), "[REDACTED_REFRESH_TOKEN]"),
+    (re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{8,}"), "[REDACTED_CLIENT_SECRET]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"), "[REDACTED_HF_TOKEN]"),
+    (re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})"), "[REDACTED_GH_TOKEN]"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"), "[REDACTED_SLACK_TOKEN]"),
+    (re.compile(r'(?i)("?(?:access_token|refresh_token|client_secret|id_token)"?\s*[:=]\s*"?)[^"\s,&}]{8,}("?)'),
+     r"\1[REDACTED]\2"),
+    (re.compile(r"(?i)(colab-runtime-proxy-token=)[^&\s\"']+"), r"\1[REDACTED]"),
+)
+
+_SENSITIVE_DICT_KEYS = frozenset({
+    "access_token", "refresh_token", "client_secret", "id_token", "oauth_token",
+    "private_key", "secret_key", "api_key", "password", "proxy_token",
+})
+
+
+def redact_secrets(text: str, extra_secrets: tuple[str, ...] | list[str] = ()) -> str:
+    """Mask OAuth tokens, client secrets, API keys, and private keys before logging or emitting."""
+    if not text:
+        return text
+    out = str(text)
+    for sec in extra_secrets:
+        if sec and len(sec) >= 6:
+            out = out.replace(sec, "[REDACTED]")
+    for rx, repl in _SECRET_PATTERNS:
+        out = rx.sub(repl, out)
+    return out
+
+
+def redact_obj(obj: Any, extra_secrets: tuple[str, ...] | list[str] = ()) -> Any:
+    """Recursively redact secrets from dicts/lists/strings for structured JSON output and ledger events."""
+    if isinstance(obj, str):
+        return redact_secrets(obj, extra_secrets)
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in _SENSITIVE_DICT_KEYS and v not in (None, "", False, True):
+                out[k] = "[REDACTED]"
+            else:
+                out[k] = redact_obj(v, extra_secrets)
+        return out
+    if isinstance(obj, list):
+        return [redact_obj(x, extra_secrets) for x in obj]
+    if isinstance(obj, tuple):
+        return [redact_obj(x, extra_secrets) for x in obj]
+    return obj
 
 
 def now() -> float:
@@ -57,6 +115,19 @@ def write_json(path: Path, data: Any, mode: int = 0o600) -> None:
         raise
 
 
+def write_text_atomic(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def read_json(path: Path, default: Any = None) -> Any:
     try:
         return json.loads(path.read_text())
@@ -74,7 +145,8 @@ def log(message: str, *, level: str = "info", component: str = "rcx") -> None:
             os.replace(log_file, log_file.with_suffix(".log.1"))
     except OSError:
         pass
-    line = f"{datetime.now().isoformat(timespec='seconds')} {level.upper():5} [{component}:{os.getpid()}] {message}\n"
+    safe = redact_secrets(message)
+    line = f"{datetime.now().isoformat(timespec='seconds')} {level.upper():5} [{component}:{os.getpid()}] {safe}\n"
     with open(log_file, "a") as f:
         f.write(line)
 
@@ -87,6 +159,22 @@ def file_lock(path: Path) -> Iterator[None]:
         fcntl.flock(lf, fcntl.LOCK_EX)
         try:
             yield
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def try_file_lock(path: Path) -> Iterator[bool]:
+    """Non-blocking exclusive advisory lock; yields True if acquired, False otherwise."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
 
@@ -119,7 +207,7 @@ def notify(title: str, message: str) -> None:
         return
     script = 'on run argv\n display notification (item 2 of argv) with title (item 1 of argv)\nend run'
     try:
-        subprocess.run(["/usr/bin/osascript", "-e", script, title, message[:240]],
+        subprocess.run(["/usr/bin/osascript", "-e", script, title, redact_secrets(message)[:240]],
                        capture_output=True, timeout=10)
     except Exception:
         pass
@@ -162,9 +250,11 @@ def caller_chain(depth: int = 8) -> list[str]:
 def audit_invocation(argv: list[str]) -> None:
     """Append who ran which rcx command (no environment values except the agent selectors)."""
     try:
-        rec = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "argv": argv[:12], "cwd": os.getcwd(),
+        safe_argv = [redact_secrets(a) for a in argv[:16]]
+        rec = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "argv": safe_argv, "cwd": os.getcwd(),
                "callers": caller_chain(),
-               "claude_config_dir": os.environ.get("CLAUDE_CONFIG_DIR"), "home": os.environ.get("RCX_CALLER_HOME") or os.environ.get("HOME"),
+               "claude_config_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
+               "home": os.environ.get("RCX_CALLER_HOME") or os.environ.get("HOME"),
                "codex": bool(os.environ.get("CODEX_SANDBOX") or os.environ.get("CODEX_HOME")
                              or os.environ.get("CODEX_MANAGED_BY_NPM") or os.environ.get("CODEX_THREAD_ID"))}
         f = paths.STATE / "invocations.jsonl"

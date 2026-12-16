@@ -1,0 +1,362 @@
+"""Provider-agnostic compute abstraction and Google Colab provider implementation.
+
+Every cloud provider exposes its capabilities explicitly. For Google Colab managed runtimes,
+cross-account failover, speculative multi-account provisioning, and parallel allocation races
+are permanently disabled (fail-closed) in accordance with the Colab FAQ.
+"""
+
+from __future__ import annotations
+
+import abc
+import time
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+from rcx import accounts, colabcli, config, failures, ledger
+
+
+@dataclass(frozen=True)
+class ProviderCapabilities:
+    name: str
+    supports_non_allocating_availability: bool = False
+    supports_cross_account_failover: bool = False
+    supports_speculative_provisioning: bool = False
+    supports_parallel_allocation_race: bool = False
+    supports_first_available_authorized: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class AccountProbe:
+    account: str
+    provider: str
+    enabled: bool
+    signed_in: bool
+    verified: bool
+    email: str | None = None
+    balance: float | None = None
+    rate_hourly: float | None = None
+    assignments: int | None = None
+    eligible_accelerators: list[str] = field(default_factory=list)
+    ineligible_accelerators: list[str] = field(default_factory=list)
+    health: str = "unknown"      # healthy | degraded | unhealthy | disabled | unauthenticated | restricted
+    failure: failures.ClassifiedFailure | None = None
+    detail: str = ""
+    latency_ms: float = 0.0
+    probed_at: float = field(default_factory=time.time)
+    source: str = "cached"       # live | cached | offline
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["failure"] = self.failure.to_dict() if self.failure else None
+        return d
+
+
+@dataclass
+class AllocationResult:
+    ok: bool
+    account: str
+    accelerator: str
+    session: str
+    endpoint: str | None = None
+    failure: failures.ClassifiedFailure | None = None
+    raw_output: str = ""
+    reconciled: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["failure"] = self.failure.to_dict() if self.failure else None
+        return d
+
+
+class ComputeProvider(abc.ABC):
+    """Abstract compute provider interface used by inventory, scheduler, and engine."""
+
+    @abc.abstractmethod
+    def capabilities(self) -> ProviderCapabilities:
+        ...
+
+    @abc.abstractmethod
+    def probe_account(self, account: str, *, live: bool = True, timeout: float = 30.0) -> AccountProbe:
+        """Non-allocating health, auth, balance, and eligibility check."""
+        ...
+
+    @abc.abstractmethod
+    def usage(self, account: str) -> colabcli.Usage:
+        ...
+
+    @abc.abstractmethod
+    def list_sessions(self, account: str) -> list[colabcli.Assignment]:
+        ...
+
+    @abc.abstractmethod
+    def allocate(
+        self,
+        account: str,
+        session: str,
+        accelerator: str,
+        *,
+        high_mem: bool = False,
+        timeout: float = 900.0,
+        active_assignments: int | None = None,
+        max_concurrent: int | None = None,
+    ) -> AllocationResult:
+        ...
+
+    @abc.abstractmethod
+    def release_verified(self, account: str, session: str, endpoint: str | None) -> dict[str, Any]:
+        ...
+
+
+class ColabProvider(ComputeProvider):
+    """Official Google Colab CLI provider with strict anti-circumvention guarantees."""
+
+    _CAPS = ProviderCapabilities(
+        name="colab",
+        supports_non_allocating_availability=False,   # Colab exposes eligibility/ccu-info, not live GPU stock
+        supports_cross_account_failover=False,        # Prohibited by Colab FAQ
+        supports_speculative_provisioning=False,      # Prohibited by Colab FAQ
+        supports_parallel_allocation_race=False,      # Prohibited by Colab FAQ
+        supports_first_available_authorized=False,    # Prohibited by Colab FAQ
+    )
+
+    def capabilities(self) -> ProviderCapabilities:
+        return self._CAPS
+
+    def probe_account(self, account: str, *, live: bool = True, timeout: float = 30.0) -> AccountProbe:
+        t0 = time.monotonic()
+        acct = config.account(account)
+        if not acct.enabled:
+            return AccountProbe(
+                account=account, provider=acct.provider, enabled=False, signed_in=False, verified=False,
+                email=acct.email or None, health="disabled", detail="disabled in config.toml",
+                latency_ms=round((time.monotonic() - t0) * 1000, 1), source="offline",
+            )
+        if not acct.email:
+            fail = failures.classify(f"accounts.{account}.email is not set", provider="colab", account=account)
+            return AccountProbe(
+                account=account, provider=acct.provider, enabled=True, signed_in=False, verified=False,
+                health="unhealthy", failure=fail, detail=fail.summary,
+                latency_ms=round((time.monotonic() - t0) * 1000, 1), source="offline",
+            )
+
+        tok = accounts.has_token(account)
+        if not tok:
+            fail = failures.classify(f"account '{account}' is not signed in", provider="colab", account=account)
+            probe = AccountProbe(
+                account=account, provider=acct.provider, enabled=True, signed_in=False, verified=False,
+                email=acct.email, health="unauthenticated", failure=fail, detail="not signed in",
+                latency_ms=round((time.monotonic() - t0) * 1000, 1), source="offline" if not live else "live",
+            )
+            self._persist_probe(probe)
+            return probe
+
+        v = accounts.verify(account, live=live)
+        if not v["ok"]:
+            reason = v.get("reason") or "identity verification failed"
+            fail = failures.classify(reason, provider="colab", account=account)
+            health = "restricted" if fail.kind == failures.FailureKind.ACCOUNT_RESTRICTED else "unauthenticated"
+            if fail.kind in (failures.FailureKind.ACCOUNT_RESTRICTED, failures.FailureKind.AUTH_FAILURE):
+                failures.record_breaker_failure(account, None, fail)
+            probe = AccountProbe(
+                account=account, provider=acct.provider, enabled=True, signed_in=True, verified=False,
+                email=v.get("email") or acct.email, health=health, failure=fail, detail=reason,
+                latency_ms=round((time.monotonic() - t0) * 1000, 1), source="live" if live else "cached",
+            )
+            self._persist_probe(probe)
+            return probe
+
+        # Gather usage + eligibility (non-allocating read-only endpoints).
+        bal = rate = assigns = None
+        eligible: list[str] = []
+        ineligible: list[str] = []
+        err_fail: failures.ClassifiedFailure | None = None
+        detail = v.get("email") or acct.email
+        source = "cached"
+
+        if live:
+            source = "live"
+            try:
+                u = colabcli.usage(account)
+                ledger.record_usage(account, u.balance, u.rate_hourly, u.assignments)
+                bal, rate, assigns = u.balance, u.rate_hourly, u.assignments
+            except colabcli.ColabError as e:
+                err_fail = failures.classify(str(e), provider="colab", account=account)
+                detail = err_fail.summary
+            try:
+                info = colabcli.eligibility(account, max_age_s=0 if live else 6 * 3600, refresh=True)
+            except Exception:
+                info = colabcli.eligibility(account, refresh=False)
+        else:
+            last = ledger.last_usage(account)
+            if last:
+                bal, rate, assigns = float(last["balance"]), float(last["rate_hourly"]), int(last["assignments"])
+            info = colabcli.eligibility(account, refresh=False)
+
+        if info:
+            eligible = sorted({str(x).upper() for x in (info.get("eligibleGpus") or []) + (info.get("eligibleTpus") or [])})
+            ineligible = sorted({str(x).upper() for x in (info.get("ineligibleGpus") or []) + (info.get("ineligibleTpus") or [])})
+            if bal is None and info.get("currentBalance") is not None:
+                bal = float(info["currentBalance"])
+            if rate is None and info.get("consumptionRateHourly") is not None:
+                rate = float(info["consumptionRateHourly"])
+            if assigns is None and info.get("assignmentsCount") is not None:
+                assigns = int(info["assignmentsCount"])
+
+        # Determine health label.
+        acct_b = failures.breaker_status(account, None)
+        if err_fail is not None:
+            if err_fail.kind == failures.FailureKind.ACCOUNT_RESTRICTED:
+                health = "restricted"
+                failures.record_breaker_failure(account, None, err_fail)
+            elif err_fail.kind == failures.FailureKind.AUTH_FAILURE:
+                health = "unauthenticated"
+                failures.record_breaker_failure(account, None, err_fail)
+            else:
+                health = "degraded"
+        elif acct_b["state"] == "open":
+            health = "restricted" if acct_b.get("last_failure_kind") == failures.FailureKind.ACCOUNT_RESTRICTED.value else "degraded"
+            detail = f"breaker open ({acct_b['cooldown_remaining_s']:.0f}s remaining): {acct_b.get('last_failure_detail') or ''}"
+        elif bal is not None and bal <= 0:
+            health = "degraded"
+            detail = "0 CU balance (reverts to free-tier restrictions)"
+        else:
+            health = "healthy"
+
+        probe = AccountProbe(
+            account=account, provider=acct.provider, enabled=True, signed_in=True, verified=True,
+            email=acct.email, balance=bal, rate_hourly=rate, assignments=assigns,
+            eligible_accelerators=eligible, ineligible_accelerators=ineligible,
+            health=health, failure=err_fail, detail=detail,
+            latency_ms=round((time.monotonic() - t0) * 1000, 1), source=source,
+        )
+        self._persist_probe(probe)
+        return probe
+
+    def _persist_probe(self, probe: AccountProbe) -> None:
+        try:
+            ledger.upsert_account_health({
+                "account": probe.account,
+                "provider": probe.provider,
+                "health": probe.health,
+                "auth_ok": probe.verified,
+                "auth_detail": probe.detail,
+                "balance": probe.balance,
+                "rate_hourly": probe.rate_hourly,
+                "assignments": probe.assignments,
+                "eligible": probe.eligible_accelerators,
+                "ineligible": probe.ineligible_accelerators,
+                "last_sync": probe.probed_at,
+                "last_error": probe.failure.summary if probe.failure else None,
+                "failure_kind": probe.failure.kind.value if probe.failure else None,
+            })
+        except Exception:
+            pass
+
+    def usage(self, account: str) -> colabcli.Usage:
+        return colabcli.usage(account)
+
+    def list_sessions(self, account: str) -> list[colabcli.Assignment]:
+        return colabcli.sessions(account)
+
+    def allocate(
+        self,
+        account: str,
+        session: str,
+        accelerator: str,
+        *,
+        high_mem: bool = False,
+        timeout: float = 900.0,
+        active_assignments: int | None = None,
+        max_concurrent: int | None = None,
+    ) -> AllocationResult:
+        acc = (accelerator or "CPU").upper()
+        args = ["new", "-s", session]
+        if acc in ("V5E1", "V6E1"):
+            args += ["--tpu", acc]
+        elif acc not in ("CPU", "NONE"):
+            args += ["--gpu", acc]
+        if high_mem:
+            args.append("--high-mem")
+        try:
+            res = colabcli.run(account, args, timeout=timeout, env_extra={"COLAB_CLI_ASSIGN_RETRIES": "1"})
+        except colabcli.ColabError as e:
+            detail = str(e)
+            fail = failures.classify(
+                detail, provider="colab", account=account, accelerator=acc,
+                has_prior_success=failures.has_prior_success(account),
+                active_assignments=active_assignments, max_concurrent=max_concurrent,
+                provider_allows_failover=False,
+            )
+            if fail.reconcile_required:
+                ep = self._reconcile_session(account, session)
+                if ep:
+                    return AllocationResult(ok=True, account=account, accelerator=acc, session=session,
+                                            endpoint=ep, raw_output=detail, reconciled=True)
+            return AllocationResult(ok=False, account=account, accelerator=acc, session=session,
+                                    failure=fail, raw_output=detail)
+
+        if res.returncode == 0:
+            ep = colabcli.session_endpoint(account, session)
+            return AllocationResult(ok=True, account=account, accelerator=acc, session=session,
+                                    endpoint=ep, raw_output=(res.stdout or "").strip())
+
+        detail = colabcli._tail(res.stderr or res.stdout)
+        fail = failures.classify(
+            detail, provider="colab", account=account, accelerator=acc,
+            has_prior_success=failures.has_prior_success(account),
+            active_assignments=active_assignments, max_concurrent=max_concurrent,
+            provider_allows_failover=False,
+        )
+        if fail.reconcile_required:
+            ep = self._reconcile_session(account, session)
+            if ep:
+                return AllocationResult(ok=True, account=account, accelerator=acc, session=session,
+                                        endpoint=ep, raw_output=detail, reconciled=True)
+        return AllocationResult(ok=False, account=account, accelerator=acc, session=session,
+                                failure=fail, raw_output=detail)
+
+    def _reconcile_session(self, account: str, session: str) -> str | None:
+        """Check whether a timed-out allocation actually succeeded on the server."""
+        ep = colabcli.session_endpoint(account, session)
+        if ep and colabcli.endpoint_alive(account, ep):
+            return ep
+        try:
+            for a in colabcli.sessions(account):
+                if a.name == session:
+                    return a.endpoint
+        except colabcli.ColabError:
+            pass
+        return None
+
+    def release_verified(self, account: str, session: str, endpoint: str | None) -> dict[str, Any]:
+        return colabcli.release_verified(account, session, endpoint)
+
+
+# ----------------------------------------------------------- provider registry ----
+
+_PROVIDERS: dict[str, ComputeProvider] = {"colab": ColabProvider()}
+
+
+def register_provider(name: str, provider: ComputeProvider) -> None:
+    _PROVIDERS[name.strip().lower()] = provider
+
+
+def unregister_provider(name: str) -> None:
+    key = name.strip().lower()
+    if key != "colab":
+        _PROVIDERS.pop(key, None)
+
+
+def get_provider(name: str = "colab") -> ComputeProvider:
+    key = (name or "colab").strip().lower()
+    if key not in _PROVIDERS:
+        raise config.ConfigError(f"unknown compute provider {name!r}; registered: {', '.join(sorted(_PROVIDERS))}")
+    return _PROVIDERS[key]
+
+
+def provider_for_account(account: str) -> ComputeProvider:
+    acct = config.account(account)
+    return get_provider(acct.provider)

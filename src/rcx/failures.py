@@ -1,0 +1,586 @@
+"""Failure classification, exponential backoff with jitter, persistent circuit breakers,
+per-(account, accelerator) cooldowns, and TTL availability caching.
+
+Crucial Colab invariant: never assume every HTTP 503 represents unrestricted transient
+capacity scarcity, and never allow cross-account failover on Google Colab runtimes.
+"""
+
+from __future__ import annotations
+
+import random
+import re
+import time
+from dataclasses import asdict, dataclass
+from enum import Enum
+from typing import Any
+
+from rcx import config, ledger, util
+
+
+class FailureKind(str, Enum):
+    TRANSIENT_CAPACITY = "transient_capacity"
+    AUTH_FAILURE = "auth_failure"
+    INSUFFICIENT_CU = "insufficient_cu"
+    ACCELERATOR_INELIGIBLE = "accelerator_ineligible"
+    ACCOUNT_RESTRICTED = "account_restricted"
+    RATE_LIMITED = "rate_limited"
+    CONCURRENCY_LIMIT = "concurrency_limit"
+    NETWORK_FAILURE = "network_failure"
+    AMBIGUOUS_PROVIDER = "ambiguous_provider"
+    PERMANENT_CONFIG = "permanent_config"
+
+
+@dataclass(frozen=True)
+class ClassifiedFailure:
+    kind: FailureKind
+    retryable: bool
+    allow_same_account_fallback: bool
+    allow_provider_failover: bool          # ALWAYS False for provider == "colab"
+    reconcile_required: bool               # True when timeout may have left a live server runtime
+    http_status: int | None
+    cooldown_seconds: float
+    summary: str
+    action_hint: str
+    raw_detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["kind"] = self.kind.value
+        return d
+
+
+_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b|\bstatus(?:\s+code)?[:=\s]+(\d{3})\b|\b(400|401|403|412|429|500|502|503|504)\s*:", re.I)
+
+_RESTRICTED_RE = re.compile(
+    r"account has been blocked|suspected abusive|abusive activity|account.{0,30}(?:restricted|suspended|banned|disabled)|"
+    r"violat(?:ed|ing).{0,25}(?:terms|policy)", re.I)
+_AUTH_RE = re.compile(
+    r"to authorize colab-cli|not signed in|invalid_grant|token.{0,20}(?:expired|revoked|invalid)|"
+    r"identity mismatch|signed in as .+, expected|unauthenticated|authentication failed|"
+    r"public api access denied|tunnel api access denied|oauth|credentials.{0,20}(?:missing|expired|invalid)|"
+    r"keychain.{0,20}(?:locked|failed)", re.I)
+_CU_RE = re.compile(
+    r"no compute units|insufficient compute units|balance.{0,30}below.{0,20}reserve|"
+    r"balance\s*(?:is|=|:)?\s*0(?:\.0+)?\s*(?:cu|compute units)|"
+    r"out of compute units|zero balance|compute unit balance.{0,20}exhausted|revert to free-tier", re.I)
+_INELIGIBLE_RE = re.compile(
+    r"rejected accelerator|not eligible|no quota or entitlement for this accelerator|"
+    r"ineligible accelerator|unsupported accelerator|entitlement.{0,25}accelerator", re.I)
+_RATE_LIMIT_RE = re.compile(
+    r"\bHTTP\s*429\b|rate[- ]?limit|too many requests|quota exceeded|resource_exhausted", re.I)
+_CONCURRENCY_RE = re.compile(
+    r"too many active sessions|already active|concurrency limit|too many assignments|active runtime\(s\)", re.I)
+_NETWORK_RE = re.compile(
+    r"timed out|readtimeout|connecttimeout|connection reset|connection refused|connection aborted|"
+    r"temporary failure in name resolution|name or service not known|dns|network is unreachable|"
+    r"broken pipe|sslerror|remotedisconnected|proxyerror|urlerror", re.I)
+_CAPACITY_EXPLICIT_RE = re.compile(
+    r"capacity.{0,40}(?:unavailable|exhausted|shortage)|temporarily unavailable|"
+    r"no (?:free|available) (?:gpu|tpu|backend|capacity)|requested accelerator is not available|"
+    r"out of capacity|cannot assign.+capacity", re.I)
+_TOS_AMBIGUOUS_RE = re.compile(
+    r"accept the colab terms of service|first-time colab account|newly entitled", re.I)
+_PERMANENT_CFG_RE = re.compile(
+    r"unknown account|account .+ is disabled|unknown accelerator|invalid config|"
+    r"not authorised|snapshot blocked|is not registered|bad parameter|unsupported value", re.I)
+
+
+def extract_http_status(detail: str) -> int | None:
+    m = _HTTP_STATUS_RE.search(detail or "")
+    if not m:
+        return None
+    for g in m.groups():
+        if g and g.isdigit():
+            return int(g)
+    return None
+
+
+def classify(
+    detail: str,
+    *,
+    provider: str = "colab",
+    account: str | None = None,
+    accelerator: str | None = None,
+    has_prior_success: bool | None = None,
+    active_assignments: int | None = None,
+    max_concurrent: int | None = None,
+    provider_allows_failover: bool = False,
+) -> ClassifiedFailure:
+    """Classify a provisioning or provider error into one of the 10 canonical failure classes.
+
+    For Google Colab (`provider == 'colab'`), `allow_provider_failover` is ALWAYS False.
+    """
+    raw = util.redact_secrets((detail or "").strip())
+    status = extract_http_status(raw)
+    rcfg = config.resilience()
+    cb_cool = float(rcfg.get("circuit_breaker_cooldown_seconds", 1800))
+    rl_cool = float(rcfg.get("rate_limit_cooldown_seconds", 600))
+    is_colab = (provider or "colab").lower() == "colab"
+    can_failover = bool(provider_allows_failover) and not is_colab
+    acct_label = account or "account"
+    acc_label = (accelerator or "accelerator").upper()
+
+    # 1. Permanent configuration / local policy errors
+    if _PERMANENT_CFG_RE.search(raw):
+        return ClassifiedFailure(
+            kind=FailureKind.PERMANENT_CONFIG,
+            retryable=False,
+            allow_same_account_fallback=False,
+            allow_provider_failover=False,
+            reconcile_required=False,
+            http_status=status,
+            cooldown_seconds=0.0,
+            summary=f"configuration/policy error: {raw[:180]}",
+            action_hint="Fix the configuration or CLI arguments (`rcx config validate` / `rcx doctor`).",
+            raw_detail=raw,
+        )
+
+    # 2. Account restrictions / anti-abuse blocks (FAIL CLOSED immediately)
+    if _RESTRICTED_RE.search(raw):
+        return ClassifiedFailure(
+            kind=FailureKind.ACCOUNT_RESTRICTED,
+            retryable=False,
+            allow_same_account_fallback=False,
+            allow_provider_failover=False,   # NEVER circumvent restrictions on another account
+            reconcile_required=False,
+            http_status=status,
+            cooldown_seconds=max(cb_cool * 4, 7200.0),
+            summary=f"account {acct_label!r} appears restricted by provider: {raw[:160]}",
+            action_hint=(f"Check {acct_label}'s status in Google Colab directly; do NOT switch accounts to "
+                         "circumvent restrictions. Disable the account if restricted (`rcx accounts disable`)."),
+            raw_detail=raw,
+        )
+
+    # 3. Authentication failures (HTTP 401/403 or token errors)
+    if status in (401, 403) or _AUTH_RE.search(raw):
+        return ClassifiedFailure(
+            kind=FailureKind.AUTH_FAILURE,
+            retryable=False,
+            allow_same_account_fallback=False,
+            allow_provider_failover=False,
+            reconcile_required=False,
+            http_status=status,
+            cooldown_seconds=cb_cool,
+            summary=f"authentication failure for {acct_label!r}" + (f" (HTTP {status})" if status else ""),
+            action_hint=f"Re-authenticate in an interactive terminal: `rcx auth login {acct_label}`.",
+            raw_detail=raw,
+        )
+
+    # 4. Insufficient compute units
+    if _CU_RE.search(raw):
+        return ClassifiedFailure(
+            kind=FailureKind.INSUFFICIENT_CU,
+            retryable=False,
+            allow_same_account_fallback=False,
+            allow_provider_failover=False,
+            reconcile_required=False,
+            http_status=status,
+            cooldown_seconds=0.0,
+            summary=f"insufficient compute units on {acct_label!r}",
+            action_hint="Lower --max-hours, choose a cheaper accelerator, or run locally. RCX never buys compute units.",
+            raw_detail=raw,
+        )
+
+    # 5. Accelerator ineligibility (HTTP 400 or explicit provider rejection)
+    if status == 400 or _INELIGIBLE_RE.search(raw):
+        return ClassifiedFailure(
+            kind=FailureKind.ACCELERATOR_INELIGIBLE,
+            retryable=False,
+            allow_same_account_fallback=True,
+            allow_provider_failover=can_failover,
+            reconcile_required=False,
+            http_status=status,
+            cooldown_seconds=cb_cool,
+            summary=f"{acc_label} is not eligible on {acct_label!r}",
+            action_hint="Use `--gpu auto` or `--fallback-gpu` with an eligible accelerator (`rcx gpus`).",
+            raw_detail=raw,
+        )
+
+    # 6. Provider rate limiting (HTTP 429)
+    if status == 429 or _RATE_LIMIT_RE.search(raw):
+        return ClassifiedFailure(
+            kind=FailureKind.RATE_LIMITED,
+            retryable=True,
+            allow_same_account_fallback=False,  # rate limit is account-wide; hammering another GPU makes it worse
+            allow_provider_failover=False,
+            reconcile_required=False,
+            http_status=status or 429,
+            cooldown_seconds=rl_cool,
+            summary=f"provider rate-limited {acct_label!r} (HTTP {status or 429})",
+            action_hint="Back off and retry after cooldown; reduce polling or submission burst rate.",
+            raw_detail=raw,
+        )
+
+    # 7. Concurrency limit (HTTP 412 with active runtimes or explicit concurrency error)
+    if _CONCURRENCY_RE.search(raw):
+        return ClassifiedFailure(
+            kind=FailureKind.CONCURRENCY_LIMIT,
+            retryable=True,
+            allow_same_account_fallback=False,
+            allow_provider_failover=False,
+            reconcile_required=False,
+            http_status=status,
+            cooldown_seconds=0.0,
+            summary=f"concurrency limit reached on {acct_label!r}",
+            action_hint="Wait for an active runtime to finish, stop an idle session (`rcx reap`), or queue the job.",
+            raw_detail=raw,
+        )
+
+    if status == 412 or "precondition failed" in raw.lower():
+        # Disambiguate HTTP 412: if account has active assignments at/above limit -> CONCURRENCY_LIMIT;
+        # if explicit "not available" -> TRANSIENT_CAPACITY; otherwise AMBIGUOUS_PROVIDER.
+        if active_assignments is not None and max_concurrent is not None and active_assignments >= max_concurrent:
+            return ClassifiedFailure(
+                kind=FailureKind.CONCURRENCY_LIMIT,
+                retryable=True,
+                allow_same_account_fallback=False,
+                allow_provider_failover=False,
+                reconcile_required=False,
+                http_status=412,
+                cooldown_seconds=0.0,
+                summary=f"HTTP 412 concurrency limit ({active_assignments}/{max_concurrent} active on {acct_label!r})",
+                action_hint="Wait for a running session to complete or release idle sessions.",
+                raw_detail=raw,
+            )
+        if _CAPACITY_EXPLICIT_RE.search(raw):
+            return ClassifiedFailure(
+                kind=FailureKind.TRANSIENT_CAPACITY,
+                retryable=True,
+                allow_same_account_fallback=True,
+                allow_provider_failover=can_failover,
+                reconcile_required=False,
+                http_status=412,
+                cooldown_seconds=cb_cool,
+                summary=f"{acc_label} unavailable on {acct_label!r} (HTTP 412)",
+                action_hint="Wait/retry or allow same-account accelerator fallback (`--gpu auto` / `--fallback-gpu`).",
+                raw_detail=raw,
+            )
+        return ClassifiedFailure(
+            kind=FailureKind.AMBIGUOUS_PROVIDER,
+            retryable=True,
+            allow_same_account_fallback=True,
+            allow_provider_failover=False,
+            reconcile_required=False,
+            http_status=412,
+            cooldown_seconds=cb_cool / 2,
+            summary=f"ambiguous HTTP 412 precondition failed for {acc_label} on {acct_label!r}",
+            action_hint="Check active sessions (`rcx status`, `colab sessions`) and account usage limits.",
+            raw_detail=raw,
+        )
+
+    # 8. Network / timeout failures (reconcile_required=True to avoid duplicate allocations!)
+    if _NETWORK_RE.search(raw):
+        return ClassifiedFailure(
+            kind=FailureKind.NETWORK_FAILURE,
+            retryable=True,
+            allow_same_account_fallback=False,
+            allow_provider_failover=False,
+            reconcile_required=True,
+            http_status=status,
+            cooldown_seconds=0.0,
+            summary=f"network/timeout error contacting provider for {acct_label!r}",
+            action_hint="Check internet connectivity; RCX reconciles existing server sessions before retrying.",
+            raw_detail=raw,
+        )
+
+    # 9. HTTP 503 / 502 / 504: DO NOT blindly assume unrestricted transient capacity!
+    if status in (502, 503, 504):
+        explicit_cap = bool(_CAPACITY_EXPLICIT_RE.search(raw))
+        tos_caveat = bool(_TOS_AMBIGUOUS_RE.search(raw))
+        if has_prior_success is False and (tos_caveat or not explicit_cap):
+            return ClassifiedFailure(
+                kind=FailureKind.AMBIGUOUS_PROVIDER,
+                retryable=True,
+                allow_same_account_fallback=True,
+                allow_provider_failover=False,  # Fail closed on ambiguous responses!
+                reconcile_required=status in (502, 504),
+                http_status=status,
+                cooldown_seconds=cb_cool,
+                summary=f"ambiguous HTTP {status} allocating {acc_label} on {acct_label!r} (no prior confirmed allocation)",
+                action_hint=(
+                    f"HTTP {status} on an account without prior confirmed allocations may mean Colab Terms of "
+                    f"Service are unaccepted, an account restriction applies, or capacity is scarce. Open "
+                    f"https://colab.research.google.com/ as {acct_label} once, or try `--gpu auto`."
+                ),
+                raw_detail=raw,
+            )
+        if status == 503 and (explicit_cap or has_prior_success is True):
+            return ClassifiedFailure(
+                kind=FailureKind.TRANSIENT_CAPACITY,
+                retryable=True,
+                allow_same_account_fallback=True,
+                allow_provider_failover=can_failover,
+                reconcile_required=False,
+                http_status=503,
+                cooldown_seconds=cb_cool,
+                summary=f"Colab returned HTTP 503 (transient capacity scarcity for {acc_label} on {acct_label!r})",
+                action_hint="Waiting with exponential backoff; use `--gpu auto --vram-gb N` or `--fallback-gpu` for same-account alternatives.",
+                raw_detail=raw,
+            )
+        return ClassifiedFailure(
+            kind=FailureKind.AMBIGUOUS_PROVIDER,
+            retryable=True,
+            allow_same_account_fallback=True,
+            allow_provider_failover=False,
+            reconcile_required=status in (502, 504),
+            http_status=status,
+            cooldown_seconds=cb_cool / 2,
+            summary=f"provider returned HTTP {status} allocating {acc_label} on {acct_label!r}",
+            action_hint="Verify provider/session state (`rcx doctor --live`); bounded retry with backoff.",
+            raw_detail=raw,
+        )
+
+    # 10. Explicit transient capacity text without HTTP code
+    if _CAPACITY_EXPLICIT_RE.search(raw):
+        return ClassifiedFailure(
+            kind=FailureKind.TRANSIENT_CAPACITY,
+            retryable=True,
+            allow_same_account_fallback=True,
+            allow_provider_failover=can_failover,
+            reconcile_required=False,
+            http_status=status,
+            cooldown_seconds=cb_cool,
+            summary=f"{acc_label} capacity temporarily unavailable on {acct_label!r}",
+            action_hint="Waiting with exponential backoff or trying same-account fallback accelerators.",
+            raw_detail=raw,
+        )
+
+    # Default: ambiguous provider response (fail conservatively, bounded retry=False unless HTTP 500)
+    return ClassifiedFailure(
+        kind=FailureKind.AMBIGUOUS_PROVIDER,
+        retryable=(status == 500),
+        allow_same_account_fallback=True,
+        allow_provider_failover=False,
+        reconcile_required=(status == 500),
+        http_status=status,
+        cooldown_seconds=cb_cool / 2 if status == 500 else 0.0,
+        summary=f"ambiguous provider response for {acc_label} on {acct_label!r}: {raw[:160]}",
+        action_hint="Inspect `rcx logs JOB` and `rcx doctor --live`.",
+        raw_detail=raw,
+    )
+
+
+# ------------------------------------------------ exponential backoff + jitter ----
+
+def compute_backoff(
+    attempt: int,
+    *,
+    base_s: float | None = None,
+    max_s: float | None = None,
+    jitter: float | None = None,
+    retry_minutes: float | None = None,
+    rng: random.Random | None = None,
+) -> float:
+    """Compute exponential backoff delay with symmetric random jitter.
+
+    When `[capacity] retry_minutes` is smaller than `base_backoff_seconds` (e.g. fast
+    test configurations or impatient overrides), scale down proportionally so retries
+    respect the configured retry cadence.
+    """
+    rcfg = config.resilience()
+    cap = config.load().get("capacity") or {}
+    retry_cap_s = max(float(cap.get("retry_minutes", 10) if retry_minutes is None else retry_minutes) * 60.0, 0.01)
+    base = float(rcfg.get("base_backoff_seconds", 60.0) if base_s is None else base_s)
+    cap_max = float(rcfg.get("max_backoff_seconds", 900.0) if max_s is None else max_s)
+    jit = float(rcfg.get("jitter_fraction", 0.25) if jitter is None else jitter)
+
+    eff_base = min(base, retry_cap_s)
+    eff_max = min(cap_max, max(retry_cap_s, eff_base * 8.0))
+    raw = min(eff_max, eff_base * (2 ** max(0, int(attempt) - 1)))
+    if jit > 0:
+        gen = rng or random
+        delta = raw * jit
+        raw = max(0.01, raw + gen.uniform(-delta, delta))
+    return round(raw, 4)
+
+
+# -------------------------------------------- persistent circuit breakers ----
+
+def _scope(account: str, accelerator: str | None) -> str:
+    return f"{account}:{(accelerator or '*').upper()}"
+
+
+def breaker_status(account: str, accelerator: str | None = None, *, now_ts: float | None = None) -> dict[str, Any]:
+    """Return persistent circuit-breaker state for `(account, accelerator)` or account-wide (`None`)."""
+    ts = time.time() if now_ts is None else now_ts
+    key = _scope(account, accelerator)
+    with ledger.connect() as con:
+        row = con.execute("SELECT * FROM circuit_breakers WHERE scope_key=?", (key,)).fetchone()
+    if not row:
+        return {
+            "scope_key": key, "account": account, "accelerator": (accelerator or "*").upper(),
+            "state": "closed", "failure_count": 0, "last_failure_kind": None,
+            "last_failure_detail": None, "cooldown_remaining_s": 0.0, "open_until": None,
+        }
+    state = row["state"]
+    open_until = row["open_until"] or 0.0
+    remaining = max(0.0, open_until - ts)
+    if state == "open" and remaining <= 0:
+        state = "half_open"
+    return {
+        "scope_key": key,
+        "account": row["account"],
+        "accelerator": row["accelerator"],
+        "state": state,
+        "failure_count": int(row["failure_count"] or 0),
+        "last_failure_kind": row["last_failure_kind"],
+        "last_failure_detail": row["last_failure_detail"],
+        "opened_at": row["opened_at"],
+        "open_until": open_until if remaining > 0 else None,
+        "cooldown_remaining_s": round(remaining, 1),
+        "updated": row["updated"],
+    }
+
+
+def list_breakers(*, account: str | None = None, now_ts: float | None = None) -> list[dict[str, Any]]:
+    ts = time.time() if now_ts is None else now_ts
+    with ledger.connect() as con:
+        if account:
+            rows = con.execute("SELECT * FROM circuit_breakers WHERE account=? ORDER BY scope_key", (account,)).fetchall()
+        else:
+            rows = con.execute("SELECT * FROM circuit_breakers ORDER BY scope_key").fetchall()
+    out = []
+    for row in rows:
+        state = row["state"]
+        open_until = row["open_until"] or 0.0
+        rem = max(0.0, open_until - ts)
+        if state == "open" and rem <= 0:
+            state = "half_open"
+        out.append({
+            "scope_key": row["scope_key"], "account": row["account"], "accelerator": row["accelerator"],
+            "state": state, "failure_count": int(row["failure_count"] or 0),
+            "last_failure_kind": row["last_failure_kind"], "last_failure_detail": row["last_failure_detail"],
+            "cooldown_remaining_s": round(rem, 1), "open_until": open_until if rem > 0 else None,
+        })
+    return out
+
+
+def is_in_cooldown(account: str, accelerator: str | None = None, *, now_ts: float | None = None) -> tuple[bool, dict[str, Any]]:
+    """True when either the account-wide breaker OR the (account, accelerator) breaker is currently open."""
+    acct_b = breaker_status(account, None, now_ts=now_ts)
+    if acct_b["state"] == "open":
+        return True, acct_b
+    if accelerator:
+        acc_b = breaker_status(account, accelerator, now_ts=now_ts)
+        if acc_b["state"] == "open":
+            return True, acc_b
+        return False, acc_b
+    return False, acct_b
+
+
+def record_breaker_success(account: str, accelerator: str | None = None) -> None:
+    ts = time.time()
+    keys = [_scope(account, None)]
+    if accelerator:
+        keys.append(_scope(account, accelerator))
+    with ledger.transaction() as con:
+        for key in keys:
+            acc = key.split(":", 1)[1]
+            con.execute(
+                "INSERT OR REPLACE INTO circuit_breakers VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (key, account, acc, "closed", 0, None, None, None, None, ts),
+            )
+
+
+def record_breaker_failure(
+    account: str,
+    accelerator: str | None,
+    failure: ClassifiedFailure,
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Update persistent circuit breaker state based on failure classification."""
+    ts = time.time() if now_ts is None else now_ts
+    rcfg = config.resilience()
+    threshold = max(1, int(rcfg.get("circuit_breaker_threshold", 3)))
+
+    account_wide = failure.kind in (
+        FailureKind.ACCOUNT_RESTRICTED,
+        FailureKind.AUTH_FAILURE,
+        FailureKind.RATE_LIMITED,
+    )
+    target_accel = None if account_wide else (accelerator or "*")
+    key = _scope(account, target_accel)
+
+    # Immediate trip for account restrictions, rate limits, auth failures, or explicit ineligibility.
+    immediate = failure.kind in (
+        FailureKind.ACCOUNT_RESTRICTED,
+        FailureKind.AUTH_FAILURE,
+        FailureKind.RATE_LIMITED,
+        FailureKind.ACCELERATOR_INELIGIBLE,
+    )
+    # Concurrency limit and pure network blips do not permanently trip the capacity breaker unless repeated.
+    counts_for_breaker = failure.kind not in (FailureKind.CONCURRENCY_LIMIT, FailureKind.PERMANENT_CONFIG, FailureKind.INSUFFICIENT_CU)
+
+    with ledger.transaction() as con:
+        row = con.execute("SELECT * FROM circuit_breakers WHERE scope_key=?", (key,)).fetchone()
+        prev_count = int(row["failure_count"]) if row else 0
+        new_count = (prev_count + 1) if counts_for_breaker else prev_count
+        state = row["state"] if row else "closed"
+        opened_at = row["opened_at"] if row else None
+        open_until = row["open_until"] if row else None
+
+        if counts_for_breaker and (immediate or new_count >= threshold):
+            state = "open"
+            opened_at = ts
+            cool = failure.cooldown_seconds or float(rcfg.get("circuit_breaker_cooldown_seconds", 1800))
+            open_until = ts + cool
+        con.execute(
+            "INSERT OR REPLACE INTO circuit_breakers VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                key, account, (target_accel or "*").upper(), state, new_count,
+                failure.kind.value, util.redact_secrets(failure.summary)[:300],
+                opened_at, open_until, ts,
+            ),
+        )
+    return breaker_status(account, target_accel, now_ts=ts)
+
+
+def reset_breaker(account: str, accelerator: str | None = None) -> None:
+    key = _scope(account, accelerator)
+    with ledger.transaction() as con:
+        con.execute("DELETE FROM circuit_breakers WHERE scope_key=?", (key,))
+
+
+# -------------------------------------------------- TTL availability cache ----
+
+def cache_availability(
+    account: str,
+    accelerator: str,
+    *,
+    status: str,
+    failure_kind: str | None = None,
+    detail: str = "",
+    ttl_s: float | None = None,
+    now_ts: float | None = None,
+) -> None:
+    """Record a TTL-bounded availability observation for `(account, accelerator)`."""
+    ts = time.time() if now_ts is None else now_ts
+    ttl = float(config.resilience().get("availability_cache_ttl_seconds", 300) if ttl_s is None else ttl_s)
+    with ledger.transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO availability_cache VALUES(?,?,?,?,?,?,?)",
+            (account, accelerator.upper(), status, failure_kind, util.redact_secrets(detail)[:300], ts, ts + ttl),
+        )
+
+
+def cached_availability(account: str, accelerator: str, *, now_ts: float | None = None) -> dict[str, Any] | None:
+    """Return unexpired cached availability record, or None if missing/expired."""
+    ts = time.time() if now_ts is None else now_ts
+    with ledger.connect() as con:
+        row = con.execute(
+            "SELECT * FROM availability_cache WHERE account=? AND accelerator=?",
+            (account, accelerator.upper()),
+        ).fetchone()
+    if not row or float(row["expires_at"]) <= ts:
+        return None
+    d = dict(row)
+    d["ttl_remaining_s"] = round(float(row["expires_at"]) - ts, 1)
+    return d
+
+
+def has_prior_success(account: str) -> bool:
+    """True if this account has ever had a verified successful allocation in the ledger."""
+    with ledger.connect() as con:
+        r = con.execute("SELECT 1 FROM availability WHERE account=? AND ok=1 LIMIT 1", (account,)).fetchone()
+    return r is not None

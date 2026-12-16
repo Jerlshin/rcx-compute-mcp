@@ -89,3 +89,85 @@ rcx gpus                       # observed T4 rate and VRAM recorded
 python bench_report.py ~/.research-compute/runs/<JOB_A>/outputs/r0/outputs/bench-cuda.json:<observed CU/h> \
   ../docs/evidence/bench-local-cpu-mps-mlx.json ../docs/evidence/bench-local-mps.json
 ```
+
+---
+
+## Phase IV: Generalized Multi-Account & Resilience Live Acceptance Plan
+
+> **Important:** Do **not** run Steps IV.3–IV.5 without explicit human approval and live budget
+> review. Steps IV.1 and IV.2 are strictly read-only / non-allocating and spend **0 CU**.
+
+### IV.1 Zero-CU Migration & Non-Allocating Fleet Verification (0 CU)
+
+1. Take a pre-migration backup as documented in [docs/MIGRATION.md](MIGRATION.md#step-1-take-a-local-backup-recommended).
+2. Validate existing config and preview schema v2 migration without mutating files:
+   ```bash
+   rcx config validate --json
+   rcx config migrate --dry-run --json
+   ```
+3. Apply migration (creates automatic `0600` backup in `state/config-backups/`) and confirm zero
+   re-auth is required:
+   ```bash
+   rcx config migrate --json
+   rcx accounts list --json
+   rcx auth status --json
+   rcx capacity --live --json
+   rcx doctor --live --json
+   rcx reap --dry-run
+   ```
+4. **Acceptance criteria:** `validation.ok == true`, all existing accounts remain `auth_verified == true`
+   without running `rcx auth login`, `aggregate.observability_only_non_transferable == true`, and
+   LaunchAgent reaper succeeds with 0 errors.
+
+### IV.2 Dynamic Account Lifecycle & Fail-Closed Planning Checks (0 CU)
+
+1. If onboarding a 3rd/4th Google account (`compute_03`, `compute_04`):
+   ```bash
+   rcx accounts add compute_03 --email you.three@example.com --role secondary --priority 30 --max-concurrent 1
+   rcx auth login compute_03        # human TTY sign-in only
+   rcx accounts status --live --json
+   rcx capacity --live --json
+   ```
+2. Verify fail-closed multi-account policy and explainable scheduling with `--dry-run` / `plan`:
+   ```bash
+   rcx plan --schedule-mode load_aware --gpu T4 --max-hours 0.1 -- python train.py --json
+   # With allow_multi_account = false: verify policy_checks contains multi_account_authorization ok=false
+   # and selected_account falls back to primary.
+   rcx plan --account compute_03 --gpu T4 --max-hours 0.1 -- python train.py --json
+   ```
+3. Verify `rcx accounts disable compute_03` blocks `RCX_ACCOUNT=compute_03 colab new --gpu T4`, then
+   `rcx accounts enable compute_03` restores it.
+4. Optional MCP adapter smoke test (0 CU):
+   ```bash
+   rcx mcp info --json
+   printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rcx_capacity","arguments":{"live":false}}}\n' | rcx mcp serve
+   ```
+
+### IV.3 Live Direct Drive API Token Scrubbing Check (Primary Only, ~0.06 CU ceiling 0.25 CU)
+
+1. Run one short unattended primary T4 smoke job with `[autonomy] drive_api_upload = true`:
+   ```bash
+   rcx run --target colab --gpu T4 --account primary --kind smoke --max-hours 0.12 --budget-cu 0.25 \
+     --wait -- python -c "import os; open(os.path.join(os.environ['RCX_OUTPUT_DIR'],'ok.txt'),'w').write('ok')"
+   ```
+2. **Acceptance criteria:** `rcx status <JOB> --json` shows `persistence.verified == true`,
+   `release.verified == true`, `artifact_locations.drive_api_folder` populated, and zero bearer tokens
+   appear anywhere in `runs/<JOB>/engine.log`, `state/logs/rcx.log`, or `rcx status <JOB> --json`.
+
+### IV.4 Live Cross-Account Independent Workload & Resume Verification (~0.14 CU ceiling 0.35 CU)
+
+1. Submit a short smoke job on an explicitly selected secondary account (`--account compute_03`)
+   that writes a checkpoint to `RCX_CKPT_DIR` (budget cap `<= 0.18 CU`, `--max-hours 0.1`).
+2. Verify outputs and checkpoints are archived sha256-verified into the **primary** account's
+   `My Drive/ResearchCompute/runs/...` and that no primary Drive token was ever sent to the
+   secondary runtime.
+3. Explicitly resume the completed job on another explicitly chosen account
+   (`rcx resume <JOB_1> --account primary --max-hours 0.1`) and verify `RCX_RESUME=1` restores the
+   verified checkpoint from centralized primary storage and completes cleanly with verified release.
+
+### IV.5 Live Queue Dispatch & Cancellation Check (0 CU for queued cancellation)
+
+1. Enqueue a job without starting a runtime (`rcx run --queue --gpu T4 --max-hours 0.1 -- python train.py`),
+   inspect `rcx queue --json`, and immediately cancel with `rcx queue cancel <JOB>` (or `rcx stop <JOB>`).
+2. **Acceptance criteria:** `rcx queue --json` shows 0 open reservations and `rcx auth status` confirms
+   0 runtimes allocated (0.00 CU spent).

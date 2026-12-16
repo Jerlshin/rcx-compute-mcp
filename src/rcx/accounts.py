@@ -44,6 +44,10 @@ def cached_identity(account: str) -> dict | None:
 def verify(account: str, *, live: bool = True) -> dict:
     """Return {'ok': bool, 'email': ..., 'reason': ...} for an account."""
     acct = config.account(account)
+    if not acct.enabled:
+        return {"ok": False, "email": acct.email or None, "reason": "account is disabled"}
+    if not acct.email:
+        return {"ok": False, "email": None, "reason": f"accounts.{account}.email is not configured"}
     if not has_token(account):
         return {"ok": False, "email": None, "reason": "not signed in"}
     if not live:
@@ -65,7 +69,8 @@ def verify(account: str, *, live: bool = True) -> dict:
 
 
 def require_verified(account: str, *, live: bool = True) -> None:
-    v = verify(account, live=live)
+    acct = config.account(account, require_enabled=True)
+    v = verify(acct.name, live=live)
     if not v["ok"]:
         raise SystemExit(f"rcx: account '{account}' is not usable: {v['reason']}. "
                          f"Run `rcx auth login {account}` in your own terminal.")
@@ -130,21 +135,41 @@ def logout(account: str) -> int:
     return res.returncode
 
 
-def status(*, live: bool = True) -> list[dict]:
-    rows = []
-    for name, acct in config.accounts().items():
-        v = verify(name, live=live)
-        row = {"account": name, "email": acct.email, "role": acct.role, "signed_in": has_token(name),
-               "verified": v["ok"], "detail": v.get("reason") or v.get("email")}
-        if v["ok"] and live:
-            try:
-                u = colabcli.usage(name)
-                ledger.record_usage(name, u.balance, u.rate_hourly, u.assignments)
-                row.update(balance=u.balance, rate=u.rate_hourly, assignments=u.assignments)
-            except colabcli.ColabError as e:
-                row["detail"] = f"usage unavailable: {e}"
-        rows.append(row)
-    return rows
+def _status_one(name: str, acct: config.Account, *, live: bool) -> dict:
+    if not acct.enabled:
+        return {
+            "account": name, "email": acct.email, "role": acct.role, "enabled": False,
+            "provider": acct.provider, "signed_in": has_token(name), "verified": False,
+            "detail": "disabled",
+        }
+    v = verify(name, live=live)
+    row = {
+        "account": name, "email": acct.email, "role": acct.role, "enabled": True,
+        "provider": acct.provider, "signed_in": has_token(name),
+        "verified": v["ok"], "detail": v.get("reason") or v.get("email"),
+    }
+    if v["ok"] and live:
+        try:
+            u = colabcli.usage(name)
+            ledger.record_usage(name, u.balance, u.rate_hourly, u.assignments)
+            row.update(balance=u.balance, rate=u.rate_hourly, assignments=u.assignments)
+        except colabcli.ColabError as e:
+            row["detail"] = f"usage unavailable: {e}"
+    return row
+
+
+def status(*, live: bool = True, include_disabled: bool = True) -> list[dict]:
+    from concurrent.futures import ThreadPoolExecutor
+
+    accts = list(config.accounts(include_disabled=include_disabled).items())
+    if not accts:
+        return []
+    max_workers = max(1, min(int(config.resilience().get("probe_max_workers", 4)), len(accts)))
+    if len(accts) == 1 or not live:
+        return [_status_one(n, a, live=live) for n, a in accts]
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futs = [ex.submit(_status_one, n, a, live=live) for n, a in accts]
+        return [f.result() for f in futs]
 
 
 def drive_quota(account: str) -> dict:

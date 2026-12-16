@@ -1,6 +1,6 @@
 #!/bin/sh
 # Official Google Colab CLI behind the research-compute guard (per-account isolation + approvals).
-# Select the account with RCX_ACCOUNT=primary|secondary (default: primary).
+# Select the account with RCX_ACCOUNT=<alias> (default: configured defaults.account).
 # Resolves its own location (also through ~/.local/bin symlinks), so the install root is portable.
 self=$0
 while [ -L "$self" ]; do

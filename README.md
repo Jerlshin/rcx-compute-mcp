@@ -1,10 +1,12 @@
 # rcx — research compute for AI coding agents
 
-`rcx` is a local command-line layer that lets any AI coding agent (Claude Code, Codex, the
-Antigravity CLI) run heavy research workloads from any repository on the right hardware: the
-local Apple Silicon machine (CPU / MPS / MLX) or Google Colab GPUs and TPUs. It runs them under
-your own Google accounts, with human approval, budget limits, durable checkpoints and verified
-artifact retrieval.
+`rcx` is a local multi-account research compute orchestration platform that lets any AI coding agent
+(Claude Code, Codex, the Antigravity CLI) run heavy research workloads from any repository on the
+right hardware: the local Apple Silicon machine (CPU / MPS / MLX) or Google Colab GPUs and TPUs
+across **any number of configured Google accounts** (1, 2, 4, 10+, with one designated authoritative
+primary storage account and zero or more independent secondary compute accounts). It runs them with
+explainable scheduling, atomic reservations, persistent priority queues, 10-class provisioning
+resilience, durable checkpoints, and verified artifact retrieval.
 
 **Why it exists.** Coding agents are good at writing training code and bad at paying for compute
 safely. Left alone, an agent either stays on the laptop or needs raw cloud access with nobody
@@ -30,32 +32,33 @@ watching the meter. rcx gives every agent one shared, policy-enforcing interface
 ```mermaid
 flowchart LR
     subgraph Mac["Local machine (macOS, Apple Silicon)"]
-        A["AI coding agents<br/>Claude Code · Codex · Antigravity"] -->|"SKILL.md → rcx CLI"| R["rcx<br/>router · budget · approval · engine"]
-        U["You"] -->|"approval dialog"| R
+        A["AI coding agents<br/>Claude Code · Codex · Antigravity"] -->|"SKILL.md → rcx CLI / optional MCP"| R["rcx core<br/>registry · inventory · scheduler<br/>queue · budget · resilience · engine"]
+        U["You"] -->|"approval / grants / config"| R
         R --> L["Local runs<br/>CPU / MPS / MLX"]
-        R --> G["colab guard<br/>(official google-colab-cli,<br/>one Keychain profile per account)"]
-        R --> D["gdrive.py<br/>(Drive API, one Personal-mode<br/>OAuth client per account)"]
-        R --> LED[("ledger.sqlite<br/>usage · jobs · runtimes")]
-        K[("macOS login Keychain<br/>Colab + Drive tokens")] -.-> G & D
-        FS["Drive for desktop<br/>(primary only)"]
+        R --> G["provider + colab guard<br/>(official google-colab-cli,<br/>isolated Keychain profile per alias)"]
+        R --> D["gdrive.py<br/>(Drive API, Personal-mode<br/>OAuth client per alias)"]
+        R --> LED[("ledger.sqlite (WAL)<br/>jobs · reservations · queue<br/>breakers · health · decisions")]
+        K[("macOS login Keychain<br/>per-account Colab + Drive tokens")] -.-> G & D
+        FS["Drive for desktop<br/>(primary account only)"]
     end
     subgraph Google
         P[("Primary Google Drive<br/>ResearchCompute/ (authoritative)")]
-        S[("Secondary Google Drive<br/>ResearchCompute-shared/ shortcuts")]
+        SN[("Secondary Google Drives (0..N)<br/>ResearchCompute-shared/ shortcuts")]
         CP["Colab runtime<br/>(primary account)"]
-        CS["Colab runtime<br/>(secondary account)"]
+        CS["Colab runtimes<br/>(secondary accounts 0..N)"]
     end
     G -->|"new / upload / exec / stop"| CP & CS
     FS <-->|"sync"| P
-    D -->|"read-only share of one<br/>dataset version + shortcut"| P & S
-    CP <-->|"Drive mount"| P
-    CS <-->|"Drive mount"| S
-    S -. "shortcut → shared folder" .-> P
+    D -->|"per-version Viewer share + shortcut"| P & SN
+    CP <-->|"Drive mount or short-lived primary API token"| P
+    CS <-->|"Drive mount / laptop relay (zero primary creds)"| SN
+    SN -. "shortcut → shared dataset version" .-> P
 ```
 
-Credentials never leave the laptop: Colab and Drive tokens live in the macOS Keychain and are
-used only by laptop-side processes. A runtime reaches data only through its own account's Drive
-mount.
+Long-lived credentials (Colab tokens, Drive refresh tokens, OAuth client secrets, approval HMAC key)
+never leave the macOS Keychain. Secondary runtimes never receive any primary credentials; primary
+runtimes optionally receive only a short-lived (~1 h) primary-only Drive API access token (`0600`,
+scrubbed on exit) when `[autonomy] drive_api_upload = true` (see [SECURITY.md](SECURITY.md)).
 
 ### Data flow of one cloud job
 
@@ -99,9 +102,11 @@ More: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | Local | Apple Silicon CPU, MPS, MLX | the repository's own environment (`uv run`, venv) |
 | Google Colab | T4, L4, A100, G4, H100 GPUs; TPU v5e-1, v6e-1 (as your plan allows) | official `google-colab-cli` 0.8.1 |
 
-**Interfaces actually implemented:** the `rcx` CLI (with `--json` output), the guarded `colab`
-command, and Agent Skills (`SKILL.md`). **There is no MCP server in this repository.** Agents use
-rcx through their shell tool, guided by the skill.
+**Interfaces implemented:** the `rcx` CLI (with structured `--json` output across all operational
+commands), the guarded `colab` command, Agent Skills (`SKILL.md`), and an **optional**,
+zero-dependency stdio MCP server adapter (`rcx mcp serve`) that delegates directly to the shared
+RCX core without duplicating orchestration logic (see [ADR-006](docs/adr/ADR-006-optional-mcp-adapter.md)).
+The MCP server is never required to use RCX.
 
 ## Security boundaries
 
@@ -126,9 +131,9 @@ Details: [SECURITY.md](SECURITY.md) and [docs/POLICY.md](docs/POLICY.md).
 
 ## Installation
 
-Requirements: macOS on Apple Silicon, [uv](https://docs.astral.sh/uv/), one or two Google
+Requirements: macOS on Apple Silicon, [uv](https://docs.astral.sh/uv/), one or more Google
 accounts with Colab compute units (e.g. Google AI Pro), and optionally Google Drive for desktop
-signed in as the primary account (it uploads datasets and outputs to the primary Drive).
+signed in as the primary account (it uploads datasets and archived outputs to the primary Drive).
 
 ```bash
 git clone https://github.com/Jerlshin/rcx-compute-mcp.git ~/.research-compute
@@ -141,19 +146,33 @@ agent skill directories. It never touches credentials. Full guide: [docs/INSTALL
 
 ## Initial configuration
 
-Edit `config.toml`, which is local and never committed:
+Edit `config.toml` (local, mode `0600`, never committed) or manage accounts dynamically via
+`rcx accounts add|enable|disable|remove`:
 
 ```toml
+schema = 2
+
+[defaults]
+account = "primary"
+
 [accounts.primary]
 email = "you@example.com"                         # owns the authoritative research storage
+role = "primary"
+enabled = true
+priority = 10
 local_drive_mount = "~/Library/CloudStorage/GoogleDrive-you@example.com/My Drive"
 
-[accounts.secondary]                              # optional
+[accounts.compute_02]                             # add any number of secondary compute accounts
 email = "you.second@example.com"
+role = "secondary"
+enabled = true
+priority = 20
 ```
 
-Budget limits, routing thresholds, agent skill directories and employer-path warnings are in the
-same file (see `config.example.toml`).
+Existing v1 two-account `config.toml` files continue working unchanged and can be upgraded
+idempotently without re-authenticating via `rcx config migrate --dry-run` -> `rcx config migrate`
+([docs/MIGRATION.md](docs/MIGRATION.md)). Budget limits, scheduling, resilience, agent skill
+directories, and employer-path warnings live in the same file (see `config.example.toml`).
 
 ## Authentication
 
@@ -237,14 +256,18 @@ The live acceptance record with verified, tested and unverified items is in
 
 | document | contents |
 |---|---|
-| [docs/INSTALL.md](docs/INSTALL.md) | new machine, configuration, accounts, OAuth clients, skills, update, uninstall |
-| [docs/RUNBOOK.md](docs/RUNBOOK.md) | operations: approvals, datasets, jobs, checkpoints, retrieval, cleanup, troubleshooting |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | components, isolation, job lifecycle, storage layout |
-| [docs/README.md](docs/README.md) | command and configuration reference |
-| [docs/POLICY.md](docs/POLICY.md) | Google's rules and how each constraint is enforced |
-| [docs/BACKUP.md](docs/BACKUP.md) | what to back up, restore and rollback |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | components, N-account isolation, scheduler, queue, resilience, storage layout |
+| [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) | complete CLI command matrix, structured `--json` schemas, optional MCP server |
+| [docs/MIGRATION.md](docs/MIGRATION.md) | idempotent v1 → v2 migration, validation, backup, and rollback (zero re-auth) |
+| [docs/INSTALL.md](docs/INSTALL.md) | new machine, configuration, 1..N accounts, OAuth clients, skills, update, uninstall |
+| [docs/RUNBOOK.md](docs/RUNBOOK.md) | operations: accounts, queue, approvals, datasets, jobs, checkpoints, cleanup, troubleshooting |
+| [docs/POLICY.md](docs/POLICY.md) | Google's rules, fail-closed Colab anti-circumvention enforcement, provider abstraction |
+| [docs/SECURITY_RELIABILITY_AUDIT.md](docs/SECURITY_RELIABILITY_AUDIT.md) | security & reliability audit, Drive API token boundary reconciliation, residual risks |
+| [docs/BENCHMARK_STRESS_REPORT.md](docs/BENCHMARK_STRESS_REPORT.md) | measured inventory, atomic reservation, fairness queue, resilience, and scheduler benchmarks |
+| [docs/adr/](docs/adr/ADR-001-dynamic-account-registry.md) | Architectural Decision Records (`ADR-001` through `ADR-006`) |
+| [docs/BACKUP.md](docs/BACKUP.md) | what to back up, restore, and rollback |
 | [SECURITY.md](SECURITY.md) | security model, secret handling, reporting |
-| [docs/AUDIT.md](docs/AUDIT.md) · [docs/VERIFICATION.md](docs/VERIFICATION.md) · [docs/TRACEABILITY.md](docs/TRACEABILITY.md) · [docs/LIVE_ACCEPTANCE.md](docs/LIVE_ACCEPTANCE.md) | audit, evidence and acceptance record |
+| [docs/README.md](docs/README.md) · [docs/AUDIT.md](docs/AUDIT.md) · [docs/VERIFICATION.md](docs/VERIFICATION.md) · [docs/TRACEABILITY.md](docs/TRACEABILITY.md) · [docs/LIVE_ACCEPTANCE.md](docs/LIVE_ACCEPTANCE.md) | reference overview, historical audit, evidence, and live acceptance plan |
 
 ## Licence
 

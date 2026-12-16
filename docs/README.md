@@ -7,16 +7,19 @@ Antigravity CLI (one or more accounts).
 Each workload runs in one of two places:
 - **locally**: Apple Silicon CPU, MPS or MLX;
 - **on Google Colab**: GPUs and TPUs through the **official Google Colab CLI** (`google-colab-cli`
-  0.8.1), billed against one of two separately signed-in Google accounts.
+  0.8.1), billed independently against **any number of separately signed-in Google accounts** (1, 2,
+  4, 10+), with one designated authoritative primary storage account.
 
-| | account | role |
+| role | config key | responsibility |
 |---|---|---|
-| `primary` | `accounts.primary.email` in config.toml | default compute, authoritative storage (Drive) |
-| `secondary` | `accounts.secondary.email` (optional) | only when you explicitly ask for it, for independent/parallel work |
+| `primary` (exactly 1 enabled) | `[accounts.<alias>] role = "primary"` | default compute, authoritative centralized Google Drive storage (`ResearchCompute/`) |
+| `secondary` (0..N) | `[accounts.<alias>] role = "secondary"` | independent compute identities when explicitly chosen (`--account`) or explicitly authorized (`--accounts` / `allow_multi_account = true`) |
 
-Other docs: [ARCHITECTURE](ARCHITECTURE.md) · [RUNBOOK](RUNBOOK.md) (setup, approvals, troubleshooting,
-uninstall) · [POLICY](POLICY.md) (Google's rules and how each constraint is enforced) ·
-[AUDIT](AUDIT.md) (what was found and what is still unverified).
+Other docs: [ARCHITECTURE](ARCHITECTURE.md) · [CLI_REFERENCE](CLI_REFERENCE.md) ·
+[MIGRATION](MIGRATION.md) · [RUNBOOK](RUNBOOK.md) · [POLICY](POLICY.md) ·
+[SECURITY_RELIABILITY_AUDIT](SECURITY_RELIABILITY_AUDIT.md) ·
+[BENCHMARK_STRESS_REPORT](BENCHMARK_STRESS_REPORT.md) ·
+[ADRs](adr/ADR-001-dynamic-account-registry.md).
 
 ## First-time setup (human, once per account)
 
@@ -87,9 +90,11 @@ The `colab` command on `PATH` is the official CLI behind a guard:
 
 Agents can therefore follow Google's own skill safely.
 
-Machine-readable output: add `--json` to `plan`, `run`, `sweep`, `status`, `jobs`, `usage`, `budget`,
-`gpus`, `grants`, `auth status`, `repo list`, `snapshot`, `storage status|quota` or `data add|list`.
-You get one JSON document on stdout, with progress on stderr.
+Machine-readable output: add `--json` to `accounts`, `capacity`, `plan`, `run`, `sweep`, `queue`,
+`status`, `jobs`, `usage`, `budget`, `gpus`, `grants`, `auth status`, `config`, `doctor`, `repo list`,
+`snapshot`, `storage status|quota`, `data add|list|verify`, or `mcp info`. You get one redacted JSON
+document on stdout, with progress on stderr. An optional zero-dependency stdio MCP adapter is also
+available via `rcx mcp serve` (see [CLI_REFERENCE](CLI_REFERENCE.md)).
 
 ## Reference configurations (§9): what is tested and what isn't
 
@@ -111,12 +116,17 @@ None of these downloads a large model or dataset. Each uses only the repo's own 
 | file | contents |
 |---|---|
 | README.md | this overview, daily use, reference configurations |
-| ARCHITECTURE.md | components, account isolation, job lifecycle, storage layout |
-| RUNBOOK.md | sign-in, approvals, Drive, secondary sharing, budgets, reaper, troubleshooting |
-| POLICY.md | Google's rules and how each constraint is enforced; the limits of the guard |
-| AUDIT.md | machine and agent audit, security findings, credential remediation plan |
-| VERIFICATION.md | Phase III evidence: entitlements, storage, tests, agents, benchmarks, verdicts |
-| LIVE_ACCEPTANCE.md | the approved-compute acceptance plan, with exact commands and costs |
+| ARCHITECTURE.md | components, N-account isolation, scheduler, queue, resilience, storage layout |
+| CLI_REFERENCE.md | complete CLI command matrix, JSON schemas, optional MCP adapter |
+| MIGRATION.md | safe v1 → v2 migration, validation, backup, rollback (zero re-auth) |
+| RUNBOOK.md | accounts, sign-in, approvals, Drive, sharing, queue, budgets, reaper, troubleshooting |
+| POLICY.md | Google's rules, fail-closed Colab anti-circumvention enforcement, guard limits |
+| SECURITY_RELIABILITY_AUDIT.md | security & reliability audit, Drive API token boundary reconciliation, residual limitations |
+| BENCHMARK_STRESS_REPORT.md | measured probe, atomic reservation, fairness queue, resilience, and scheduler benchmarks |
+| adr/ADR-001..006 | Architectural Decision Records for the generalized platform |
+| AUDIT.md | historical machine and agent audit, Phase I–III findings |
+| VERIFICATION.md | Phase III live evidence: entitlements, storage, tests, agents, benchmarks, verdicts |
+| LIVE_ACCEPTANCE.md | approved-compute acceptance plan (Phase III + Phase IV multi-account checks) |
 | TRACEABILITY.md | requirement → implementation → evidence → status |
 
 ## What's where

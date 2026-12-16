@@ -85,13 +85,18 @@ def main(argv: list[str] | None = None) -> int:
     from rcx import config
 
     account = os.environ.get("RCX_ACCOUNT") or config.default_account()
-    if account not in config.accounts():
-        _die(f"unknown RCX_ACCOUNT {account!r}; configured: {', '.join(config.accounts())}")
+    all_accts = config.accounts(include_disabled=True)
+    if account not in all_accts:
+        _die(f"unknown RCX_ACCOUNT {account!r}; configured: {', '.join(all_accts)}")
+    acct_obj = all_accts[account]
     g, raw_globals, sub, rest = split_globals(argv)
+    if not acct_obj.enabled and sub not in ("stop", "sessions", "status", "logout", "version", "help", "--help", "-h"):
+        _die(f"account {account!r} is disabled in config.toml; enable it with `rcx accounts enable {account}`")
 
     if g.get("--auth", "oauth2").lower() != "oauth2":
+        enabled_list = "|".join(config.enabled_accounts()) or "primary"
         _die("--auth adc is disabled here: Application Default Credentials would bypass per-account "
-             "isolation. Accounts are selected with RCX_ACCOUNT=primary|secondary.")
+             f"isolation. Accounts are selected with RCX_ACCOUNT=<alias> ({enabled_list}).")
     if "-c" in g or "--client-oauth-config" in g:
         _die("-c/--client-oauth-config is disabled; the bundled official OAuth client is used.")
     if sub == "pay":
@@ -143,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
     accounts.require_verified(account, live=True)
     gpu, tpu = _opt(rest, "--gpu"), _opt(rest, "--tpu")
     accel = (tpu or gpu or "CPU").upper()
-    b = config.budget()
+    b = config.effective_budget(account)
     hours = min(float(b["max_job_hours"]), float(b.get("raw_colab_max_hours", 2.0)))
     chk, est, rate = budget.check_job(account, accel, hours)
     if not chk.ok:

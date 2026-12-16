@@ -5,8 +5,8 @@
 | item | where | contents | back up? |
 |---|---|---|---|
 | source | git (this repository) | code, docs, tests | GitHub is the source of truth |
-| configuration | `config.toml` (git-ignored, mode 600) | account e-mails, budgets, agent dirs | yes, privately |
-| ledger | `state/ledger.sqlite` (WAL) | usage samples, observed rates, jobs, runtimes, events | yes: compute accounting history |
+| configuration | `config.toml` (git-ignored, mode 600) + automatic `state/config-backups/*.toml` | account registry, budgets, scheduling, resilience, agent dirs | yes, privately |
+| ledger | `state/ledger.sqlite` (WAL) | usage samples, observed rates, jobs, runtimes, events, reservations, queue, circuit breakers, account health, availability cache, scheduling decisions | yes: compute accounting & orchestration history |
 | approvals | `state/grants.json`, `state/repos.json` | signed grants, repository authorisations (HMAC-signed with the Keychain key) | optional; re-approve instead |
 | job runs | `runs/<job>/` | logs, fetched outputs, status, manifests | as needed (outputs are also on Drive) |
 | research data | primary Drive `My Drive/ResearchCompute/` | datasets, registry, run outputs, checkpoints | Google Drive is the durable store; use your normal Drive backup |
@@ -43,6 +43,18 @@ Keep that archive private: it contains your account e-mails. It holds no credent
 
 ## Rollback
 
+### Configuration-only rollback (v2 migration or account edits)
+
+Every `rcx config migrate` and `rcx accounts add|remove|enable|disable` saves a verbatim `0600`
+backup in `state/config-backups/`:
+
+```bash
+rcx config rollback --json                     # restores the latest backup after validation
+rcx config rollback --from state/config-backups/config-<ts>.toml --json
+```
+
+### Code rollback
+
 ```bash
 cd ~/.research-compute
 git log --oneline                 # pick the last good commit or tag
@@ -52,6 +64,7 @@ rcx doctor
 git switch main                   # return to the current version later
 ```
 
-The ledger schema is additive (`CREATE TABLE IF NOT EXISTS` only, no migrations), so an older rcx
-reads a newer ledger. Restore `state/ledger.sqlite`
-from a backup only if a newer version damaged it.
+The ledger schema is strictly additive (`CREATE TABLE IF NOT EXISTS` only, no destructive
+migrations), so an older rcx reads a newer ledger safely. Restore `state/ledger.sqlite` from a
+backup only if a newer version damaged it. See [docs/MIGRATION.md](MIGRATION.md) for the full
+upgrade and rollback walkthrough.

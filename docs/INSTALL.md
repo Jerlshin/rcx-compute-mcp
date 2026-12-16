@@ -7,7 +7,9 @@ no paid API, no compute units.
 
 - macOS on Apple Silicon (rcx uses the login Keychain, `osascript` dialogs and `caffeinate`).
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) (it installs Python 3.12 if needed).
-- One Google account with Colab compute units (e.g. Google AI Pro). A second account is optional.
+- One or more Google accounts with Colab compute units (e.g. Google AI Pro). Exactly one enabled
+  account is designated `role = "primary"` (authoritative storage); any number of secondary compute
+  accounts may be added dynamically.
 - Optional but recommended: [Google Drive for desktop](https://www.google.com/drive/download/)
   signed in as the **primary** account. rcx writes datasets and secondary-job outputs into its
   local `My Drive/ResearchCompute`, and Drive for desktop uploads them. The secondary account does
@@ -34,26 +36,32 @@ for example for a second checkout used only for development.
 
 ## 3. Configure
 
-Edit `config.toml`:
+Edit `config.toml` (or add/manage accounts dynamically with `rcx accounts add|enable|disable|remove`):
 
 | key | meaning |
 |---|---|
-| `accounts.primary.email` | Google account that owns the authoritative storage and is the default for compute |
-| `accounts.primary.local_drive_mount` | its Drive for desktop folder, e.g. `~/Library/CloudStorage/GoogleDrive-you@example.com/My Drive` |
-| `accounts.secondary.*` | optional second account; delete the table if you have one account |
-| `accounts.*.monthly_allocation_cu`, `renewal_day` | what your plan gives you; Google does not report it, so rcx uses what you declare |
-| `[budget]` | reserve, per-job cap, max hours, concurrency |
+| `schema` | `2` (schema v1 configs remain supported; upgrade idempotently with `rcx config migrate`) |
+| `accounts.<alias>.role` | `"primary"` (exactly one enabled account owns authoritative storage) or `"secondary"` (0..N compute accounts) |
+| `accounts.<alias>.email` | Google account email verified at login; must be unique across configured accounts |
+| `accounts.<alias>.enabled` | `true` or `false` (`rcx accounts enable\|disable <alias>`) |
+| `accounts.<alias>.local_drive_mount` | Drive for desktop folder on the primary account, e.g. `~/Library/CloudStorage/GoogleDrive-you@example.com/My Drive` |
+| `accounts.<alias>.priority`, `max_concurrent`, `reserve_cu`, `max_job_cu`, `monthly_cu_cap`, `allowed_accelerators`, `denied_accelerators` | optional per-account overrides of `[budget]` defaults |
+| `[scheduling]` | default scheduling mode (`primary_preference`), `allow_multi_account` (`false` fail-closed default), `global_max_concurrent`, queue `fairness` |
+| `[resilience]` | `probe_max_workers`, circuit breaker thresholds/cooldowns, `ambiguous_503_max_retries`, `availability_cache_ttl_seconds` |
+| `[budget]` | global default reserve, per-job cap, max hours, per-account concurrency |
 | `[agents] skill_dirs` | agent skill directories to link into |
 | `[policy] employer_path_markers` | path fragments that trigger an "employer work" warning when authorising a repo |
 
-Then run `rcx doctor`.
+Then run `rcx config validate` and `rcx doctor`.
 
 ## 4. Add Google accounts (Colab)
 
 ```bash
-rcx auth login primary      # opens Google sign-in; choose the primary account, paste the code back
-rcx auth login secondary    # same for the secondary
-rcx auth status             # verified identity, provider-reported balance and burn rate per account
+rcx accounts add compute_03 --email you.three@example.com --role secondary   # optional: 3rd, 4th, Nth account
+rcx auth login primary         # opens Google sign-in; choose the primary account, paste the code back
+rcx auth login secondary       # repeat for each configured compute alias
+rcx auth status                # verified identity, provider-reported balance and burn rate per account
+rcx capacity --live            # unified fleet inventory + local Apple Silicon
 ```
 
 rcx verifies that each token belongs to the configured e-mail. On a mismatch it signs that profile

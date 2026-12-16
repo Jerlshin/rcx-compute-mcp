@@ -1,49 +1,76 @@
-# research-compute configuration. Edit freely; run `rcx doctor` afterwards.
+# research-compute configuration. Edit freely; run `rcx doctor` or `rcx config validate` afterwards.
 # Values marked "user-declared" are NOT verified by Google: `colab usage` only
 # reports the current compute-unit balance, burn rate and active runtimes.
-schema = 1
+# Supports 1, 2, 3, 4 or any number of accounts with arbitrary lowercase aliases
+# ([accounts.<alias>]). Exactly one enabled account must have role = "primary"
+# to serve as the authoritative Google Drive storage account.
+schema = 2
 
 [defaults]
-account = "primary"            # used when no --account / RCX_ACCOUNT is given
+account = "primary"            # default compute account alias when --account / RCX_ACCOUNT is omitted
 # Colab FAQ: "using multiple accounts to work around access or resource usage
 # restrictions" is disallowed on all managed runtimes. Keep this false unless
-# you have decided the secondary account's use is legitimate for a workload;
-# even when true, rcx never switches accounts because of a provider limit.
+# you have explicitly authorized independent multi-account scheduling; even when
+# true, rcx never switches Colab accounts to bypass a provider limit or 503.
 allow_auto_secondary = false
 
+[scheduling]
+# Scheduling modes:
+#   primary_preference       (default) use the designated primary account unless --account is given
+#   explicit                 require an explicit --account (or defaults.account)
+#   lowest_cost              pick the authorized account with lowest estimated CU cost
+#   earliest_available       prefer authorized accounts with open slots and healthy availability
+#   load_aware               spread independent jobs across authorized accounts by load & fairness
+#   authorized_multi_account explicitly authorized multi-account pool placement
+mode = "primary_preference"
+# Must be true (or --accounts passed explicitly) before non-primary accounts participate in
+# automatic multi-account placement. On Google Colab, cross-account failover on capacity/quota
+# errors and speculative allocation races are ALWAYS prohibited regardless of this setting.
+allow_multi_account = false
+authorized_accounts = []       # optional allowlist of account aliases for multi-account modes ([] = all enabled)
+global_max_concurrent = 0      # global concurrent cloud jobs cap across all accounts (0 = sum of account limits)
+fairness = "round_robin"       # fifo | priority | round_robin | fair_share
+queue_poll_seconds = 10
+
 [accounts.primary]
-email = ""                     # REQUIRED: the Google account that owns research storage
+email = ""                     # REQUIRED: the Google account that owns authoritative research storage
+role = "primary"               # exactly one enabled account must have role = "primary"
+enabled = true
+provider = "colab"
+priority = 10                  # lower number = higher scheduling preference on ties
 antigravity_alias = ""         # optional: the agent wrapper that signs in as this account
-role = "primary"
 plan = "Google AI Pro"
 monthly_allocation_cu = 0      # user-declared; 0 = unknown
 renewal_day = 0                # user-declared day of month units are deposited; 0 = unknown
 drive_root = "ResearchCompute" # folder in this account's My Drive
 local_drive_mount = ""         # Drive for desktop path, e.g. "~/Library/CloudStorage/GoogleDrive-EMAIL/My Drive"
+tags = []                      # optional labels, e.g. ["storage", "default"]
 
-[accounts.secondary]           # optional second account; delete this table if you have one account
+[accounts.secondary]           # optional additional account; delete this table or add [accounts.compute_02], etc.
 email = ""
-antigravity_alias = ""
 role = "secondary"
+enabled = true
+provider = "colab"
+priority = 100
+antigravity_alias = ""
 plan = "Google AI Pro"
 monthly_allocation_cu = 0
 renewal_day = 0
 drive_root = "ResearchCompute-secondary"
-local_drive_mount = ""         # not synced locally; outputs are copied to primary storage
+local_drive_mount = ""         # not synced locally; outputs are archived to primary storage
+tags = []
 
 [budget]
 reserve_cu = 15                # refuse work that would leave less than this balance
 max_job_cu = 40                # per-job ceiling (estimate, enforced live)
 max_job_hours = 6              # wall-clock ceiling; remote watchdog enforces it
 hard_max_job_hours = 11.5      # Colab runtimes have a maximum lifetime (~12 h)
-max_concurrent_per_account = 2 # provider-reported active assignments
+max_concurrent_per_account = 2 # provider-reported active assignments + in-flight reservations
 idle_stop_minutes = 30         # stop idle rcx/wrapper runtimes after this long
 checkpoint_sync_minutes = 10   # VM -> Drive checkpoint/output sync interval
 raw_colab_max_hours = 2        # worst-case budget estimate for raw interactive `colab new/run/ssh`
 
-[budget.monthly_cu]            # optional local caps on estimated monthly use (0 = none)
-primary = 0
-secondary = 0
+[budget.monthly_cu]            # optional local caps on estimated monthly use per account alias (0 = none)
 
 [approval]
 # "auto" (default): nobody is asked. Every run, sweep, resume, raw `colab new`, dataset share and repository
@@ -73,13 +100,26 @@ verify_max_gb = 20             # sha256 verify files up to this size (larger fil
 
 [capacity]
 # Transient Colab allocation failures include HTTP 503 (seen for G4 and L4 for hours at a time).
-# The job retries every retry_minutes for up to wait_minutes
+# The job retries with exponential backoff + jitter up to wait_minutes
 # (no runtime exists while it waits, so waiting costs nothing). `--capacity-wait MIN` overrides per job.
 wait_minutes = 180
 retry_minutes = 10
 # A GPU chosen by rcx (--gpu auto) also falls back to the other accelerators that fit the job's memory,
 # cheapest first, on the same account; GPUs that failed this many times in a row recently are tried last.
 deprioritise_after_failures = 2
+
+[resilience]
+base_backoff_seconds = 60          # initial backoff on transient failure (bounded by retry_minutes)
+max_backoff_seconds = 900          # cap on exponential backoff delay
+jitter_fraction = 0.25             # +/- random jitter fraction on retry sleep
+circuit_breaker_threshold = 3      # consecutive failures before opening per-(account, accelerator) breaker
+circuit_breaker_cooldown_seconds = 1800
+rate_limit_cooldown_seconds = 600  # cooldown after HTTP 429 rate-limit response
+availability_cache_ttl_seconds = 300
+ambiguous_503_max_retries = 3      # cap retries on ambiguous HTTP 503 when account has never succeeded
+probe_max_workers = 4              # bounded parallelism for non-allocating account health probes
+probe_timeout_seconds = 30
+reservation_ttl_seconds = 1800     # stale un-provisioned reservation expiry for crash recovery
 
 [autonomy]
 # Google asks for a browser consent click on every new Colab runtime that mounts Drive. Unattended jobs
@@ -89,8 +129,8 @@ deprioritise_after_failures = 2
 unattended_drive = "relay"     # "relay" (above) or "wait" (require Drive and wait for the consent click)
 drive_consent_wait_minutes = 0 # optional wait for a consent click before falling back to the relay
 # Primary-account runtimes without a mount upload straight to the primary's Drive through the Drive API
-# (needs `rcx drive login primary`): Google-internal bandwidth, the laptop only refreshes a 1-hour access
-# token. Secondary-account runtimes never get primary credentials and use the relay.
+# (needs `rcx drive login <primary>`): Google-internal bandwidth, the laptop only refreshes a 1-hour access
+# token (refresh token and client secret never leave Keychain). Secondary runtimes never get primary tokens.
 drive_api_upload = true
 # Mode "ask" only: when no grant covers an agent's request, false = deny at once (exit 77) and notify you;
 # true = show the approval dialog and let the agent wait for it.

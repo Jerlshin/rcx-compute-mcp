@@ -1,24 +1,33 @@
-"""Google Drive API access for cross-account dataset sharing. Laptop-side only.
+"""Google Drive API access for primary storage transfers and least-privilege cross-account dataset sharing.
 
 Each research-compute account has its OWN OAuth "Desktop app" client in its own Google Cloud
 project (Google Auth Platform "Personal mode": only the creating account can authorise it; Drive
-API only, no billing account). Client and token live in the login keychain under
-``research-compute/drive/<account>`` (users ``oauth_client`` and ``oauth_token``); they are never
-written to a file, printed, or sent to a Colab runtime. Runtimes reach data only through their
-own account's Drive mount.
+API only, no billing account). Client and long-lived refresh token live exclusively in the macOS
+login Keychain under ``research-compute/drive/<account>`` (users ``oauth_client`` and ``oauth_token``).
+
+Credential boundary (exact implementation):
+- Refresh tokens and OAuth client secrets NEVER leave the macOS Keychain.
+- For **primary-account** unattended runtimes when `[autonomy] drive_api_upload = true`, the laptop
+  engine mints a short-lived (~1 h) OAuth access token for the primary account only (`access_token()`),
+  pushes it to the primary runtime (`0600`), refreshes it before expiry, and the runner scrubs it on exit.
+  This grants the primary's own VM the same Drive access Colab's built-in Drive mount provides, without
+  exposing the refresh token or client secret. Set `[autonomy] drive_api_upload = false` to disable.
+- **Secondary-account** runtimes NEVER receive any primary credential or Drive API token. They access
+  authorized datasets via least-privilege read-only Drive shares (with Drive mount) or via the laptop
+  relay, and outputs are archived into the single authoritative primary Google Drive.
 
 Scopes: the least privilege that works.
 - primary: ``drive``. ``drive.file`` cannot act on files created by Drive for desktop, which is
   how all of ``My Drive/ResearchCompute`` is created, so sharing them needs the full scope. The
   code below only ever shares one registered dataset version folder at a time. Its parent chain
   ``ResearchCompute/datasets/<name>/<version>`` is checked by file ID before every share.
-- secondary: ``drive.file`` + ``drive.metadata.readonly``. It creates and manages only its own
-  ``ResearchCompute-shared`` folder and shortcuts, and can read (not download) metadata, which it
-  uses to verify that it sees the shared files with the right sizes and sha256.
+- secondary (any non-primary account): ``drive.file`` + ``drive.metadata.readonly``. It creates and
+  manages only its own ``ResearchCompute-shared`` folder and shortcuts, and can read (not download)
+  metadata, which it uses to verify that it sees the shared files with the right sizes and sha256.
 
 Folders are found by stable file IDs, not just names: Drive for desktop's
-``com.google.drivefs.item-id`` attribute, an ID cache in ``state/drive_ids.json`` (re-verified
-on every use), and an ``appProperties`` tag on every folder rcx creates.
+``com.google.drivefs.item-id`` attribute, an ID cache in ``state/drive_ids.json`` (locked and
+re-verified on every use), and an ``appProperties`` tag on every folder rcx creates.
 """
 
 from __future__ import annotations
@@ -496,10 +505,11 @@ def _ids() -> dict:
     return util.read_json(paths.STATE / "drive_ids.json", default={}) or {}
 
 
-def _save_ids(acct_role: str, upd: dict) -> None:
-    d = _ids()
-    d.setdefault(acct_role, {}).update(upd)
-    util.write_json(paths.STATE / "drive_ids.json", d)
+def _save_ids(acct_key: str, upd: dict) -> None:
+    with util.file_lock(paths.STATE / "drive-ids.lock"):
+        d = _ids()
+        d.setdefault(acct_key, {}).update(upd)
+        util.write_json(paths.STATE / "drive_ids.json", d)
 
 
 def _child_folder(s, parent: str, name: str, candidates: list[str | None]) -> dict:
@@ -528,13 +538,14 @@ def primary_tree(s) -> dict:
 
     acct = config.primary_account()
     root_name = config.account(acct).drive_root
-    cache = _ids().get("primary", {})
+    all_ids = _ids()
+    cache = all_ids.get(acct) or all_ids.get("primary") or {}
     my_drive = _get(s, "root", "id")["id"]
     local = storage.local_root(acct)
     root = _child_folder(s, my_drive, root_name, [cache.get("root"), local_item_id(local) if local else None])
     ds = _child_folder(s, root["id"], "datasets",
                        [cache.get("datasets"), local_item_id(local / "datasets") if local else None])
-    _save_ids("primary", {"my_drive": my_drive, "root": root["id"], "datasets": ds["id"]})
+    _save_ids(acct, {"my_drive": my_drive, "root": root["id"], "datasets": ds["id"]})
     return {"my_drive": my_drive, "root": root["id"], "datasets": ds["id"]}
 
 
@@ -721,25 +732,36 @@ def unshare(name: str, version: str, from_account: str) -> dict:
 
 # ----------------------------------------------------------------- status ----
 
+def _status_one(name: str, acct: config.Account, *, live: bool) -> dict:
+    try:
+        client = client_config(name)
+    except Exception:
+        client = None
+    row = {"account": name, "email": acct.email, "role": acct.role, "enabled": acct.enabled,
+           "client": client is not None, "token": False,
+           "project": (client or {}).get("installed", {}).get("project_id"),
+           "scopes": scopes_for(name), "verified": None, "error": None}
+    try:
+        row["token"] = has_token(name)
+        if live and acct.enabled and row["token"] and client:
+            s = session(name)
+            me = _call(s, "GET", "/about", params={"fields": "user(emailAddress)"})["user"]["emailAddress"]
+            row["verified"] = me.lower() == acct.email.lower()
+            if not row["verified"]:
+                row["error"] = f"token belongs to {me}"
+    except DriveError as e:
+        row["error"] = str(e)
+    return row
+
+
 def status(live: bool = True) -> list[dict]:
-    rows = []
-    for name, acct in config.accounts().items():
-        try:
-            client = client_config(name)
-        except Exception:
-            client = None
-        row = {"account": name, "email": acct.email, "client": client is not None, "token": False,
-               "project": (client or {}).get("installed", {}).get("project_id"),
-               "scopes": scopes_for(name), "verified": None, "error": None}
-        try:
-            row["token"] = has_token(name)
-            if live and row["token"] and client:
-                s = session(name)
-                me = _call(s, "GET", "/about", params={"fields": "user(emailAddress)"})["user"]["emailAddress"]
-                row["verified"] = me.lower() == acct.email.lower()
-                if not row["verified"]:
-                    row["error"] = f"token belongs to {me}"
-        except DriveError as e:
-            row["error"] = str(e)
-        rows.append(row)
-    return rows
+    from concurrent.futures import ThreadPoolExecutor
+
+    accts = list(config.accounts(include_disabled=True).items())
+    if not accts:
+        return []
+    if len(accts) == 1 or not live:
+        return [_status_one(n, a, live=live) for n, a in accts]
+    workers = max(1, min(int(config.resilience().get("probe_max_workers", 4)), len(accts)))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        return [f.result() for f in [ex.submit(_status_one, n, a, live=live) for n, a in accts]]
