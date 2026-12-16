@@ -567,15 +567,24 @@ def test_interrupted_api_upload_bounds_chunk_retries_without_hanging(tmp_path, m
             self.wfile.write(b'{"files": []}')
 
         def do_POST(self):
+            ln = int(self.headers.get("Content-Length", 0))
+            if ln:
+                self.rfile.read(ln)
             self.send_response(200)
             self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/upload/session-1")
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_PUT(self):
+            ln = int(self.headers.get("Content-Length", 0))
+            if ln:
+                self.rfile.read(ln)
             attempts["put"] += 1
+            body = b"backend temporarily unavailable"
             self.send_response(503)
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(b"backend temporarily unavailable")
+            self.wfile.write(body)
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FailingUploadHandler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)

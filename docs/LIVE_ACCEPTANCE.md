@@ -128,12 +128,12 @@ python bench_report.py ~/.research-compute/runs/<JOB_A>/outputs/r0/outputs/bench
    rcx accounts status --live --json
    rcx capacity --live --json
    ```
-2. Verify fail-closed multi-account policy and explainable scheduling with `--dry-run` / `plan`:
+2. Verify multi-account scheduling and explicit pinning with `plan`:
    ```bash
-   rcx plan --schedule-mode load_aware --gpu T4 --max-hours 0.1 -- python train.py --json
-   # With allow_multi_account = false: verify policy_checks contains multi_account_authorization ok=false
-   # and selected_account falls back to primary.
+   rcx plan --schedule-mode primary_preference --gpu T4 --max-hours 0.1 -- python train.py --json
+   # Verify selected_account is primary and fallback_accounts lists remaining enabled accounts.
    rcx plan --account compute_03 --gpu T4 --max-hours 0.1 -- python train.py --json
+   # Verify explicit pin sets fallback_accounts = [] and mode = "explicit".
    ```
 3. Verify `rcx accounts disable compute_03` blocks `RCX_ACCOUNT=compute_03 colab new --gpu T4`, then
    `rcx accounts enable compute_03` restores it.

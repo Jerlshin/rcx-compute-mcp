@@ -21,17 +21,20 @@ recovery and SHA-256 verified artifact retrieval.
    scheduling rationale, worst-case CU), then run `rcx run` / `rcx sweep` / `rcx resume`. Atomic
    reservations and per-account budgets (`reserve_cu`, `max_job_cu`, `max_hours`, `max_concurrent`,
    `monthly_cu_cap`) gate every allocation. Never edit `~/.research-compute/state/*`.
-3. **Multi-account & Google Colab compliance (strict, fail-closed):**
-   - Run `rcx accounts list` or `rcx capacity --json` to see configured accounts, roles, balances,
-     and eligibility. Never assume account aliases are literally named `"primary"`/`"secondary"`.
-   - Default placement uses the designated primary account (`primary_preference`).
-   - Use `--account <alias>` for a non-primary account **only when explicitly requested** or for
-     explicitly authorized independent experiments/sweeps (`--accounts a,b,...`). `rcx` refuses
-     cloud jobs that only have `RCX_ACCOUNT=<non-primary>` in the environment.
-   - **Never switch Colab accounts** when an account hits HTTP 503, runs out of compute units, hits
-     a concurrency limit, or is restricted. Google Colab's FAQ forbids using multiple accounts to
-     circumvent access or resource restrictions. Same-account accelerator fallback (`--gpu auto` /
-     `--fallback-gpu`) stays strictly on the assigned account.
+3. **Seamless multi-account orchestration & automatic failover:**
+   - Run `rcx accounts list` or `rcx capacity --json` to see all configured accounts, roles,
+     balances, and eligibility. Never assume account aliases are literally named `"primary"`/`"secondary"`.
+   - When `--account` is omitted (default `[scheduling] allow_multi_account = true`,
+     `allow_account_failover = true`), `rcx` prefers the primary account first (for fast direct Drive
+     API transfers) and **automatically fails over across all other enabled accounts** on HTTP 503,
+     usage/quota/rate limits, concurrency limits, insufficient CU, accelerator ineligibility, or
+     auth/restriction errors, selecting the first account that grants access.
+   - Pass `--account <alias>` to strictly pin a single account (no failover), or `--accounts a,b,...`
+     to bound the candidate pool to specific accounts. Set `[scheduling] allow_account_failover = false`
+     in `config.toml` if you want to disable automatic account switching.
+   - Same-account accelerator fallback (`--gpu auto --vram-gb N` / `--fallback-gpu`) combines with
+     cross-account failover: `rcx` tries the requested GPU across all enabled accounts first before
+     falling back to smaller accelerators.
 4. **Never** run `colab pay`, buy compute units or enable paid services. Never run `rcx auth login`,
    `rcx drive login`, `colab auth`, or `colab drivemount` yourself (they require interactive browser
    sign-in). If an account fails with `auth_failure`, ask the user to run `rcx auth login <alias>`.
@@ -65,21 +68,27 @@ rcx usage --json | rcx gpus --json           # independent per-account CU balanc
 rcx runs prune                               # dry-run cleanup of old local runs/<job>/ dirs (--apply)
 ```
 
-## Handling GPU scarcity, HTTP 503 & failures smartly
+## Handling GPU scarcity, HTTP 503, usage limits & automatic failover
 - Every provisioning error is classified (`failure_classification.kind` in `rcx status JOB --json`):
-  - `transient_capacity` / `concurrency_limit` / `network_failure`: retried with exponential backoff
-    and jitter up to `--capacity-wait MIN` (default 180 min; `0` = one pass). Timeouts reconcile
-    existing server sessions before retrying to avoid duplicate allocations.
+  - `transient_capacity` (HTTP 503) / `rate_limited` (HTTP 429 or GPU usage limit) /
+    `concurrency_limit` (HTTP 412) / `insufficient_cu` / `accelerator_ineligible` (HTTP 400) /
+    `auth_failure` / `account_restricted` / `network_failure`: when `--account` is not pinned and
+    `allow_account_failover = true` (default), `rcx` immediately releases the failed account's
+    reservation and tries the next enabled account, picking the first account that grants access.
+  - If **all** enabled accounts fail in a round with retryable capacity/usage/concurrency errors,
+    `rcx` backs off with exponential jitter up to `--capacity-wait MIN` (default 180 min) and
+    retries across all enabled accounts. Timeouts reconcile existing sessions before retrying to
+    prevent duplicate allocations.
   - `ambiguous_provider` (e.g. HTTP 503 on a brand-new account with no prior confirmed allocation):
-    bounded retries (`ambiguous_503_max_retries`), with actionable ToS/account verification hint.
-  - `rate_limited`: applies per-account cooldown and backs off.
-  - `accelerator_ineligible`: skips immediately to next same-account fallback accelerator.
-  - `auth_failure` / `account_restricted` / `insufficient_cu` / `permanent_config`: **fails fast**
-    immediately with `action_hint` (never spins for hours and never switches Colab accounts).
+    fails over to other enabled accounts immediately; if all accounts are ambiguous, caps retries
+    (`ambiguous_503_max_retries`) with an actionable ToS/verification hint.
+  - `permanent_config`: fails fast immediately (switching accounts cannot fix blocked secrets or
+    invalid flags).
 - Persistent per-`(account, accelerator)` circuit breakers automatically deprioritize repeatedly
-  failing GPUs when using `--gpu auto --vram-gb N`. Prefer `--gpu auto --vram-gb N` or explicit
-  `--fallback-gpu` whenever the workload supports multiple accelerators on the same account.
-- Check `rcx gpus --json` or `rcx capacity --json` to see open circuit breakers and recent outcomes.
+  failing GPUs when using `--gpu auto --vram-gb N`. Prefer omitting `--account` and passing
+  `--gpu auto --vram-gb N` or `--fallback-gpu` for maximum automatic availability.
+- Check `rcx gpus --json`, `rcx capacity --json`, or `rcx status JOB --json` (`account_failover`) to
+  inspect failover history, circuit breakers, and per-account balances.
 
 ## Concurrent research workloads & queuing
 - Independently authorized experiments can run concurrently across eligible accounts plus local Apple

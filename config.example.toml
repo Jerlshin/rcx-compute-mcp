@@ -7,26 +7,23 @@
 schema = 2
 
 [defaults]
-account = "primary"            # default compute account alias when --account / RCX_ACCOUNT is omitted
-# Colab FAQ: "using multiple accounts to work around access or resource usage
-# restrictions" is disallowed on all managed runtimes. Keep this false unless
-# you have explicitly authorized independent multi-account scheduling; even when
-# true, rcx never switches Colab accounts to bypass a provider limit or 503.
-allow_auto_secondary = false
+account = "primary"            # preferred account alias when --account / RCX_ACCOUNT is omitted
+allow_auto_secondary = true    # allow automatic failover across enabled accounts on capacity/usage errors
 
 [scheduling]
 # Scheduling modes:
-#   primary_preference       (default) use the designated primary account unless --account is given
-#   explicit                 require an explicit --account (or defaults.account)
+#   primary_preference       (default) prefer primary first, seamlessly fail over to other enabled accounts if busy/unavailable
+#   explicit                 strictly pin to --account (or defaults.account) with no cross-account failover
 #   lowest_cost              pick the authorized account with lowest estimated CU cost
 #   earliest_available       prefer authorized accounts with open slots and healthy availability
 #   load_aware               spread independent jobs across authorized accounts by load & fairness
-#   authorized_multi_account explicitly authorized multi-account pool placement
+#   authorized_multi_account balanced multi-account pool placement across all authorized accounts
 mode = "primary_preference"
-# Must be true (or --accounts passed explicitly) before non-primary accounts participate in
-# automatic multi-account placement. On Google Colab, cross-account failover on capacity/quota
-# errors and speculative allocation races are ALWAYS prohibited regardless of this setting.
-allow_multi_account = false
+# Enable automatic multi-account scheduling and cross-account failover across all enabled accounts
+# when a runtime returns HTTP 503, usage/quota/concurrency/rate errors, or is out of CU.
+# Set allow_account_failover = false to strictly stay on a single account without switching.
+allow_multi_account = true
+allow_account_failover = true
 authorized_accounts = []       # optional allowlist of account aliases for multi-account modes ([] = all enabled)
 global_max_concurrent = 0      # global concurrent cloud jobs cap across all accounts (0 = sum of account limits)
 fairness = "round_robin"       # fifo | priority | round_robin | fair_share

@@ -78,10 +78,11 @@ rcx config migrate --json
 What `rcx config migrate` does:
 1. Acquires an exclusive lock (`state/config.lock`).
 2. Writes a verbatim backup copy (`0600`) to `state/config-backups/config-<timestamp>.toml`.
-3. Sets `schema = 2`, ensures `[scheduling]` and `[resilience]` sections exist with conservative
-   fail-closed defaults (`mode = "primary_preference"`, `allow_multi_account = false`), normalizes
-   per-account `enabled`, `role`, `provider`, and `priority`, and migrates legacy
-   `[budget.monthly_cu].<account>` entries cleanly without duplicating or dropping keys.
+3. Sets `schema = 2`, ensures `[scheduling]` and `[resilience]` sections exist (`mode = "primary_preference"`,
+   `allow_multi_account = true`, `allow_account_failover = true` for seamless cross-account failover;
+   opt out anytime with `allow_account_failover = false`), normalizes per-account `enabled`, `role`,
+   `provider`, and `priority`, and migrates legacy `[budget.monthly_cu].<account>` entries cleanly
+   without duplicating or dropping keys.
 4. Round-trip parses the rendered TOML with `tomllib.loads()` and runs `registry.validate()`.
 5. Atomically replaces `config.toml` (`os.replace`, mode `0600`).
 

@@ -22,10 +22,10 @@
 | `mcp_server.py` | optional zero-dependency JSON-RPC 2.0 stdio MCP server adapter (`rcx mcp serve`) delegating directly to RCX core |
 | `paths.py`, `config.py` | layout and schema v2 settings (backwards compatible with v1). Anchors state to the *real* home directory so agents running with isolated `$HOME` wrappers share one install; prevents phantom example accounts when user defines `[accounts.*]`. |
 | `registry.py` | dynamic N-account registry (`add`, `remove`, `enable`, `disable`, `update`, `validate`), safe round-trip-validated TOML serialization under `state/config.lock`, automatic `0600` backups, idempotent v1→v2 `migrate_config`, and `rollback_config`. |
-| `provider.py` | provider abstraction (`ComputeProvider`, `ProviderCapabilities`, `ColabProvider`, injectable `ProviderRegistry`). `ColabProvider` hardcodes cross-account failover, speculative provisioning, parallel races, and first-available selection to `False`, and performs timeout session reconciliation. |
-| `failures.py` | canonical 10-class `FailureKind` taxonomy, smart HTTP 503/412 disambiguation, exponential backoff with jitter, persistent circuit breakers (`circuit_breakers`), and TTL availability cache (`availability_cache`). |
+| `provider.py` | provider abstraction (`ComputeProvider`, `ProviderCapabilities`, `ColabProvider`, injectable `ProviderRegistry`). `ColabProvider` honors `[scheduling] allow_account_failover` and `allow_multi_account` for sequential first-available selection (never parallel races) and performs timeout session reconciliation. |
+| `failures.py` | canonical 10-class `FailureKind` taxonomy, smart HTTP 503/412/429/usage-limit classification, configurable cross-account failover permissions, exponential backoff with jitter, persistent circuit breakers (`circuit_breakers`), and TTL availability cache (`availability_cache`). |
 | `inventory.py` | centralized fleet resource inventory (`inspect_account`, bounded concurrent `probe_all`, `local_inventory`, `fleet_summary`) with strictly independent per-account accounting and observability-only aggregates. |
-| `scheduler.py` | explainable, auditable compute scheduler supporting 6 modes (`explicit`, `primary_preference`, `lowest_cost`, `earliest_available`, `load_aware`, `authorized_multi_account`), breaker-aware accelerator ordering, fail-closed Colab anti-circumvention checks, and provider-agnostic `select_first_available_authorized()`. |
+| `scheduler.py` | explainable, auditable compute scheduler supporting 6 modes (`explicit`, `primary_preference`, `lowest_cost`, `earliest_available`, `load_aware`, `authorized_multi_account`), breaker-aware accelerator ordering, failover pool ranking (`fallback_accounts`), and sequential `select_first_available_authorized()`. |
 | `queue_mgr.py` | atomic SQLite `BEGIN IMMEDIATE` CU/slot reservations (per-account + global caps, reserve protection, stale expiry) and durable priority queue (`fifo`, `priority`, `round_robin`, `fair_share`, dead-claimer recovery). |
 | `colabcli.py` | the only place that calls the official CLI. Sets per-alias keyring profile, per-alias session file (`--config`), and real `HOME`; atomic `eligibility()` cache; verified release with endpoint discovery fallback. |
 | `rcx_keyring` | keyring backend. Namespaces the CLI's Keychain entry per account alias (`research-compute/colab/<alias>/google-colab-cli`) and **fails closed** when no valid profile is set. |
@@ -106,12 +106,15 @@ Other agents' credentials (Antigravity's `~/.gemini`, Claude Code and Codex conf
    access); an incomplete upload is waited for, a mismatch is `refused`. For a secondary job, rcx
    then shares exactly that dataset version read-only and creates the secondary's shortcut, and
    verifies the secondary's own view (RUNBOOK §5). Any failure: `refused`, nothing allocated.
-1. **Provision.** The engine takes a per-account lock and reads a fresh, provider-reported balance
-   and concurrency. It then re-runs the budget check for each accelerator. Eligibility comes from
-   the provider's `ccu-info`. If the check fails, the job is `refused` and nothing is allocated.
-   Otherwise the engine runs `colab new --gpu X` and records the runtime's endpoint. If the
-   accelerator is unavailable, it tries the next `--fallback-gpu` on the **same account**; it
-   never switches accounts.
+1. **Provision.** For each candidate accelerator and candidate account (starting with the selected
+   account, then failover accounts when `--account` is not pinned and `allow_account_failover = true`),
+   the engine takes a per-account lock, reads a fresh provider-reported balance and concurrency,
+   re-runs the budget check, and acquires an atomic SQLite reservation. If an account returns HTTP
+   503, a usage/rate/concurrency limit, insufficient CU, ineligibility, or auth/restriction errors,
+   the pending reservation is released immediately and the engine seamlessly tries the next enabled
+   account — picking the **first account that grants access** and rewriting remote job paths cleanly
+   (preserving zero primary tokens on secondary runtimes). If all candidate accounts fail in a round,
+   it backs off with exponential jitter and retries until the deadline.
 2. **Probe, then commit.** The engine measures the real burn rate (the provider's rate after minus
    before). If max_hours × the real rate exceeds the job budget, it releases the runtime right away (`aborted`).
 3. **Upload.** The snapshot is split into 24 MB parts, plus `job.json`, `runner.py` and an

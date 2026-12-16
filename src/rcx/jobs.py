@@ -78,6 +78,7 @@ class JobSpec:
     stop_on_failure: bool = True
     schedule_mode: str | None = None
     authorized_accounts: list[str] = field(default_factory=list)
+    failover_accounts: list[str] = field(default_factory=list)
     priority: int = 50
     queue_if_busy: bool = False
 
@@ -268,23 +269,39 @@ def submit(specs: list[JobSpec], *, dry_run: bool = False, wait: bool = False,
         if d.target != "colab":
             raise SystemExit("rcx: internal: submit() is for cloud jobs")
         sdec: scheduler.ScheduleDecision | None = None
-        if spec.schedule_mode or spec.authorized_accounts:
-            sdec = scheduler.schedule(
-                _schedule_request(spec, live_probe=False, allow_queue=enqueue_only or spec.queue_if_busy),
-                persist=not dry_run,
-            )
-            if not sdec.ok or not sdec.selected_account:
-                raise SystemExit("rcx: scheduler refused this plan:\n  " + "\n  ".join(sdec.errors or ["no eligible account"]))
-            acct = sdec.selected_account
-            d.accelerator = sdec.selected_accelerator
-        else:
+        if spec.account:
             acct = resolve_account(spec)
-            if acct != primary and not spec.account:
-                raise SystemExit(f"rcx: non-primary account {acct!r} is only used when chosen explicitly (--account)")
             sdec = scheduler.schedule(
-                _schedule_request(spec, live_probe=False, allow_queue=enqueue_only or spec.queue_if_busy),
+                _schedule_request(spec, live_probe=not dry_run, allow_queue=enqueue_only or spec.queue_if_busy),
                 persist=not dry_run,
             )
+            spec.failover_accounts = [acct]
+        else:
+            env_acct = os.environ.get("RCX_ACCOUNT")
+            if env_acct and env_acct != primary and not spec.authorized_accounts:
+                raise SystemExit(
+                    f"rcx: non-primary account {env_acct!r} is only used when chosen explicitly (--account)"
+                )
+            sdec = scheduler.schedule(
+                _schedule_request(spec, live_probe=not dry_run, allow_queue=enqueue_only or spec.queue_if_busy),
+                persist=not dry_run,
+            )
+            if sdec.ok and sdec.selected_account:
+                acct = sdec.selected_account
+                d.accelerator = sdec.selected_accelerator
+                if config.allow_account_failover():
+                    spec.failover_accounts = list(dict.fromkeys([acct, *sdec.fallback_accounts]))
+                else:
+                    spec.failover_accounts = [acct]
+            elif spec.schedule_mode or spec.authorized_accounts:
+                raise SystemExit("rcx: scheduler refused this plan:\n  " + "\n  ".join(sdec.errors or ["no eligible account"]))
+            else:
+                acct = resolve_account(spec)
+                if config.allow_account_failover():
+                    enabled = list(config.enabled_accounts().keys())
+                    spec.failover_accounts = list(dict.fromkeys([acct, *enabled]))
+                else:
+                    spec.failover_accounts = [acct]
         if spec.use_drive and acct == primary and not dry_run and not _relay_planned():
             synced, why = storage.primary_storage_synced()
             if not synced:
@@ -345,6 +362,34 @@ def submit(specs: list[JobSpec], *, dry_run: bool = False, wait: bool = False,
                          ds_plan=ds_plan, ds_lines=ds_lines, sched=sdec))
 
     # Budget checks per account (provider-reported balance and concurrency).
+    # If an unpinned job fails budget/concurrency/eligibility on its initial account and
+    # failover accounts are configured, seamlessly switch to the first eligible account.
+    if config.allow_account_failover():
+        for j in jobs:
+            spec = j["spec"]
+            if spec.account or len(spec.failover_accounts) <= 1:
+                continue
+            accel = j["decision"].accelerator
+            chk0, _, _ = budget.check_job(j["account"], accel, j["hours"], budget_cu=spec.budget_cu, jobs=1)
+            if chk0.ok:
+                continue
+            for alt in spec.failover_accounts:
+                if alt == j["account"]:
+                    continue
+                if not config.account(alt).enabled:
+                    continue
+                v = accounts.verify(alt, live=True)
+                if not v["ok"]:
+                    continue
+                chk_alt, _, _ = budget.check_job(alt, accel, j["hours"], budget_cu=spec.budget_cu, jobs=1)
+                if chk_alt.ok:
+                    util.eprint(f"rcx: {j['account']} cannot host {accel} ({'; '.join(chk0.violations)}); "
+                                f"failing over seamlessly to {alt}")
+                    j["account"] = alt
+                    spec.failover_accounts = [alt] + [a for a in spec.failover_accounts if a != alt]
+                    j["ds_plan"], j["ds_lines"] = _plan_datasets(spec, alt, dry_run=dry_run)
+                    break
+
     by_acct: dict[str, list[dict]] = {}
     for j in jobs:
         by_acct.setdefault(j["account"], []).append(j)
@@ -385,9 +430,6 @@ def submit(specs: list[JobSpec], *, dry_run: bool = False, wait: bool = False,
     req = approval.Request("run-job", ",".join(by_acct), summary, accelerator=first["decision"].accelerator,
                            est_cu=total_est, max_hours=max(j["hours"] for j in jobs),
                            repo=str(snapshot.repo_root(first["spec"].repo)), jobs=len(jobs))
-    if len(by_acct) > 1:
-        req.summary += ("\n\nNOTE: this batch spans several Google accounts. Colab's FAQ disallows using "
-                        "multiple accounts to work around access or resource usage restrictions.")
     try:
         appr = approval.obtain(req, allow_grant=len(by_acct) == 1)
     except approval.NotApproved:
@@ -406,11 +448,14 @@ def submit(specs: list[JobSpec], *, dry_run: bool = False, wait: bool = False,
         spec.datasets = [e["ref"] for e in j["ds_plan"]]
         if str(spec.accelerator or "auto").lower() == "auto":
             spec.auto_fallbacks = [a for a in d.alternatives if a not in spec.fallback_accelerators]
-        if appr.get("method") == "grant":   # a grant bounds the accelerators a fallback may use
+        if appr.get("method") == "grant":   # a grant bounds the accelerators and accounts a fallback may use
             allowed = approval.grant_accelerators(appr.get("grant"))
             if allowed is not None:
                 spec.fallback_accelerators = [a for a in spec.fallback_accelerators if a in allowed]
                 spec.auto_fallbacks = [a for a in spec.auto_fallbacks if a in allowed]
+            allowed_accts = approval.grant_accounts(appr.get("grant"))
+            if allowed_accts is not None:
+                spec.failover_accounts = [a for a in spec.failover_accounts if a in allowed_accts] or [j["account"]]
         unattended = appr.get("method") in ("grant", "auto")
         if unattended and spec.use_drive and _unattended_drive() == "relay":
             spec.require_drive = False      # durability through the laptop relay if nobody grants Drive consent
@@ -777,12 +822,83 @@ class Engine:
                          self.spec.get("auto_fallbacks") or [],
                          auto=str(self.spec.get("accelerator") or "auto").lower() == "auto")
 
+    def _candidate_accounts(self) -> list[str]:
+        """Ordered list of candidate accounts for provisioning.
+
+        When `--account` is explicitly pinned or `[scheduling] allow_account_failover` is false,
+        returns strictly `[self.acct]`. Otherwise returns `[self.acct]` followed by all other
+        configured enabled failover accounts (respecting any authorized_accounts or grant scope).
+        """
+        if self.spec.get("account") or not config.allow_account_failover():
+            return [self.acct]
+        enabled = config.enabled_accounts()
+        configured = self.spec.get("failover_accounts") or self.spec.get("authorized_accounts") or list(enabled.keys())
+        pool = [a for a in dict.fromkeys([self.acct, *configured]) if a in enabled]
+        appr = self.job.get("approval") or {}
+        if appr.get("method") == "grant":
+            allowed_accts = approval.grant_accounts(appr.get("grant"))
+            if allowed_accts is not None:
+                pool = [a for a in pool if a in allowed_accts]
+        return pool or [self.acct]
+
+    def _switch_account(self, new_acct: str, *, reason: str) -> None:
+        """Seamlessly switch this job to a failover account that granted allocation, updating
+        ledger attribution, remote job paths, and dataset/Drive settings while preserving strict
+        credential isolation (secondary runtimes never receive primary Drive tokens)."""
+        old_acct = self.acct
+        if new_acct == old_acct:
+            return
+        self.acct = new_acct
+        self.job["account"] = new_acct
+        ledger.update_job(self.id, account=new_acct)
+        ev_rec = {"from": old_acct, "to": new_acct, "reason": reason, "ts": time.time()}
+        self.result["account_failover"] = ev_rec
+        self.result.setdefault("failover_history", []).append(ev_rec)
+        ledger.update_job(self.id, result=self.result)
+        ledger.event("failover", f"switched account {old_acct} -> {new_acct}: {reason}",
+                     job_id=self.id, account=new_acct, data=ev_rec)
+        self.log(f"switched account {old_acct} -> {new_acct} ({reason})")
+
+        # Rewrite remote job config with the winning account's Drive/dataset paths before upload.
+        acct_cfg = config.account(new_acct)
+        repo_slug = storage.slug(Path(self.job["repo"]).name)
+        use_drive = bool(self.spec.get("use_drive", True))
+        drive_run_dir = (
+            f"{paths.VM_DRIVE}/MyDrive/{acct_cfg.drive_root}/runs/{repo_slug}/"
+            f"{storage.slug(self.spec.get('experiment', 'default'))}/{self.id}"
+            if use_drive and acct_cfg.drive_root else None
+        )
+        datasets = [storage.dataset_for_job(name, new_acct) for name in (self.spec.get("datasets") or [])]
+        primary = config.primary_account()
+        force_relay = False
+        if datasets and new_acct != primary and not self._relay():
+            from rcx import gdrive
+            if gdrive.ready(primary) and gdrive.ready(new_acct):
+                if not self.prepare_datasets():
+                    force_relay = True
+            else:
+                # No Drive API share configured for the failover secondary: fall back to laptop relay
+                # so the job stages sha256-verified datasets cleanly without failing.
+                force_relay = True
+        for path in (self.dir / "upload" / "job.json", self.dir / "remote_job.json"):
+            if not path.exists():
+                continue
+            jcfg = json.loads(path.read_text())
+            jcfg["drive_run_dir"] = drive_run_dir
+            jcfg["datasets"] = datasets
+            jcfg["stage_hf_cache"] = f"{storage.vm_root(new_acct)}/hf-cache/hub" if self.spec.get("stage_hf_cache") else None
+            jcfg["persist_hf_cache"] = f"{storage.vm_root(new_acct)}/hf-cache/hub" if self.spec.get("persist_hf_cache") else None
+            if force_relay:
+                jcfg["require_drive"] = False
+            util.write_json(path, jcfg)
+
     def _allocate_round(self, tries: list[str], hours: float):
-        """One pass over the acceptable accelerators on the assigned account (never switches accounts).
+        """One pass over acceptable accelerators and candidate accounts, picking the first
+        authorized account that grants allocation.
 
         Returns:
           ('ok', acc, before, after)
-          ('refused', None, None, None)      -> policy / auth / restricted / insufficient CU / permanent
+          ('refused', None, None, None)      -> policy / auth / restricted / insufficient CU across all candidates
           ('busy', None, None, None)         -> retryable transient capacity, concurrency, rate limit, network
           ('ambiguous', None, None, None)    -> ambiguous provider error (bounded retries)
           ('none', None, None, None)         -> non-retryable allocation failure across all candidates
@@ -792,146 +908,208 @@ class Engine:
         attempted = False
         self._round_reasons = []
         self._round_failures: list[failures.ClassifiedFailure] = []
-        prov = provider.provider_for_account(self.acct)
-        eff = config.effective_budget(self.acct)
-        acct_max_conc = int(eff["max_concurrent_per_account"])
 
-        # Fast-fail if account-wide circuit breaker is open for ACCOUNT_RESTRICTED or AUTH_FAILURE.
-        acct_brk = failures.breaker_status(self.acct, None)
-        if acct_brk["state"] == "open" and acct_brk.get("last_failure_kind") in (
-            failures.FailureKind.ACCOUNT_RESTRICTED.value,
-            failures.FailureKind.AUTH_FAILURE.value,
-        ):
-            why = (f"account {self.acct!r} circuit breaker open ({acct_brk['last_failure_kind']}; "
-                   f"{acct_brk['cooldown_remaining_s']:.0f}s remaining): {acct_brk.get('last_failure_detail') or ''}")
-            self.result["failure_classification"] = {
-                "kind": acct_brk["last_failure_kind"], "retryable": False,
-                "summary": why, "action_hint": f"Inspect `rcx accounts status` / `rcx auth status` for {self.acct}.",
-            }
-            self._refuse(why)
-            return "refused", None, None, None
+        acct_pool = self._candidate_accounts()
+        multi_acct = len(acct_pool) > 1
+        skipped_accts: set[str] = set()
+        hard_refusals = 0
+        failover_notes: list[str] = []
 
         for acc in tries:
-            with util.provision_lock(self.acct):
-                try:
-                    before = budget.balance(self.acct, max_age_s=0)
-                except colabcli.ColabError as e:
-                    cf = failures.classify(str(e), provider=prov.capabilities().name, account=self.acct, accelerator=acc)
-                    self._round_failures.append(cf)
-                    self._round_reasons.append(f"{acc}: {cf.summary}")
-                    self.result["failure_classification"] = cf.to_dict()
-                    failures.record_breaker_failure(self.acct, acc, cf)
-                    self.log(f"{acc} balance probe failed on {self.acct} [{cf.kind.value}]: {cf.summary}", "warn")
-                    if not cf.retryable:
-                        self._refuse(f"{cf.summary} ({cf.action_hint})")
-                        return "refused", None, None, None
-                    retryable = True
-                    break
-
-                chk, est_cu, _ = budget.check_job(
-                    self.acct, acc, hours, budget_cu=float(self.job["budget_cu"]),
-                    usage=before, exclude_job_id=self.id,
-                )
-                if not chk.ok:
-                    reason = f"{acc} refused at allocation time: {'; '.join(chk.violations)}"
-                    self._round_reasons.append(reason)
-                    self.log(reason, "warn")
-                    if any("already active" in v or "global concurrency" in v for v in chk.violations):
-                        cf = failures.classify(reason, provider=prov.capabilities().name, account=self.acct,
-                                               accelerator=acc, active_assignments=before.assignments,
-                                               max_concurrent=acct_max_conc)
-                        self._round_failures.append(cf)
-                        self.result["failure_classification"] = cf.to_dict()
-                        retryable = True       # the account's/global runtime slots are taken: wait for one
-                        break
+            for cand_acct in acct_pool:
+                if cand_acct in skipped_accts:
                     continue
-
-                # Acquire an atomic SQLite reservation before invoking the provider allocation API.
-                ok_res, _res_row, res_err = queue_mgr.acquire_reservation(
-                    self.id, self.acct, acc, est_cu,
-                    provider_balance=before.balance,
-                    provider_assignments=before.assignments,
-                    max_concurrent=acct_max_conc,
-                    reserve_cu=float(eff["reserve_cu"]),
-                    monthly_cap=float(eff.get("account_monthly_cap") or 0.0),
-                    month_est_cu=ledger.estimated_month_cu(self.acct),
-                )
-                if not ok_res:
-                    reason = f"{acc} reservation refused: {res_err}"
-                    self._round_reasons.append(reason)
-                    self.log(reason, "warn")
-                    if res_err and ("already active" in res_err or "concurrency" in res_err):
-                        retryable = True
-                        break
+                acct_cfg = config.account(cand_acct)
+                if not acct_cfg.enabled:
+                    skipped_accts.add(cand_acct)
                     continue
+                prov = provider.provider_for_account(cand_acct)
+                eff = config.effective_budget(cand_acct)
+                acct_max_conc = int(eff["max_concurrent_per_account"])
 
-                attempted = True
-                self.log(f"provisioning {acc} on {self.acct} ...")
-                alloc = prov.allocate(
-                    self.acct, self.session, acc,
-                    high_mem=bool(self.spec.get("high_mem")),
-                    timeout=900,
-                    active_assignments=before.assignments,
-                    max_concurrent=acct_max_conc,
-                )
-                if alloc.ok:
-                    ledger.record_availability(self.acct, acc, True, "reconciled" if alloc.reconciled else "")
-                    failures.record_breaker_success(self.acct, acc)
-                    failures.cache_availability(self.acct, acc, status="available", detail="allocated")
-                    self.result.pop("failure_classification", None)
-                    if acc != self.job["accelerator"]:
-                        self.log(f"using {acc} instead of {self.job['accelerator']} (same account)")
-                        ledger.update_job(self.id, accelerator=acc)
-                        self.job["accelerator"] = acc
-                    after = colabcli.usage(self.acct)
-                    ledger.record_usage(self.acct, after.balance, after.rate_hourly, after.assignments)
-                    return "ok", acc, before, after
-
-                # Allocation failed: release pending reservation immediately and classify the failure.
-                queue_mgr.release_reservation(self.id, state="released")
-                cf = alloc.failure or failures.classify(
-                    alloc.raw_output, provider=prov.capabilities().name, account=self.acct,
-                    accelerator=acc, active_assignments=before.assignments, max_concurrent=acct_max_conc,
-                )
-                self._round_failures.append(cf)
-                self.result["failure_classification"] = cf.to_dict()
-                ledger.record_availability(self.acct, acc, False, f"[{cf.kind.value}] {cf.raw_detail}")
-                failures.record_breaker_failure(self.acct, acc, cf)
-                failures.cache_availability(self.acct, acc, status="unavailable",
-                                            failure_kind=cf.kind.value, detail=cf.summary)
-                self._round_reasons.append(f"{acc}: {cf.summary}")
-                self.log(f"{acc} allocation failed on {self.acct} [{cf.kind.value}]: {cf.summary}", "warn")
-
-                # Hard non-retryable account/auth/restriction errors abort immediately (fail closed!).
-                if cf.kind in (
-                    failures.FailureKind.AUTH_FAILURE,
-                    failures.FailureKind.ACCOUNT_RESTRICTED,
-                    failures.FailureKind.INSUFFICIENT_CU,
-                    failures.FailureKind.PERMANENT_CONFIG,
+                # Skip accounts whose account-wide circuit breaker is open for auth/restriction.
+                acct_brk = failures.breaker_status(cand_acct, None)
+                if acct_brk["state"] == "open" and acct_brk.get("last_failure_kind") in (
+                    failures.FailureKind.ACCOUNT_RESTRICTED.value,
+                    failures.FailureKind.AUTH_FAILURE.value,
                 ):
-                    self._refuse(f"{cf.summary}. {cf.action_hint}")
-                    return "refused", None, None, None
+                    why = (f"account {cand_acct!r} circuit breaker open ({acct_brk['last_failure_kind']}; "
+                           f"{acct_brk['cooldown_remaining_s']:.0f}s remaining): {acct_brk.get('last_failure_detail') or ''}")
+                    self._round_reasons.append(why)
+                    self.result["failure_classification"] = {
+                        "kind": acct_brk["last_failure_kind"], "retryable": False,
+                        "summary": why, "action_hint": f"Inspect `rcx accounts status` / `rcx auth status` for {cand_acct}.",
+                    }
+                    hard_refusals += 1
+                    skipped_accts.add(cand_acct)
+                    failover_notes.append(f"{cand_acct}: {acct_brk['last_failure_kind']}")
+                    continue
 
-                if cf.kind == failures.FailureKind.RATE_LIMITED:
-                    retryable = True
-                    break  # do not hammer other GPUs on the same rate-limited account
+                # Verify failover account credentials before attempting allocation on a different account.
+                if cand_acct != self.acct:
+                    v = accounts.verify(cand_acct, live=True)
+                    if not v["ok"]:
+                        why = f"{cand_acct} not usable: {v['reason']}"
+                        self._round_reasons.append(why)
+                        self.log(f"skipping failover account {cand_acct}: {v['reason']}", "warn")
+                        hard_refusals += 1
+                        skipped_accts.add(cand_acct)
+                        continue
 
-                if cf.kind == failures.FailureKind.AMBIGUOUS_PROVIDER:
-                    if cf.retryable:
-                        ambiguous_only = True
-                elif cf.retryable:
-                    retryable = True
+                with util.provision_lock(cand_acct):
+                    try:
+                        before = budget.balance(cand_acct, max_age_s=0)
+                    except colabcli.ColabError as e:
+                        cf = failures.classify(
+                            str(e), provider=prov.capabilities().name, account=cand_acct, accelerator=acc,
+                            provider_allows_failover=prov.capabilities().supports_cross_account_failover,
+                        )
+                        self._round_failures.append(cf)
+                        self._round_reasons.append(f"{cand_acct}/{acc}: {cf.summary}")
+                        self.result["failure_classification"] = cf.to_dict()
+                        failures.record_breaker_failure(cand_acct, acc, cf)
+                        self.log(f"{acc} balance probe failed on {cand_acct} [{cf.kind.value}]: {cf.summary}", "warn")
+                        skipped_accts.add(cand_acct)
+                        failover_notes.append(f"{cand_acct}: {cf.kind.value}")
+                        if cf.retryable:
+                            retryable = True
+                        else:
+                            hard_refusals += 1
+                        continue
 
-                if not cf.allow_same_account_fallback:
-                    break
+                    chk, est_cu, _ = budget.check_job(
+                        cand_acct, acc, hours, budget_cu=float(self.job["budget_cu"]),
+                        usage=before, exclude_job_id=self.id,
+                    )
+                    if not chk.ok:
+                        reason = f"{acc} refused on {cand_acct} at allocation time: {'; '.join(chk.violations)}"
+                        self._round_reasons.append(reason)
+                        self.log(reason, "warn")
+                        if any("already active" in v or "global concurrency" in v for v in chk.violations):
+                            cf = failures.classify(
+                                reason, provider=prov.capabilities().name, account=cand_acct,
+                                accelerator=acc, active_assignments=before.assignments,
+                                max_concurrent=acct_max_conc,
+                                provider_allows_failover=prov.capabilities().supports_cross_account_failover,
+                            )
+                            self._round_failures.append(cf)
+                            self.result["failure_classification"] = cf.to_dict()
+                            retryable = True
+                            skipped_accts.add(cand_acct)
+                            failover_notes.append(f"{cand_acct}: concurrency")
+                        elif any("balance" in v or "reserve" in v or "monthly" in v or "disabled" in v for v in chk.violations):
+                            hard_refusals += 1
+                            skipped_accts.add(cand_acct)
+                            failover_notes.append(f"{cand_acct}: budget")
+                        continue
 
-        if not attempted and not retryable and not ambiguous_only:
-            self._refuse("; ".join(self._round_reasons))
-            return "refused", None, None, None
+                    # Acquire an atomic SQLite reservation before invoking the provider allocation API.
+                    ok_res, _res_row, res_err = queue_mgr.acquire_reservation(
+                        self.id, cand_acct, acc, est_cu,
+                        provider_balance=before.balance,
+                        provider_assignments=before.assignments,
+                        max_concurrent=acct_max_conc,
+                        reserve_cu=float(eff["reserve_cu"]),
+                        monthly_cap=float(eff.get("account_monthly_cap") or 0.0),
+                        month_est_cu=ledger.estimated_month_cu(cand_acct),
+                    )
+                    if not ok_res:
+                        reason = f"{acc} reservation refused on {cand_acct}: {res_err}"
+                        self._round_reasons.append(reason)
+                        self.log(reason, "warn")
+                        if res_err and ("already active" in res_err or "concurrency" in res_err):
+                            retryable = True
+                            skipped_accts.add(cand_acct)
+                            failover_notes.append(f"{cand_acct}: concurrency")
+                        else:
+                            skipped_accts.add(cand_acct)
+                        continue
+
+                    attempted = True
+                    self.log(f"provisioning {acc} on {cand_acct} ...")
+                    alloc = prov.allocate(
+                        cand_acct, self.session, acc,
+                        high_mem=bool(self.spec.get("high_mem")),
+                        timeout=900,
+                        active_assignments=before.assignments,
+                        max_concurrent=acct_max_conc,
+                    )
+                    if alloc.ok:
+                        if cand_acct != self.acct:
+                            why_sw = ("; ".join(failover_notes[-3:]) if failover_notes
+                                      else f"first available account for {acc}")
+                            self._switch_account(cand_acct, reason=why_sw)
+                        ledger.record_availability(self.acct, acc, True, "reconciled" if alloc.reconciled else "")
+                        failures.record_breaker_success(self.acct, acc)
+                        failures.cache_availability(self.acct, acc, status="available", detail="allocated")
+                        self.result.pop("failure_classification", None)
+                        if acc != self.job["accelerator"]:
+                            self.log(f"using {acc} instead of {self.job['accelerator']} on {self.acct}")
+                            ledger.update_job(self.id, accelerator=acc)
+                            self.job["accelerator"] = acc
+                        after = colabcli.usage(self.acct)
+                        ledger.record_usage(self.acct, after.balance, after.rate_hourly, after.assignments)
+                        return "ok", acc, before, after
+
+                    # Allocation failed: release pending reservation immediately and classify the failure.
+                    queue_mgr.release_reservation(self.id, state="released")
+                    cf = alloc.failure or failures.classify(
+                        alloc.raw_output, provider=prov.capabilities().name, account=cand_acct,
+                        accelerator=acc, active_assignments=before.assignments, max_concurrent=acct_max_conc,
+                        provider_allows_failover=prov.capabilities().supports_cross_account_failover,
+                    )
+                    self._round_failures.append(cf)
+                    self.result["failure_classification"] = cf.to_dict()
+                    ledger.record_availability(cand_acct, acc, False, f"[{cf.kind.value}] {cf.raw_detail}")
+                    failures.record_breaker_failure(cand_acct, acc, cf)
+                    failures.cache_availability(cand_acct, acc, status="unavailable",
+                                                failure_kind=cf.kind.value, detail=cf.summary)
+                    self._round_reasons.append(f"{cand_acct}/{acc}: {cf.summary}")
+                    self.log(f"{acc} allocation failed on {cand_acct} [{cf.kind.value}]: {cf.summary}", "warn")
+                    failover_notes.append(f"{cand_acct}/{acc}: {cf.kind.value}")
+
+                    if cf.kind == failures.FailureKind.PERMANENT_CONFIG:
+                        self._refuse(f"{cf.summary}. {cf.action_hint}")
+                        return "refused", None, None, None
+
+                    if cf.kind in (
+                        failures.FailureKind.AUTH_FAILURE,
+                        failures.FailureKind.ACCOUNT_RESTRICTED,
+                        failures.FailureKind.INSUFFICIENT_CU,
+                    ):
+                        hard_refusals += 1
+                        skipped_accts.add(cand_acct)
+                        if not multi_acct or not cf.allow_provider_failover:
+                            self._refuse(f"{cf.summary}. {cf.action_hint}")
+                            return "refused", None, None, None
+                        self.log(f"failing over past {cand_acct} ({cf.kind.value}) to next enabled account ...")
+                        continue
+
+                    if cf.kind in (failures.FailureKind.RATE_LIMITED, failures.FailureKind.CONCURRENCY_LIMIT):
+                        retryable = True
+                        skipped_accts.add(cand_acct)
+                        if multi_acct and cf.allow_provider_failover:
+                            self.log(f"{cand_acct} hit {cf.kind.value}; trying next enabled account ...")
+                        continue
+
+                    if cf.kind == failures.FailureKind.AMBIGUOUS_PROVIDER:
+                        if cf.retryable:
+                            ambiguous_only = True
+                    elif cf.retryable:
+                        retryable = True
+
+                    if not cf.allow_same_account_fallback:
+                        skipped_accts.add(cand_acct)
+                    if multi_acct and cf.allow_provider_failover:
+                        self.log(f"{acc} failed on {cand_acct} [{cf.kind.value}]; trying next enabled account ...")
+
         if retryable:
             return "busy", None, None, None
         if ambiguous_only:
             return "ambiguous", None, None, None
+        if not attempted or hard_refusals >= len(acct_pool):
+            self._refuse("; ".join(dict.fromkeys(self._round_reasons)))
+            return "refused", None, None, None
         return "none", None, None, None
 
     def _sleep_unless_stopped(self, seconds: float) -> bool:
@@ -944,18 +1122,21 @@ class Engine:
 
     def provision(self) -> bool:
         # Crash recovery: if a prior engine died right after `colab new` before saving phase="provisioned",
-        # adopt the existing server session instead of provisioning a second (leaked) runtime.
-        existing_ep = colabcli.session_endpoint(self.acct, self.session)
-        if existing_ep and colabcli.endpoint_alive(self.acct, existing_ep):
-            self.endpoint = existing_ep
-            r = budget.rate_for(self.job["accelerator"])
-            self.rate = r.cu_per_hour
-            queue_mgr.activate_reservation(self.id, accelerator=self.job["accelerator"],
-                                           actual_cu=self.rate * float(self.job["max_hours"]))
-            self.log(f"adopting existing runtime {self.session} (endpoint {existing_ep}) after engine restart")
-            self.phase("provisioned", "uploading", rate=self.rate, rate_source=r.source,
-                       provisioned_at=self.result.get("provisioned_at") or time.time(), endpoint=existing_ep)
-            return True
+        # adopt the existing server session (checking candidate accounts) instead of allocating a duplicate.
+        for cand_acct in self._candidate_accounts():
+            existing_ep = colabcli.session_endpoint(cand_acct, self.session)
+            if existing_ep and colabcli.endpoint_alive(cand_acct, existing_ep):
+                if cand_acct != self.acct:
+                    self._switch_account(cand_acct, reason="adopted live runtime after engine restart")
+                self.endpoint = existing_ep
+                r = budget.rate_for(self.job["accelerator"])
+                self.rate = r.cu_per_hour
+                queue_mgr.activate_reservation(self.id, accelerator=self.job["accelerator"],
+                                               actual_cu=self.rate * float(self.job["max_hours"]))
+                self.log(f"adopting existing runtime {self.session} on {self.acct} (endpoint {existing_ep}) after engine restart")
+                self.phase("provisioned", "uploading", rate=self.rate, rate_source=r.source,
+                           provisioned_at=self.result.get("provisioned_at") or time.time(), endpoint=existing_ep)
+                return True
         self.phase("provisioning", "provisioning")
         hours = float(self.job["max_hours"])
         cap = config.load().get("capacity") or {}

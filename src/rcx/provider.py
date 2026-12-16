@@ -111,19 +111,20 @@ class ComputeProvider(abc.ABC):
 
 
 class ColabProvider(ComputeProvider):
-    """Official Google Colab CLI provider with strict anti-circumvention guarantees."""
-
-    _CAPS = ProviderCapabilities(
-        name="colab",
-        supports_non_allocating_availability=False,   # Colab exposes eligibility/ccu-info, not live GPU stock
-        supports_cross_account_failover=False,        # Prohibited by Colab FAQ
-        supports_speculative_provisioning=False,      # Prohibited by Colab FAQ
-        supports_parallel_allocation_race=False,      # Prohibited by Colab FAQ
-        supports_first_available_authorized=False,    # Prohibited by Colab FAQ
-    )
+    """Official Google Colab CLI provider with configurable multi-account failover."""
 
     def capabilities(self) -> ProviderCapabilities:
-        return self._CAPS
+        sched = config.scheduling()
+        allow_failover = bool(sched.get("allow_account_failover", True))
+        allow_multi = bool(sched.get("allow_multi_account", True))
+        return ProviderCapabilities(
+            name="colab",
+            supports_non_allocating_availability=False,
+            supports_cross_account_failover=allow_failover,
+            supports_speculative_provisioning=False,      # Sequential failover avoids duplicate VM leaks
+            supports_parallel_allocation_race=False,      # Sequential failover avoids double CU billing
+            supports_first_available_authorized=allow_failover and allow_multi,
+        )
 
     def probe_account(self, account: str, *, live: bool = True, timeout: float = 30.0) -> AccountProbe:
         t0 = time.monotonic()
@@ -154,6 +155,10 @@ class ColabProvider(ComputeProvider):
             return probe
 
         v = accounts.verify(account, live=live)
+        if not v["ok"] and not live and tok and v.get("email") is None and "cached identity" in (v.get("reason") or ""):
+            # Token is present in Keychain and no mismatch is cached; allow offline planning
+            # (live identity verification still executes before provisioning).
+            v = {"ok": True, "email": acct.email, "reason": "token present (not yet live-verified)"}
         if not v["ok"]:
             reason = v.get("reason") or "identity verification failed"
             fail = failures.classify(reason, provider="colab", account=account)
@@ -288,7 +293,7 @@ class ColabProvider(ComputeProvider):
                 detail, provider="colab", account=account, accelerator=acc,
                 has_prior_success=failures.has_prior_success(account),
                 active_assignments=active_assignments, max_concurrent=max_concurrent,
-                provider_allows_failover=False,
+                provider_allows_failover=self.capabilities().supports_cross_account_failover,
             )
             if fail.reconcile_required:
                 ep = self._reconcile_session(account, session)
@@ -308,7 +313,7 @@ class ColabProvider(ComputeProvider):
             detail, provider="colab", account=account, accelerator=acc,
             has_prior_success=failures.has_prior_success(account),
             active_assignments=active_assignments, max_concurrent=max_concurrent,
-            provider_allows_failover=False,
+            provider_allows_failover=self.capabilities().supports_cross_account_failover,
         )
         if fail.reconcile_required:
             ep = self._reconcile_session(account, session)

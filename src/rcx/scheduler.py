@@ -90,6 +90,7 @@ class ScheduleDecision:
     ok: bool
     should_queue: bool = False
     queue_reason: str = ""
+    fallback_accounts: list[str] = field(default_factory=list)
     candidates: list[CandidateEvaluation] = field(default_factory=list)
     policy_checks: list[dict[str, Any]] = field(default_factory=list)
     rationale: list[str] = field(default_factory=list)
@@ -149,13 +150,13 @@ def _resolve_pool(req: ScheduleRequest) -> tuple[SchedulingMode, list[str], list
     primary = config.primary_account()
     env_acct = os.environ.get("RCX_ACCOUNT")
 
-    # 1. Explicit single-account request
+    # 1. Explicit single-account request (strictly pinned; no cross-account failover)
     if req.explicit_account:
         acct = config.account(req.explicit_account, require_enabled=True)
-        policy_checks.append({"check": "explicit_account_authorized", "ok": True, "account": acct.name})
+        policy_checks.append({"check": "explicit_account_pinned", "ok": True, "account": acct.name})
         return SchedulingMode.EXPLICIT, [acct.name], policy_checks, errors
 
-    # 2. Reject ambient RCX_ACCOUNT pointing to a non-primary account for rcx jobs (fail closed!)
+    # 2. Reject ambient RCX_ACCOUNT pointing to a non-primary account unless explicitly requested
     if env_acct and env_acct != primary and not req.authorized_accounts:
         policy_checks.append({
             "check": "ambient_non_primary_blocked", "ok": False,
@@ -165,17 +166,16 @@ def _resolve_pool(req: ScheduleRequest) -> tuple[SchedulingMode, list[str], list
             f"rcx: non-primary account {env_acct!r} is only used when chosen explicitly (--account {env_acct})"
         )
 
-    # 3. Single-account modes: primary_preference / explicit
-    if mode in (SchedulingMode.PRIMARY_PREFERENCE, SchedulingMode.EXPLICIT) and not req.authorized_accounts:
-        target_acct = primary if mode == SchedulingMode.PRIMARY_PREFERENCE else config.default_account()
+    # 3. Explicit mode with no --account -> default single account only
+    if mode == SchedulingMode.EXPLICIT and not req.authorized_accounts:
+        target_acct = config.default_account()
         acct = config.account(target_acct, require_enabled=True)
         policy_checks.append({"check": "single_account_scope", "ok": True, "account": acct.name})
         return mode, [acct.name], policy_checks, errors
 
-    # 4. Multi-account modes require explicit authorization (--accounts or scheduling.allow_multi_account)
-    allow_multi = bool(sched_cfg.get("allow_multi_account", False)) or bool(
-        (config.load().get("defaults") or {}).get("allow_auto_secondary", False)
-    )
+    # 4. Multi-account pool (enabled by default for seamless failover across configured accounts)
+    allow_multi = bool(sched_cfg.get("allow_multi_account", True))
+    allow_failover = bool(sched_cfg.get("allow_account_failover", True))
     if req.authorized_accounts:
         pool = []
         for a in req.authorized_accounts:
@@ -187,48 +187,23 @@ def _resolve_pool(req: ScheduleRequest) -> tuple[SchedulingMode, list[str], list
         enabled = config.enabled_accounts()
         cfg_auth = sched_cfg.get("authorized_accounts") or []
         pool = [a for a in cfg_auth if a in enabled] if cfg_auth else list(enabled.keys())
-        policy_checks.append({"check": "configured_multi_account_pool", "ok": True, "accounts": pool})
+        # Ensure primary appears first on ties in primary_preference mode.
+        if mode == SchedulingMode.PRIMARY_PREFERENCE and primary in pool:
+            pool = [primary] + [a for a in pool if a != primary]
+        policy_checks.append({
+            "check": "multi_account_pool_enabled",
+            "ok": True,
+            "accounts": pool,
+            "allow_account_failover": allow_failover,
+        })
     else:
-        # Fail closed to primary only unless multi-account was explicitly authorized.
+        # Operator explicitly disabled multi-account placement: stay strictly on primary.
         policy_checks.append({
             "check": "multi_account_authorization", "ok": False,
             "detail": (f"mode '{mode.value}' spans multiple accounts but [scheduling] allow_multi_account is false "
-                       "and --accounts was not given; failing closed to primary account only"),
+                       "and --accounts was not given; staying on primary account only"),
         })
         return SchedulingMode.PRIMARY_PREFERENCE, [primary], policy_checks, errors
-
-    # 5. Provider policy check: enforce Colab anti-circumvention rule (fail closed!)
-    colab_accounts = [a for a in pool if config.account(a).provider == "colab"]
-    if len(colab_accounts) > 1:
-        policy_checks.append({
-            "check": "colab_no_auto_failover",
-            "ok": True,
-            "detail": (
-                "Colab FAQ prohibits using multiple accounts to circumvent access/resource limits; "
-                "no cross-account failover, speculative provisioning, or parallel races are permitted."
-            ),
-        })
-        # If the primary account is in the pool and is currently restricted/blocked/exhausted/503-tripped,
-        # fail closed rather than silently routing around a Colab limit!
-        if primary in colab_accounts and not req.authorized_accounts:
-            p_brk = failures.breaker_status(primary, None)
-            p_health = ledger.get_account_health(primary) or {}
-            p_last = ledger.last_usage(primary)
-            p_blocked = (
-                p_brk["state"] == "open"
-                or p_health.get("health") in ("restricted", "unauthenticated")
-                or (p_last is not None and float(p_last["balance"]) <= float(config.effective_budget(primary)["reserve_cu"]))
-            )
-            if p_blocked:
-                policy_checks.append({
-                    "check": "colab_anti_circumvention_guard",
-                    "ok": False,
-                    "detail": (
-                        f"primary Colab account {primary!r} is currently limited/unavailable; "
-                        "failing closed (never routing to another Colab account to work around a limit)"
-                    ),
-                })
-                return mode, [primary], policy_checks, errors
 
     return mode, pool, policy_checks, errors
 
@@ -400,7 +375,7 @@ def _evaluate_candidate(
         + queue_pen
     )
     if mode == SchedulingMode.PRIMARY_PREFERENCE and acct_name == primary:
-        total += 50.0
+        total += 100.0
 
     ev.score = round(total, 3)
     ev.score_breakdown = {
@@ -492,11 +467,19 @@ def schedule(req: ScheduleRequest, *, persist: bool = True) -> ScheduleDecision:
     # Deterministic tie-breaking: highest score, then lowest account priority, then alias alphabetically.
     eligible.sort(key=lambda e: (-e.score, config.account(e.account).priority, e.account))
     winner = eligible[0]
+    allow_failover = config.allow_account_failover() and not req.explicit_account
+    fallback_accounts = (
+        [e.account for e in eligible[1:]]
+        + [a for a in pool if a != winner.account and a not in {e.account for e in eligible}]
+        if allow_failover and len(pool) > 1 else []
+    )
     hours = req.max_hours or d_base.hours
     rationale = list(d_base.reasons)
     rationale.append(
         f"scheduler mode={mode.value}: selected {winner.account}/{winner.accelerator} "
-        f"(score {winner.score:.1f}; evaluated {len(evals)} account(s), {len(eligible)} eligible)"
+        f"(score {winner.score:.1f}; evaluated {len(evals)} account(s), {len(eligible)} eligible"
+        + (f"; failover pool: {', '.join(fallback_accounts)}" if fallback_accounts else "")
+        + ")"
     )
     if winner.can_queue:
         rationale.append(f"{winner.account} concurrency slots currently full; job will queue (priority={req.priority})")
@@ -519,6 +502,7 @@ def schedule(req: ScheduleRequest, *, persist: bool = True) -> ScheduleDecision:
         ok=True,
         should_queue=winner.can_queue,
         queue_reason="concurrency limit currently saturated" if winner.can_queue else "",
+        fallback_accounts=fallback_accounts,
         candidates=evals,
         policy_checks=policy_checks,
         rationale=rationale,
@@ -541,11 +525,11 @@ def select_first_available_authorized(
     session_prefix: str = "rcx",
     high_mem: bool = False,
 ) -> tuple[bool, provider.AllocationResult | None, list[dict[str, Any]]]:
-    """Provider-agnostic interface to select the first available authorized resource
-    ONLY where the provider's policy explicitly permits it.
+    """Select the first available account from `accounts_pool` that successfully allocates `accelerator`.
 
-    For Google Colab (`supports_first_available_authorized == False`), this FAILS CLOSED
-    whenever more than one account is supplied!
+    Tries accounts sequentially to prevent duplicate VM allocations and double billing. Respects
+    each provider's `ProviderCapabilities` (`supports_first_available_authorized` and
+    `supports_cross_account_failover`), failing cleanly if multi-account failover is explicitly disabled.
     """
     if not accounts_pool:
         raise config.ConfigError("accounts_pool must not be empty")

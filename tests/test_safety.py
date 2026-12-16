@@ -112,8 +112,8 @@ def test_concurrent_provisioning_cannot_exceed_the_concurrency_limit(repo, monke
     monkeypatch.setattr(accounts, "require_verified", lambda a, live=True: None)
     monkeypatch.setattr(jobs, "spawn_engine", lambda job_id: 0)
     approval.authorize_repo(str(repo), "research")
-    ids = jobs.submit([_spec(repo, "python src/slow.py") for _ in range(2)]) + \
-        jobs.submit([_spec(repo, "python src/slow.py")])
+    ids = jobs.submit([_spec(repo, "python src/slow.py", account="primary") for _ in range(2)]) + \
+        jobs.submit([_spec(repo, "python src/slow.py", account="primary")])
     assert len(ids) == 3
     engines = [jobs.Engine(i) for i in ids]
     results = {}
@@ -540,7 +540,7 @@ def test_no_capacity_waits_and_retries_instead_of_failing(repo, inline, monkeypa
     monkeypatch.setitem(config.load()["capacity"], "retry_minutes", 0.005)
     monkeypatch.setenv("FAKE_503", "G4=2")
     (Path(os.environ["FAKE_COLAB_STATE"]) / "503-G4").unlink(missing_ok=True)
-    jid = jobs.submit([_spec(repo, "python src/train.py", acc="G4", budget_cu=20)])[0]
+    jid = jobs.submit([_spec(repo, "python src/train.py", acc="G4", budget_cu=20, account="primary")])[0]
     j = ledger.get_job(jid)
     assert j["state"] == "succeeded" and j["accelerator"] == "G4", j["result"]
     assert j["result"]["capacity_attempts"] == 2 and "waiting" in j["result"]["timeline"]
@@ -604,7 +604,7 @@ def test_stopping_a_job_that_waits_for_capacity(repo, inline, monkeypatch):
             time.sleep(0.05)
 
     threading.Thread(target=stop_when_waiting, daemon=True).start()
-    jid = jobs.submit([_spec(repo, "python src/train.py", acc="G4", budget_cu=20)])[0]
+    jid = jobs.submit([_spec(repo, "python src/train.py", acc="G4", budget_cu=20, account="primary")])[0]
     j = ledger.get_job(jid)
     assert j["state"] == "stopped", j["result"]
     assert all(r["job_id"] != jid for r in ledger.open_runtimes("primary"))      # nothing was ever allocated

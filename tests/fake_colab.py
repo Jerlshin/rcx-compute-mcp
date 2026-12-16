@@ -86,6 +86,9 @@ elif sub == "new":
     if prof in filter(None, os.environ.get("FAKE_429", "").split(",")):
         print("[colab] HTTP 429: Too many requests / rate limit exceeded.", file=sys.stderr)
         sys.exit(1)
+    if prof in filter(None, os.environ.get("FAKE_USAGE_LIMIT", "").split(",")):
+        print("[colab] Cannot connect to GPU backend: you have exceeded usage limits on this account.", file=sys.stderr)
+        sys.exit(1)
     if prof in filter(None, os.environ.get("FAKE_AMBIGUOUS_503", "").split(",")):
         print(f"[colab] Backend returned HTTP 503 while allocating {acc}. If this is a newly entitled or "
               "first-time Colab account, open https://colab.research.google.com/ once in a browser to accept "
@@ -99,11 +102,18 @@ elif sub == "new":
         cfg.write_text(json.dumps(local))
         print(f"[colab] Allocation request for {acc} timed out (ReadTimeout).", file=sys.stderr)
         sys.exit(1)
-    for kv in filter(None, os.environ.get("FAKE_503", "").upper().split(",")):   # e.g. G4=99,L4=2
-        busy_acc, _, times = kv.partition("=")
-        counter = Path(os.environ["FAKE_COLAB_STATE"]) / f"503-{busy_acc}"
+    for kv in filter(None, os.environ.get("FAKE_503", "").upper().split(",")):   # e.g. G4=99,L4=2 or PRIMARY:G4=99
+        lhs, _, times = kv.partition("=")
+        if ":" in lhs:
+            target_prof, _, busy_acc = lhs.partition(":")
+            if target_prof != prof.upper():
+                continue
+            counter = Path(os.environ["FAKE_COLAB_STATE"]) / f"503-{target_prof}-{busy_acc}"
+        else:
+            busy_acc = lhs
+            counter = Path(os.environ["FAKE_COLAB_STATE"]) / f"503-{busy_acc}"
         n = int(counter.read_text()) if counter.exists() else 0
-        if busy_acc == acc and n < int(times or 10**9):
+        if busy_acc in (acc, "*") and n < int(times or 10**9):
             counter.write_text(str(n + 1))
             print(f"[colab] Backend returned HTTP 503 while allocating {acc}. Otherwise, capacity for this "
                   "runtime may be temporarily unavailable; wait and retry.", file=sys.stderr)

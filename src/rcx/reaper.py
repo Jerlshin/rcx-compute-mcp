@@ -164,6 +164,11 @@ def _reap_locked(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
                         ledger.runtime_stopped(name, sname)
                         if rt and rt["job_id"]:
                             queue_mgr.release_reservation(rt["job_id"], state="released")
+                        try:
+                            u_after = colabcli.usage(name)
+                            ledger.record_usage(name, u_after.balance, u_after.rate_hourly, u_after.assignments)
+                        except colabcli.ColabError:
+                            pass
                     ledger.event("reaper", f"stopped idle runtime {sname} (verified={rel['verified']})",
                                  account=name)
                     util.notify("rcx: idle runtime stopped", f"{name}/{sname} idle {util.dur(idle_for)}")

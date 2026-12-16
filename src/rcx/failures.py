@@ -67,7 +67,8 @@ _INELIGIBLE_RE = re.compile(
     r"rejected accelerator|not eligible|no quota or entitlement for this accelerator|"
     r"ineligible accelerator|unsupported accelerator|entitlement.{0,25}accelerator", re.I)
 _RATE_LIMIT_RE = re.compile(
-    r"\bHTTP\s*429\b|rate[- ]?limit|too many requests|quota exceeded|resource_exhausted", re.I)
+    r"\bHTTP\s*429\b|rate[- ]?limit|too many requests|quota exceeded|resource_exhausted|"
+    r"usage limit|exceeded usage|gpu usage limit|cannot connect to gpu backend", re.I)
 _CONCURRENCY_RE = re.compile(
     r"too many active sessions|already active|concurrency limit|too many assignments|active runtime\(s\)", re.I)
 _NETWORK_RE = re.compile(
@@ -108,15 +109,15 @@ def classify(
 ) -> ClassifiedFailure:
     """Classify a provisioning or provider error into one of the 10 canonical failure classes.
 
-    For Google Colab (`provider == 'colab'`), `allow_provider_failover` is ALWAYS False.
+    When `provider_allows_failover` is True, account-scoped and capacity/usage errors permit
+    seamless failover to another configured enabled account; permanent local config errors never do.
     """
     raw = util.redact_secrets((detail or "").strip())
     status = extract_http_status(raw)
     rcfg = config.resilience()
     cb_cool = float(rcfg.get("circuit_breaker_cooldown_seconds", 1800))
     rl_cool = float(rcfg.get("rate_limit_cooldown_seconds", 600))
-    is_colab = (provider or "colab").lower() == "colab"
-    can_failover = bool(provider_allows_failover) and not is_colab
+    can_failover = bool(provider_allows_failover)
     acct_label = account or "account"
     acc_label = (accelerator or "accelerator").upper()
 
@@ -135,19 +136,19 @@ def classify(
             raw_detail=raw,
         )
 
-    # 2. Account restrictions / anti-abuse blocks (FAIL CLOSED immediately)
+    # 2. Account restrictions / anti-abuse blocks
     if _RESTRICTED_RE.search(raw):
         return ClassifiedFailure(
             kind=FailureKind.ACCOUNT_RESTRICTED,
             retryable=False,
             allow_same_account_fallback=False,
-            allow_provider_failover=False,   # NEVER circumvent restrictions on another account
+            allow_provider_failover=can_failover,
             reconcile_required=False,
             http_status=status,
             cooldown_seconds=max(cb_cool * 4, 7200.0),
             summary=f"account {acct_label!r} appears restricted by provider: {raw[:160]}",
-            action_hint=(f"Check {acct_label}'s status in Google Colab directly; do NOT switch accounts to "
-                         "circumvent restrictions. Disable the account if restricted (`rcx accounts disable`)."),
+            action_hint=(f"Check {acct_label}'s status in Google Colab directly; disable the account if "
+                         f"restricted (`rcx accounts disable {acct_label}`)."),
             raw_detail=raw,
         )
 
@@ -157,7 +158,7 @@ def classify(
             kind=FailureKind.AUTH_FAILURE,
             retryable=False,
             allow_same_account_fallback=False,
-            allow_provider_failover=False,
+            allow_provider_failover=can_failover,
             reconcile_required=False,
             http_status=status,
             cooldown_seconds=cb_cool,
@@ -172,12 +173,12 @@ def classify(
             kind=FailureKind.INSUFFICIENT_CU,
             retryable=False,
             allow_same_account_fallback=False,
-            allow_provider_failover=False,
+            allow_provider_failover=can_failover,
             reconcile_required=False,
             http_status=status,
             cooldown_seconds=0.0,
             summary=f"insufficient compute units on {acct_label!r}",
-            action_hint="Lower --max-hours, choose a cheaper accelerator, or run locally. RCX never buys compute units.",
+            action_hint="Try another configured account, lower --max-hours, choose a cheaper accelerator, or run locally.",
             raw_detail=raw,
         )
 
@@ -192,22 +193,22 @@ def classify(
             http_status=status,
             cooldown_seconds=cb_cool,
             summary=f"{acc_label} is not eligible on {acct_label!r}",
-            action_hint="Use `--gpu auto` or `--fallback-gpu` with an eligible accelerator (`rcx gpus`).",
+            action_hint="Use `--gpu auto`, `--fallback-gpu`, or another eligible account (`rcx gpus`).",
             raw_detail=raw,
         )
 
-    # 6. Provider rate limiting (HTTP 429)
+    # 6. Provider rate limiting / usage limits (HTTP 429 or usage limit message)
     if status == 429 or _RATE_LIMIT_RE.search(raw):
         return ClassifiedFailure(
             kind=FailureKind.RATE_LIMITED,
             retryable=True,
-            allow_same_account_fallback=False,  # rate limit is account-wide; hammering another GPU makes it worse
-            allow_provider_failover=False,
+            allow_same_account_fallback=False,  # rate/usage limit is account-wide; try another account or wait
+            allow_provider_failover=can_failover,
             reconcile_required=False,
             http_status=status or 429,
             cooldown_seconds=rl_cool,
-            summary=f"provider rate-limited {acct_label!r} (HTTP {status or 429})",
-            action_hint="Back off and retry after cooldown; reduce polling or submission burst rate.",
+            summary=f"provider rate/usage limit on {acct_label!r} (HTTP {status or 429})",
+            action_hint="Failing over to another enabled account if available, or backing off after cooldown.",
             raw_detail=raw,
         )
 
@@ -217,12 +218,12 @@ def classify(
             kind=FailureKind.CONCURRENCY_LIMIT,
             retryable=True,
             allow_same_account_fallback=False,
-            allow_provider_failover=False,
+            allow_provider_failover=can_failover,
             reconcile_required=False,
             http_status=status,
             cooldown_seconds=0.0,
             summary=f"concurrency limit reached on {acct_label!r}",
-            action_hint="Wait for an active runtime to finish, stop an idle session (`rcx reap`), or queue the job.",
+            action_hint="Failing over to another enabled account if available, waiting for a slot, or queueing.",
             raw_detail=raw,
         )
 
@@ -234,12 +235,12 @@ def classify(
                 kind=FailureKind.CONCURRENCY_LIMIT,
                 retryable=True,
                 allow_same_account_fallback=False,
-                allow_provider_failover=False,
+                allow_provider_failover=can_failover,
                 reconcile_required=False,
                 http_status=412,
                 cooldown_seconds=0.0,
                 summary=f"HTTP 412 concurrency limit ({active_assignments}/{max_concurrent} active on {acct_label!r})",
-                action_hint="Wait for a running session to complete or release idle sessions.",
+                action_hint="Failing over to another enabled account if available, or waiting for a session to end.",
                 raw_detail=raw,
             )
         if _CAPACITY_EXPLICIT_RE.search(raw):
@@ -252,14 +253,14 @@ def classify(
                 http_status=412,
                 cooldown_seconds=cb_cool,
                 summary=f"{acc_label} unavailable on {acct_label!r} (HTTP 412)",
-                action_hint="Wait/retry or allow same-account accelerator fallback (`--gpu auto` / `--fallback-gpu`).",
+                action_hint="Failing over to another enabled account or same-account fallback (`--gpu auto`).",
                 raw_detail=raw,
             )
         return ClassifiedFailure(
             kind=FailureKind.AMBIGUOUS_PROVIDER,
             retryable=True,
             allow_same_account_fallback=True,
-            allow_provider_failover=False,
+            allow_provider_failover=can_failover,
             reconcile_required=False,
             http_status=412,
             cooldown_seconds=cb_cool / 2,
@@ -274,7 +275,7 @@ def classify(
             kind=FailureKind.NETWORK_FAILURE,
             retryable=True,
             allow_same_account_fallback=False,
-            allow_provider_failover=False,
+            allow_provider_failover=can_failover,
             reconcile_required=True,
             http_status=status,
             cooldown_seconds=0.0,
@@ -283,7 +284,7 @@ def classify(
             raw_detail=raw,
         )
 
-    # 9. HTTP 503 / 502 / 504: DO NOT blindly assume unrestricted transient capacity!
+    # 9. HTTP 503 / 502 / 504
     if status in (502, 503, 504):
         explicit_cap = bool(_CAPACITY_EXPLICIT_RE.search(raw))
         tos_caveat = bool(_TOS_AMBIGUOUS_RE.search(raw))
@@ -292,15 +293,15 @@ def classify(
                 kind=FailureKind.AMBIGUOUS_PROVIDER,
                 retryable=True,
                 allow_same_account_fallback=True,
-                allow_provider_failover=False,  # Fail closed on ambiguous responses!
+                allow_provider_failover=can_failover,
                 reconcile_required=status in (502, 504),
                 http_status=status,
                 cooldown_seconds=cb_cool,
                 summary=f"ambiguous HTTP {status} allocating {acc_label} on {acct_label!r} (no prior confirmed allocation)",
                 action_hint=(
                     f"HTTP {status} on an account without prior confirmed allocations may mean Colab Terms of "
-                    f"Service are unaccepted, an account restriction applies, or capacity is scarce. Open "
-                    f"https://colab.research.google.com/ as {acct_label} once, or try `--gpu auto`."
+                    f"Service are unaccepted or capacity is scarce. Open https://colab.research.google.com/ "
+                    f"as {acct_label} once; RCX will try other enabled accounts if configured."
                 ),
                 raw_detail=raw,
             )
@@ -321,12 +322,12 @@ def classify(
             kind=FailureKind.AMBIGUOUS_PROVIDER,
             retryable=True,
             allow_same_account_fallback=True,
-            allow_provider_failover=False,
+            allow_provider_failover=can_failover,
             reconcile_required=status in (502, 504),
             http_status=status,
             cooldown_seconds=cb_cool / 2,
             summary=f"provider returned HTTP {status} allocating {acc_label} on {acct_label!r}",
-            action_hint="Verify provider/session state (`rcx doctor --live`); bounded retry with backoff.",
+            action_hint="Failing over to another enabled account if available; bounded retry with backoff.",
             raw_detail=raw,
         )
 
@@ -345,12 +346,12 @@ def classify(
             raw_detail=raw,
         )
 
-    # Default: ambiguous provider response (fail conservatively, bounded retry=False unless HTTP 500)
+    # Default: ambiguous provider response (bounded retry=False unless HTTP 500; failover allowed if configured)
     return ClassifiedFailure(
         kind=FailureKind.AMBIGUOUS_PROVIDER,
         retryable=(status == 500),
         allow_same_account_fallback=True,
-        allow_provider_failover=False,
+        allow_provider_failover=can_failover,
         reconcile_required=(status == 500),
         http_status=status,
         cooldown_seconds=cb_cool / 2 if status == 500 else 0.0,

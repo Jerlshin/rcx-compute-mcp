@@ -55,16 +55,18 @@ and scrubbed through `util.redact_obj()` to prevent accidental secret exposure.
 
 | Mode | Behavior |
 |---|---|
-| `explicit` | Strictly targets `--account` (or `[defaults].account`). |
-| `primary_preference` | Default. Targets the designated primary account (`role = "primary"`). |
-| `lowest_cost` | Evaluates authorized pool prioritizing lowest estimated CU cost. |
-| `earliest_available` | Evaluates authorized pool prioritizing highest historical availability reliability and healthy breakers. |
-| `load_aware` | Evaluates authorized pool prioritizing lowest current concurrency utilization and fair recent share. |
-| `authorized_multi_account` | Balanced multi-factor scoring across explicitly authorized accounts (`--accounts` or `[scheduling] allow_multi_account = true`). |
+| `explicit` | Strictly pins to `--account` (or `[defaults].account`) with no cross-account failover. |
+| `primary_preference` | Default. Prefers the designated primary account (`role = "primary"`) first for fast direct Drive API transfers, and seamlessly fails over across remaining enabled accounts when primary is busy, out of CU, or returns 503/usage errors. |
+| `lowest_cost` | Evaluates enabled/authorized pool prioritizing lowest estimated CU cost. |
+| `earliest_available` | Evaluates enabled/authorized pool prioritizing highest historical availability reliability and healthy breakers. |
+| `load_aware` | Evaluates enabled/authorized pool prioritizing lowest current concurrency utilization and fair recent share. |
+| `authorized_multi_account` | Balanced multi-factor scoring across all enabled or `--accounts`-scoped accounts. |
 
-> **Google Colab Fail-Closed Rule:** Multi-account modes fail closed to the single primary account
-> unless explicitly authorized. Even when authorized across multiple Colab accounts, RCX never
-> performs automatic cross-account failover, speculative provisioning, or parallel allocation races.
+> **Seamless Failover & Pinning:** By default (`[scheduling] allow_multi_account = true`,
+> `allow_account_failover = true`), unpinned runs automatically try remaining enabled accounts
+> sequentially on HTTP 503, usage/rate/concurrency limits, insufficient CU, or ineligibility, and
+> pick the first account that grants access (never parallel races). Pass `--account <alias>` to pin
+> one account, or set `allow_account_failover = false` in `config.toml` to disable switching.
 
 ---
 

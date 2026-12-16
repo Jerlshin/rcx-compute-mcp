@@ -118,9 +118,13 @@ The MCP server is never required to use RCX.
 - **Budget.** Before every allocation rcx reads the provider-reported compute-unit balance,
   burn rate and active runtimes, then enforces reserve, per-job, per-hour and concurrency limits.
   It never buys compute units and refuses `colab pay`.
-- **Account isolation.** Each Google account has its own Keychain profile for the Colab CLI and its
-  own Personal-mode OAuth client and token for the Drive API. rcx never switches accounts to get
-  around a provider limit.
+- **Account isolation & seamless failover.** Each Google account has its own Keychain profile for
+  the Colab CLI and its own Personal-mode OAuth client and token for the Drive API. By default
+  (`[scheduling] allow_multi_account = true`, `allow_account_failover = true`), when `--account` is
+  not pinned and an account hits HTTP 503, a usage/rate/concurrency limit, or low CU, rcx
+  automatically tries the remaining enabled accounts sequentially and uses the first account that
+  grants access. Pass `--account <alias>` to pin one account, or set `allow_account_failover = false`
+  to opt out.
 - **Data.** Snapshots exclude secrets, `.env`, keys, venvs, caches, data and weights, and a
   credential-looking file blocks the upload. Corporate or confidential data is never uploaded or
   shared. A secondary account sees only the dataset versions explicitly shared with it, read-only.
@@ -245,7 +249,10 @@ needs no secrets and can't allocate compute.
 - Colab reports the compute-unit balance only as an integer. Sub-unit costs are measured from the
   burn rate and wall time, not from the balance.
 - The monthly allocation and renewal date are not exposed by Google; you declare them in config.
-- Accelerator availability varies by account and moment. rcx never switches accounts to get one.
+- Accelerator availability varies by account and moment. When `--account` is omitted and
+  `[scheduling] allow_account_failover = true` (default), rcx fails over sequentially across all
+  enabled configured accounts to pick the first available one (pin with `--account <alias>` or opt
+  out via `allow_account_failover = false`).
 - Google deletes OAuth clients unused for six months; re-create them as in RUNBOOK §5.
 - The guard is cooperative, not a sandbox (see above).
 

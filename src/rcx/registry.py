@@ -493,16 +493,16 @@ def migrate_config(*, dry_run: bool = False) -> dict[str, Any]:
                 a["tags"] = []
 
         if "scheduling" not in migrated:
-            allow_sec = bool((migrated.get("defaults") or {}).get("allow_auto_secondary", False))
             migrated["scheduling"] = {
                 "mode": "primary_preference",
-                "allow_multi_account": allow_sec,
+                "allow_multi_account": True,
+                "allow_account_failover": True,
                 "authorized_accounts": [],
                 "global_max_concurrent": 0,
                 "fairness": "round_robin",
                 "queue_poll_seconds": 10,
             }
-            changes.append("added [scheduling] section (mode='primary_preference')")
+            changes.append("added [scheduling] section (mode='primary_preference', allow_account_failover=true)")
 
         if "resilience" not in migrated:
             migrated["resilience"] = copy.deepcopy(config._DEFAULTS["resilience"])

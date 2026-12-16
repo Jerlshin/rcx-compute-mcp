@@ -100,18 +100,21 @@ def test_unavailable_accelerator_falls_back_on_same_account_only(repo, inline_en
     seen = len(log.read_text().splitlines()) if log.exists() else 0   # earlier tests may use the secondary
     monkeypatch.setenv("FAKE_UNAVAILABLE", "A100")
     command = "python -c 'import os; print(os.environ[\"RCX_ACCELERATOR\"])'"
-    ids = jobs.submit([_spec(repo, command, acc="A100", fallback_accelerators=["L4"], budget_cu=40, high_mem=True)])
+    # Explicitly pinned to primary: falls back to L4 on primary without touching secondary
+    ids = jobs.submit([_spec(repo, command, acc="A100", fallback_accelerators=["L4"], budget_cu=40,
+                             high_mem=True, account="primary")])
     j = ledger.get_job(ids[0])
     assert j["state"] == "succeeded" and j["accelerator"] == "L4" and j["account"] == "primary"
     assert (paths.RUNS / ids[0] / "outputs/r0/logs/stdout.log").read_text().strip() == "L4"
     assert ledger.last_availability("primary", "A100")["ok"] == 0
     monkeypatch.setenv("FAKE_UNAVAILABLE", "A100,L4")
-    ids = jobs.submit([_spec(repo, "python src/train.py", acc="A100", fallback_accelerators=["L4"], budget_cu=40)])
+    ids = jobs.submit([_spec(repo, "python src/train.py", acc="A100", fallback_accelerators=["L4"],
+                             budget_cu=40, account="primary")])
     assert ledger.get_job(ids[0])["state"] == "unavailable"
     capsys.readouterr()
     cli.cmd_logs(Namespace(job=ids[0], run=None, n=5, follow=False))
     assert "L4 allocation failed" in capsys.readouterr().out
-    # never touched the secondary account
+    # Explicitly pinned job never touched the secondary account
     calls = [json.loads(l) for l in log.read_text().splitlines()[seen:]]
     assert not any(c["profile"] == "secondary" for c in calls)
     allocations = [c["argv"] for c in calls if c["argv"][:1] == ["new"] and j["session"] in c["argv"]]

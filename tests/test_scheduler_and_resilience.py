@@ -105,7 +105,7 @@ ambiguous_503_max_retries = 2
     ("Allocation request for L4 timed out (ReadTimeout).", {}, "network_failure", True, False),
     ("unknown account 'ghost' in config", {}, "permanent_config", False, False),
 ])
-def test_all_ten_failure_classifications_and_colab_never_fails_over(detail, kw, expected_kind, retryable, fallback):
+def test_all_ten_failure_classifications_and_configurable_failover(detail, kw, expected_kind, retryable, fallback):
     from rcx import failures
 
     cf = failures.classify(detail, provider="colab", account="primary", accelerator="G4",
@@ -113,8 +113,13 @@ def test_all_ten_failure_classifications_and_colab_never_fails_over(detail, kw, 
     assert cf.kind.value == expected_kind
     assert cf.retryable is retryable
     assert cf.allow_same_account_fallback is fallback
-    # Colab MUST NEVER permit cross-account failover even if caller passed provider_allows_failover=True!
-    assert cf.allow_provider_failover is False
+    # All account/capacity/usage errors allow cross-account failover when enabled; permanent local config never does.
+    assert cf.allow_provider_failover is (expected_kind != "permanent_config")
+
+    # When failover is explicitly disabled, allow_provider_failover is False for every class.
+    cf_off = failures.classify(detail, provider="colab", account="primary", accelerator="G4",
+                               provider_allows_failover=False, **kw)
+    assert cf_off.allow_provider_failover is False
 
 
 def test_backoff_jitter_and_circuit_breaker_and_ttl_cache():
@@ -224,7 +229,7 @@ def test_timeout_during_assign_reconciles_existing_runtime_without_duplicate(rep
 
 # ----------------------------- 3. Scheduler modes & provider abstraction ----
 
-def test_scheduler_modes_and_colab_anti_circumvention_fail_closed(repo, isolated_4acct, monkeypatch):
+def test_scheduler_modes_and_seamless_multi_account_failover(repo, isolated_4acct, monkeypatch):
     from rcx import accounts, config, failures, ledger, router, scheduler
 
     monkeypatch.setattr(accounts, "require_verified", lambda a, live=True: None)
@@ -236,14 +241,14 @@ def test_scheduler_modes_and_colab_anti_circumvention_fail_closed(repo, isolated
     assert dec.rationale and dec.decision_id.startswith("sd-")
     assert ledger.list_scheduling_decisions(limit=5)[0]["id"] == dec.decision_id
 
-    # 2. Multi-account mode without allow_multi_account FAILS CLOSED to primary only!
+    # 2. Multi-account mode when allow_multi_account=false stays strictly on primary only
     dec_closed = scheduler.schedule(scheduler.ScheduleRequest(workload=w, mode="load_aware", live_probe=True))
     assert dec_closed.selected_account == "lab_main"
     assert any(c["check"] == "multi_account_authorization" and c["ok"] is False for c in dec_closed.policy_checks)
 
-    # 3. Explicitly authorized multi-account load_aware spreads load when accounts are healthy
+    # 3. Multi-account load_aware spreads load when accounts are healthy
     monkeypatch.setitem(config.load()["scheduling"], "allow_multi_account", True)
-    # Simulate lab_main has 1 active slot + recent jobs; compute_02 is idle
+    monkeypatch.setitem(config.load()["scheduling"], "allow_account_failover", True)
     from rcx import queue_mgr
     queue_mgr.acquire_reservation("j-busy-1", "lab_main", "T4", 5.0, provider_balance=300, provider_assignments=1)
     dec_load = scheduler.schedule(
@@ -252,16 +257,16 @@ def test_scheduler_modes_and_colab_anti_circumvention_fail_closed(repo, isolated
     )
     assert dec_load.ok and dec_load.selected_account == "compute_02"
     assert len(dec_load.candidates) == 3
+    assert "compute_03" in dec_load.fallback_accounts
     queue_mgr.release_reservation("j-busy-1")
 
-    # 4. Colab anti-circumvention: when primary Colab account is restricted/breaker-open and no explicit --accounts
-    #    override was given, scheduler FAILS CLOSED instead of silently routing around the limit!
+    # 4. Seamless failover: when primary account is breaker-open/restricted, scheduler automatically routes
+    #    to the next healthy configured account (compute_02)!
     cf_rest = failures.classify("account has been blocked due to suspected abusive activity",
-                                provider="colab", account="lab_main")
+                                provider="colab", account="lab_main", provider_allows_failover=True)
     failures.record_breaker_failure("lab_main", None, cf_rest)
-    dec_guard = scheduler.schedule(scheduler.ScheduleRequest(workload=w, mode="earliest_available", live_probe=True))
-    assert not dec_guard.ok
-    assert any(c["check"] == "colab_anti_circumvention_guard" and c["ok"] is False for c in dec_guard.policy_checks)
+    dec_failover = scheduler.schedule(scheduler.ScheduleRequest(workload=w, mode="earliest_available", live_probe=True))
+    assert dec_failover.ok and dec_failover.selected_account == "compute_02"
     failures.reset_breaker("lab_main", None)
 
     # 5. Local Apple Silicon workload stays local with 0 CU
@@ -270,14 +275,26 @@ def test_scheduler_modes_and_colab_anti_circumvention_fail_closed(repo, isolated
     assert dec_loc.ok and dec_loc.target in ("cpu", "mps") and dec_loc.est_cu == 0.0 and dec_loc.selected_account is None
 
 
-def test_provider_agnostic_first_available_prohibits_colab_but_supports_permissive_provider(isolated_4acct, monkeypatch):
+def test_first_available_works_across_colab_accounts_and_respects_opt_out(isolated_4acct, monkeypatch):
     from rcx import colabcli, config, failures, provider, scheduler
 
-    # Google Colab MUST fail closed on multi-account first-available selection!
+    # When allow_account_failover=false or allow_multi_account=false, multi-account first-available fails cleanly
+    monkeypatch.setitem(config.load()["scheduling"], "allow_multi_account", False)
+    monkeypatch.setitem(config.load()["scheduling"], "allow_account_failover", False)
     with pytest.raises(config.ConfigError, match="prohibits cross-account first-available"):
         scheduler.select_first_available_authorized(["lab_main", "compute_02"], "T4")
 
-    # Register a simulated cloud provider whose policy explicitly permits first-available authorized placement
+    # When enabled (the default), Colab selects the first available account seamlessly on HTTP 503!
+    monkeypatch.setitem(config.load()["scheduling"], "allow_multi_account", True)
+    monkeypatch.setitem(config.load()["scheduling"], "allow_account_failover", True)
+    monkeypatch.setenv("FAKE_503", "LAB_MAIN:T4=99")
+    ok_c, res_c, trace_c = scheduler.select_first_available_authorized(["lab_main", "compute_02"], "T4")
+    assert ok_c is True and res_c is not None and res_c.account == "compute_02"
+    assert len(trace_c) == 2 and trace_c[0]["ok"] is False and trace_c[1]["ok"] is True
+    colabcli.release_verified("compute_02", res_c.session, res_c.endpoint)
+    monkeypatch.delenv("FAKE_503")
+
+    # Also works with any custom ComputeProvider implementation
     class PermissiveClusterProvider(provider.ComputeProvider):
         def __init__(self):
             self.calls = []
@@ -326,3 +343,47 @@ def test_provider_agnostic_first_available_prohibits_colab_but_supports_permissi
         assert len(trace) == 2
     finally:
         provider.unregister_provider("simcluster")
+
+
+def test_end_to_end_http_503_and_usage_limit_failover_selects_first_available_account(
+    repo, isolated_4acct, monkeypatch
+):
+    """End-to-end seamless failover: when primary returns HTTP 503 and compute_02 hits a Colab
+    usage-limit error, rcx automatically tries compute_03, allocates immediately, runs to
+    completion, archives outputs into primary storage, and never sends primary credentials to
+    compute_03."""
+    from rcx import accounts, approval, config, jobs, ledger, paths
+
+    monkeypatch.setitem(config.load()["scheduling"], "allow_multi_account", True)
+    monkeypatch.setitem(config.load()["scheduling"], "allow_account_failover", True)
+    monkeypatch.setattr(accounts, "require_verified", lambda a, live=True: None)
+    monkeypatch.setattr(jobs, "spawn_engine", lambda job_id: jobs.Engine(job_id).run() or 0)
+    approval.authorize_repo(str(repo), "research")
+
+    # lab_main -> HTTP 503 on T4; compute_02 -> Colab GPU usage limit; compute_03 -> succeeds!
+    monkeypatch.setenv("FAKE_503", "LAB_MAIN:T4=99")
+    monkeypatch.setenv("FAKE_USAGE_LIMIT", "compute_02")
+
+    spec = jobs.JobSpec(runs=[{"id": "r0", "command": "python src/train.py"}],
+                        repo=str(repo), accelerator="T4", max_hours=1)
+    jid = jobs.submit([spec])[0]
+    j = ledger.get_job(jid)
+    assert j["state"] == "succeeded", j["result"]
+    assert j["account"] == "compute_03"
+    assert j["result"]["account_failover"]["from"] == "lab_main"
+    assert j["result"]["account_failover"]["to"] == "compute_03"
+    # Outputs archived cleanly to primary storage and zero primary Drive tokens leaked to compute_03
+    assert j["result"].get("primary_copy") and Path(j["result"]["primary_copy"]).exists()
+    assert not j["result"].get("drive_api")
+    assert not (paths.RUNS / jid / "drive_token.json").exists()
+    assert not ledger.open_runtimes()
+
+    # Verify explicit --account pin still stays strictly on lab_main without switching
+    monkeypatch.delenv("FAKE_USAGE_LIMIT")
+    spec_pinned = jobs.JobSpec(runs=[{"id": "r0", "command": "python src/train.py"}],
+                               repo=str(repo), accelerator="T4", max_hours=1,
+                               account="lab_main", capacity_wait_minutes=0.01)
+    jid_pin = jobs.submit([spec_pinned])[0]
+    j_pin = ledger.get_job(jid_pin)
+    assert j_pin["state"] == "unavailable" and j_pin["account"] == "lab_main"
+    assert "account_failover" not in j_pin["result"]

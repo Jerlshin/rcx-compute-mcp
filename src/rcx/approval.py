@@ -263,6 +263,13 @@ def grant_accelerators(grant_id: str | None) -> set[str] | None:
     return None
 
 
+def grant_accounts(grant_id: str | None) -> set[str] | None:
+    for g in _load_grants():
+        if g["id"] == grant_id and verify_sig(g):
+            return set(g.get("accounts") or [])
+    return None
+
+
 def consume_grant(req: Request) -> dict | None:
     with _locked(paths.GRANTS):
         grants = _load_grants()

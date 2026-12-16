@@ -28,10 +28,18 @@ Google Colab provisioning errors frequently manifest as HTTP 503, 412, 429, 403,
 2. **Persistent resilience state in SQLite (`ledger.sqlite`):**
    - `circuit_breakers`: per-account (`account:*`) and per-(account, accelerator) (`account:ACCEL`) breakers tracking `closed` -> `open` -> `half_open` -> `closed` transitions across restarts.
    - `availability_cache`: TTL-bounded recent availability observations (`available`, `busy`, `ineligible`, `restricted`) used by inventory and scheduler ordering.
-3. **Provisioning loop hardening (`jobs.py` & `provider.py`):**
-   - Exponential backoff with deterministic/bounded jitter (`compute_backoff`) and configurable retry deadlines.
-   - Cancellation-aware sleep (`_sleep_unless_stopped` polling <= 1 s) releases reservations immediately when stopped.
-   - Timeout session reconciliation (`ColabProvider._reconcile_session` + `Engine.provision` adoption check) inspects `colab sessions` before retrying after a `ReadTimeout` or engine crash, preventing duplicate VM allocations.
+3. **Provisioning loop & cross-account failover (`jobs.py` & `provider.py`):**
+   - Sequential cross-account failover across all enabled candidate accounts when `--account` is
+     not pinned and `allow_account_failover = true`: each failed account immediately releases its
+     atomic reservation and updates its breaker/cache before the next account is tried, selecting
+     the first account that grants access.
+   - Exponential backoff with deterministic/bounded jitter (`compute_backoff`) and configurable
+     retry deadlines when all candidate accounts fail with retryable errors.
+   - Cancellation-aware sleep (`_sleep_unless_stopped` polling <= 1 s) releases reservations
+     immediately when stopped.
+   - Timeout session reconciliation (`ColabProvider._reconcile_session` + `Engine.provision`
+     multi-account adoption check) inspects `colab sessions` before retrying after a `ReadTimeout`
+     or engine crash, preventing duplicate VM allocations.
 
 ## Consequences
 

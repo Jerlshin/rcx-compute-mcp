@@ -325,7 +325,10 @@ class Runner:
             except urllib.error.HTTPError as e:
                 if e.code == 308:                       # resumable upload: chunk accepted, more expected
                     return 308, dict(e.headers), b""
-                msg = e.read()[:200].decode(errors="replace")
+                try:
+                    msg = e.read()[:200].decode(errors="replace")
+                except OSError:
+                    msg = str(getattr(e, "reason", ""))
                 last_err = RuntimeError(f"Drive API {method} {full_url.split('?')[0]}: HTTP {e.code}: {msg}")
                 if e.code in (401, 429, 500, 502, 503, 504) and attempt < 3:
                     time.sleep(min(2 ** attempt, 8))

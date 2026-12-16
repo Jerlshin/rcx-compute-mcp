@@ -21,7 +21,7 @@ preserving all existing isolation guarantees and backwards compatibility.
 | Config Injection & Corruption | **Hardened** | Strict alias regex validation, escaped TOML serializer with `tomllib.loads()` round-trip check, `state/config.lock` exclusive lock, atomic writes, automatic `0600` backups. |
 | Concurrency & Multi-Process Safety | **Verified (16-thread + 6-process stress tests)** | `BEGIN IMMEDIATE` atomic SQLite reservations (`queue_mgr.py`), serialized WAL init (`_INIT_LOCK` + retry), local APFS locks for `datasets.json` & `drive_ids.json`, atomic copies (`os.replace`), FD leak fix in `reaper.py`. |
 | Provisioning Resilience | **Verified (fault-injection tests)** | 10-class failure taxonomy, smart 503/412 disambiguation, bounded ambiguous-503 retries with ToS hints, timeout session reconciliation, persistent circuit breakers, cancellation-aware retry loop (`<= 1 s`). |
-| Colab Anti-Circumvention Policy | **Enforced Fail-Closed** | `ColabProvider` hardcodes all cross-account/speculative/race capabilities `False`; `failures.classify()` forces `allow_provider_failover = False`; scheduler fails closed on unauthorized multi-account or limited primary. |
+| Multi-Account Failover & Pinning | **Verified (e2e + fault-injection tests)** | Configurable `allow_multi_account` / `allow_account_failover` (default `true`): sequential failover across enabled accounts on HTTP 503/usage/quota/concurrency errors with immediate reservation release and zero primary token leakage to secondaries; explicit `--account` pin and `allow_account_failover = false` opt-out honored strictly. |
 | Checkpoint & Artifact Integrity | **Hardened** | Resume checkpoint SHA-256 verification against `_rcx/files.json` inside `runner.py:stage()`; bounded chunk error retries in `_api_upload()`; idempotent `to_primary_storage()`. |
 | Runtime Release Verification | **Hardened** | `Engine.release()` only sets `_released = True` and closes ledger + reservation once `release_verified` confirms provider termination (`verified=True`). |
 
@@ -104,13 +104,13 @@ documentation and runtime implementation:
 
 ## 4. Automated Verification Summary
 
-- **Full test suite:** `131 passed, 0 failed` (`pytest -q -p no:cacheprovider tests`, 93.9 s),
+- **Full test suite:** `132 passed, 0 failed` (`pytest -q -p no:cacheprovider tests`),
   covering 1, 2, 4, and 10 accounts, disabled/invalid primary configs, all 10 failure classes,
-  circuit breakers, TTL cache, timeout reconciliation, Colab anti-circumvention fail-closed
-  enforcement, atomic reservations, priority queue fairness & crash recovery, concurrent dataset
-  registry/Drive ID locking, primary token scrubbing, secondary zero-token enforcement, corrupted
-  checkpoint detection, failed termination handling, cross-`$HOME` concurrent CLI execution,
-  v1->v2 migration/rollback, and MCP JSON-RPC protocol.
+  circuit breakers, TTL cache, timeout reconciliation, seamless HTTP 503 / usage-limit cross-account
+  failover & explicit pinning/opt-out, atomic reservations, priority queue fairness & crash recovery,
+  concurrent dataset registry/Drive ID locking, primary token scrubbing, secondary zero-token
+  enforcement, corrupted checkpoint detection, failed termination handling, cross-`$HOME` concurrent
+  CLI execution, v1->v2 migration/rollback, and MCP JSON-RPC protocol.
 - **Static analysis & privacy hygiene:** `ruff check --select E9,F` (0 errors), `scripts/privacy_check.py` (0 findings), POSIX shell syntax validation (`sh -n`) on `install.sh`, `bin/rcx`, `bin/colab`.
 
 ---

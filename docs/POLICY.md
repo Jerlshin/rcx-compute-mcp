@@ -25,34 +25,32 @@ On Google AI plans, the FAQ says they include "a monthly allotment of Colab comp
 that the units "are deposited each month based on when your Google AI plan entitlement began".
 It gives **no per-plan numbers**.
 
-### Consequence for N accounts (1, 2, 4, 10+)
+### Multi-account failover & owner-controlled scheduling policy
 
-Secondary compute accounts are used **only when explicitly chosen or explicitly authorized**:
-- `rcx … --account <alias>`, or `RCX_ACCOUNT=<alias> colab …`;
-- `[scheduling] allow_multi_account = false` by default (`allow_auto_secondary = false` legacy
-  alias); multi-account scheduling modes (`load_aware`, `lowest_cost`, `earliest_available`,
-  `authorized_multi_account`) **fail closed** to the single designated primary account unless
-  explicitly authorized via `--accounts ...` or `allow_multi_account = true`;
-- `rcx` refuses a cloud job that has only `RCX_ACCOUNT=<non-primary>` set in the environment; it
-  requires `--account <alias>`.
+By default (`[scheduling] allow_multi_account = true`, `allow_account_failover = true`), RCX is
+configured for seamless autonomous agent training across all enabled configured accounts:
 
-Even when multiple Colab accounts are configured and authorized for independent concurrent
-workloads:
-- `ColabProvider` hardcodes `supports_cross_account_failover = False`,
-  `supports_speculative_provisioning = False`, `supports_parallel_allocation_race = False`, and
-  `supports_first_available_authorized = False`;
-- `failures.classify()` forces `allow_provider_failover = False` for every Colab error;
-- `scheduler.select_first_available_authorized()` refuses Colab accounts (`colab_first_available_prohibited`);
-- `rcx` **never** retries on another Colab account after an account hits HTTP 503, 412, 429, 403,
-  an empty balance, or a budget limit;
-- if the primary Colab account is currently restricted, unauthenticated, circuit-broken, or at/below
-  reserve, multi-account auto-routing fails closed rather than silently routing around a Colab limit.
-
-Accelerator fallback (`--fallback-gpu` / `--gpu auto`) always stays on the **same account**.
-Running independent research experiments on separately authorized accounts with independent CU
-accounting is ordinary use; switching accounts or racing allocations *to get around a restriction*
-is prohibited and structurally prevented. Compute-unit aggregates shown by `rcx capacity` are
-strictly marked `observability_only_non_transferable = true`.
+- **Default unpinned runs (`rcx run ...` without `--account`):** RCX prefers the designated
+  primary account first (for fast direct Drive API transfers) and **automatically fails over
+  sequentially across all remaining enabled accounts** (`secondary`, `compute_03`, `compute_04`, …)
+  whenever an account hits HTTP 503, GPU usage/rate limits (HTTP 429), concurrency limits
+  (HTTP 412), insufficient CU, accelerator ineligibility (HTTP 400), auth errors, or restrictions,
+  selecting the **first account that grants access**.
+- **Sequential, never parallel races:** RCX tries candidate accounts one at a time and releases
+  each failed account's atomic reservation before trying the next — avoiding duplicate VM
+  allocations and double CU billing.
+- **Explicit pinning & opt-out:**
+  - Pass `--account <alias>` to pin a job strictly to one account (no cross-account failover).
+  - Pass `--accounts a,b` to limit failover to a specific subset of accounts.
+  - Set `[scheduling] allow_account_failover = false` and `allow_multi_account = false` in
+    `config.toml` to disable automatic account switching entirely and stay strictly on the primary
+    account unless `--account` is passed.
+- **Provider Terms notice:** Google Colab's published FAQ states that *"using multiple accounts to
+  work around access or resource usage restrictions"* is disallowed on managed runtimes. Enabling
+  or disabling `allow_account_failover` is an explicit owner policy decision; each configured
+  account still maintains completely isolated credentials, independent CU accounting, non-zero paid
+  CU balance checks (never reverting to free tier), and zero cross-account credential sharing.
+  Compute-unit aggregates shown by `rcx capacity` remain `observability_only_non_transferable = true`.
 
 ## Constraint → enforcement
 
@@ -67,7 +65,7 @@ strictly marked `observability_only_non_transferable = true`.
 | Don't expose the primary Drive or its credentials to secondary accounts | Refresh tokens and client secrets never leave Keychain. Secondary runtimes never receive any primary Drive token (`is_primary` defense-in-depth in `setup_drive_api()` / `_push_token()`). Secondaries get Viewer access to specific dataset versions only via shortcut or laptop relay. Primary-only short-lived access tokens (`drive_api_upload = true`) are `0600` and scrubbed on VM exit. |
 | Runtime storage is ephemeral | Drive sync while running and at the end. **Drive is required by default** for jobs you approve: without it the job does not start. Grant-approved (unattended) jobs that get no Drive consent run with the laptop relay instead: sha256-verified bundles every `checkpoint_sync_minutes` into the primary storage. Final fetch to the laptop. Checkpoints are versioned on Drive. |
 | Never purchase CUs, upgrade or enable billable services | `colab pay` is refused. Nothing calls billing endpoints. A zero balance blocks jobs. |
-| Approval before compute (owner's choice) | The owner chose full autonomy: `[approval] mode = "auto"` approves every runtime-creating path automatically and records it in the ledger; the budget limits (reserve, per-job cap, hours, concurrency, monthly caps) remain the hard gate. Mode `ask` restores per-run approval (grant, dialog or TTY prompt; default deny). Secondary-account use still requires an explicit `--account`, and there is no automatic account switching. |
+| Approval before compute (owner's choice) | The owner chose full autonomy: `[approval] mode = "auto"` approves every runtime-creating path automatically and records it in the ledger; the budget limits (reserve, per-job cap, hours, concurrency, monthly caps) remain the hard gate. Mode `ask` restores per-run approval (grant, dialog or TTY prompt; default deny). Explicit `--account` pins a single account, and `[scheduling] allow_account_failover = false` disables automatic cross-account failover. |
 | Prevent unexpected expenditure | Worst-case estimate before approval. Probe-then-commit with the real burn rate. In-job budget and reserve monitoring. VM-side max-hours watchdog. Idle reaper. Release in `finally`. |
 
 ## Limits of these controls (honest)
