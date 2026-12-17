@@ -53,7 +53,7 @@ _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b|\bstatus(?:\s+code)?[:=\s]+(\d
 
 _RESTRICTED_RE = re.compile(
     r"account has been blocked|suspected abusive|abusive activity|account.{0,30}(?:restricted|suspended|banned|disabled)|"
-    r"violat(?:ed|ing).{0,25}(?:terms|policy)", re.I)
+    r"violat(?:ed|ing).{0,25}(?:terms|policy)|\bDENYLISTED\b", re.I)
 _AUTH_RE = re.compile(
     r"to authorize colab-cli|not signed in|invalid_grant|token.{0,20}(?:expired|revoked|invalid)|"
     r"identity mismatch|signed in as .+, expected|unauthenticated|authentication failed|"
@@ -69,17 +69,18 @@ _INELIGIBLE_RE = re.compile(
     r"ineligible accelerator|unsupported accelerator|entitlement.{0,25}accelerator", re.I)
 _RATE_LIMIT_RE = re.compile(
     r"\bHTTP\s*429\b|rate[- ]?limit|too many requests|quota exceeded|resource_exhausted|"
-    r"usage limit|exceeded usage|gpu usage limit|cannot connect to gpu backend", re.I)
+    r"usage limit|exceeded usage|gpu usage limit|cannot connect to gpu backend|\bQUOTA_EXCEEDED_USAGE_TIME\b", re.I)
 _CONCURRENCY_RE = re.compile(
-    r"too many active sessions|already active|concurrency limit|too many assignments|active runtime\(s\)", re.I)
+    r"too many active sessions|already active|concurrency limit|too many assignments|active runtime\(s\)|"
+    r"\bTOO_MANY_ACTIVE_RUNTIMES\b", re.I)
 _NETWORK_RE = re.compile(
     r"timed out|readtimeout|connecttimeout|connection reset|connection refused|connection aborted|"
     r"temporary failure in name resolution|name or service not known|dns|network is unreachable|"
-    r"broken pipe|sslerror|remotedisconnected|proxyerror|urlerror", re.I)
+    r"broken pipe|sslerror|remotedisconnected|proxyerror|urlerror|\bDEADLINE_EXCEEDED\b|\bNETWORK_ERROR\b", re.I)
 _CAPACITY_EXPLICIT_RE = re.compile(
     r"capacity.{0,40}(?:unavailable|exhausted|shortage)|temporarily unavailable|"
     r"no (?:free|available) (?:gpu|tpu|backend|capacity)|requested accelerator is not available|"
-    r"out of capacity|cannot assign.+capacity", re.I)
+    r"out of capacity|cannot assign.+capacity|\bNO_RUNTIMES\b|assignWithRetry.{0,40}context deadline exceeded", re.I)
 _TOS_AMBIGUOUS_RE = re.compile(
     r"accept the colab terms of service|first-time colab account|newly entitled", re.I)
 _PERMANENT_CFG_RE = re.compile(
@@ -211,6 +212,24 @@ def classify(
             cooldown_seconds=cb_cool,
             summary=f"{acc_label} is not eligible on {acct_label!r}",
             action_hint="Use `--gpu auto`, `--fallback-gpu`, or another eligible account (`rcx gpus`).",
+            raw_detail=raw,
+        )
+
+    # 5b. Explicit Colab Public API NO_RUNTIMES capacity exhaustion (check before generic resource_exhausted!)
+    if re.search(r"\bNO_RUNTIMES\b", raw):
+        return ClassifiedFailure(
+            kind=FailureKind.TRANSIENT_CAPACITY,
+            retryable=True,
+            allow_same_account_fallback=True,
+            allow_provider_failover=can_failover,
+            reconcile_required=True,
+            http_status=status,
+            cooldown_seconds=transient_cb_cool,
+            summary=f"Colab Public API returned NO_RUNTIMES (capacity unavailable for {acc_label} on {acct_label!r})",
+            action_hint=(
+                "Retrying across enabled accounts and shapes with bounded backoff; or connect a runtime in "
+                "https://colab.research.google.com/ and run `rcx adopt JOB`."
+            ),
             raw_detail=raw,
         )
 

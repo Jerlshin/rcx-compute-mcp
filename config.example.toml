@@ -41,6 +41,7 @@ monthly_allocation_cu = 0      # user-declared; 0 = unknown
 renewal_day = 0                # user-declared day of month units are deposited; 0 = unknown
 drive_root = "ResearchCompute" # folder in this account's My Drive
 local_drive_mount = ""         # Drive for desktop path, e.g. "~/Library/CloudStorage/GoogleDrive-EMAIL/My Drive"
+quota_project = ""             # optional GCP quota project ID with colaboratory.googleapis.com enabled (free, no billing needed)
 tags = []                      # optional labels, e.g. ["storage", "default"]
 
 [accounts.secondary]           # optional additional account; delete this table or add [accounts.compute_02], etc.
@@ -55,6 +56,7 @@ monthly_allocation_cu = 0
 renewal_day = 0
 drive_root = "ResearchCompute-secondary"
 local_drive_mount = ""         # not synced locally; outputs are archived to primary storage
+quota_project = ""             # optional GCP quota project ID with colaboratory.googleapis.com enabled
 tags = []
 
 [budget]
@@ -101,6 +103,12 @@ verify_max_gb = 20             # sha256 verify files up to this size (larger fil
 # (no runtime exists while it waits, so waiting costs nothing). `--capacity-wait MIN` overrides per job.
 wait_minutes = 180
 retry_minutes = 10
+# Prefer the official Colab Public API (colaboratory.googleapis.com LRO with up to 200s wait)
+# whenever an account has `quota_project` configured, falling back to legacy /tun/m/assign if denied.
+use_public_api = true
+# When requesting a dual-shape GPU (e.g. A100) without --high-mem and SHAPE_STANDARD returns
+# NO_RUNTIMES on the Public API, also try SHAPE_HIGHMEM on the same account (still gated by budget).
+allow_high_mem_fallback = true
 # A GPU chosen by rcx (--gpu auto) also falls back to the other accelerators that fit the job's memory,
 # cheapest first, on the same account; GPUs that failed this many times in a row recently are tried last.
 deprioritise_after_failures = 2

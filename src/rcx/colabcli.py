@@ -541,10 +541,24 @@ def release_verified(account: str, name: str, endpoint: str | None, attempts: in
             return {"verified": None, "log": log, "detail": "endpoint unknown; release not verifiable"}
         alive = endpoint_alive(account, endpoint)
         if alive is False:
+            _forget_public_runtime(account, name, endpoint)
             return {"verified": True, "log": log}
+        # Belt-and-suspenders: if the runtime was created via Colab Public API, also try DELETE /v1beta/{runtime_name}.
+        qproj = public_api_quota_project(account)
+        if qproj:
+            try:
+                dres = public_delete_runtime(account, quota_project=qproj, session=name, endpoint=endpoint)
+                log.append(f"public-api delete: ok={dres.get('ok')} deleted={dres.get('deleted') or dres.get('reason')}")
+                alive2 = endpoint_alive(account, endpoint)
+                if alive2 is False:
+                    return {"verified": True, "log": log}
+            except ColabError as e:
+                log.append(f"public-api delete error: {str(e)[:120]}")
         target = endpoint
         time.sleep(wait_s * (i + 1))
     alive = endpoint_alive(account, endpoint)
+    if alive is False:
+        _forget_public_runtime(account, name, endpoint)
     return {"verified": alive is False, "log": log,
             "detail": "runtime still listed by the provider" if alive else "provider could not be queried"}
 
@@ -607,6 +621,135 @@ def accelerator_eligible(info: dict | None, accelerator: str) -> bool | None:
     if acc in {x.upper() for x in info.get("ineligibleGpus", []) + info.get("ineligibleTpus", [])}:
         return False
     return acc in {x.upper() for x in info.get("eligibleGpus", []) + info.get("eligibleTpus", [])}
+
+
+def _public_api_cmd() -> list[str] | None:
+    override = os.environ.get("RCX_PUBLIC_API_HELPER")
+    if override:
+        return shlex.split(override)
+    if os.environ.get("RCX_COLAB_BIN"):
+        return None
+    py = paths.VENV / "bin" / "python"
+    if not py.exists():
+        return None
+    return [str(py), "-I", "-m", "rcx.public_api"]
+
+
+def public_api_quota_project(account: str) -> str | None:
+    """Return the account's configured GCP quota project when Colab Public API is enabled."""
+    from rcx import config
+
+    cap = config.load().get("capacity") or {}
+    if not bool(cap.get("use_public_api", True)):
+        return None
+    if _public_api_cmd() is None:
+        return None
+    try:
+        proj = config.account(account).quota_project.strip()
+    except SystemExit:
+        return None
+    return proj or None
+
+
+def _run_public_api(account: str, args: Sequence[str], *, timeout: float = 260.0) -> dict:
+    _require_signed_in(account)
+    cmd = _public_api_cmd()
+    if cmd is None:
+        raise ColabError("Colab Public API helper is not available in this environment")
+    try:
+        res = subprocess.run(
+            [*cmd, *args], env=colab_env(account), capture_output=True, text=True,
+            stdin=subprocess.DEVNULL, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise ColabError(f"public-api {args[0] if args else ''} timed out after {timeout:g}s") from e
+    except OSError as e:
+        raise ColabError(f"public-api helper could not run: {e}") from e
+    if res.returncode != 0:
+        tail = _tail(res.stderr or res.stdout, 4)
+        low = tail.lower()
+        if any(k in low for k in ("keychain", "keyring", "secitem", "failed to retrieve password", "user interaction is not allowed")):
+            raise KeychainUnavailableError(f"macOS Keychain temporarily unavailable for '{account}': {tail}")
+        raise ColabError(f"public-api failed for {account}: {tail}")
+    try:
+        return json.loads(res.stdout.strip().splitlines()[-1])
+    except (json.JSONDecodeError, IndexError) as e:
+        raise ColabError(f"public-api returned invalid JSON for {account}: {_tail(res.stdout or res.stderr, 2)}") from e
+
+
+def _forget_public_runtime(account: str, *keys: str) -> None:
+    p = paths.profile_dir(account) / "public_runtimes.json"
+    if not p.exists():
+        return
+    try:
+        data = json.loads(p.read_text())
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(data, dict):
+        return
+    key_set = {k for k in keys if k}
+    changed = False
+    for k in list(data.keys()):
+        rec = data.get(k)
+        if k in key_set or (isinstance(rec, dict) and (rec.get("endpoint") in key_set or rec.get("session") in key_set)):
+            data.pop(k, None)
+            changed = True
+    if changed:
+        try:
+            p.write_text(json.dumps(data, indent=2))
+        except OSError:
+            pass
+
+
+def public_create_runtime(
+    account: str,
+    session_name: str,
+    accelerator: str,
+    *,
+    quota_project: str,
+    high_mem: bool = False,
+    wait_seconds: float = 200.0,
+) -> dict:
+    """Create a Colab runtime via the official Public REST API (`colaboratory.googleapis.com`)."""
+    cfg = paths.sessions_file(account)
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    args = [
+        "create", "--project", quota_project, "--config", str(cfg),
+        "--session", session_name, "--accelerator", accelerator,
+        "--wait-seconds", f"{max(30.0, float(wait_seconds)):g}",
+    ]
+    if high_mem:
+        args.append("--high-mem")
+    return _run_public_api(account, args, timeout=max(90.0, float(wait_seconds) + 60.0))
+
+
+def public_delete_runtime(
+    account: str,
+    *,
+    quota_project: str,
+    runtime_name: str | None = None,
+    session: str | None = None,
+    endpoint: str | None = None,
+) -> dict:
+    """Delete a runtime via `DELETE /v1beta/{runtime_name}?allowMissing=true`."""
+    args = ["delete", "--project", quota_project, "--config", str(paths.sessions_file(account))]
+    if runtime_name:
+        args += ["--runtime-name", runtime_name]
+    if session:
+        args += ["--session", session]
+    if endpoint:
+        args += ["--endpoint", endpoint]
+    return _run_public_api(account, args, timeout=60.0)
+
+
+def public_probe(account: str, *, quota_project: str) -> dict:
+    """Non-allocating probe of Colab Public API subscription, eligible specs, and active runtimes."""
+    return _run_public_api(account, ["probe", "--project", quota_project], timeout=45.0)
+
+
+def public_enable_service(account: str, *, quota_project: str) -> dict:
+    """Enable `colaboratory.googleapis.com` on `quota_project` (free; no billing required) and probe."""
+    return _run_public_api(account, ["enable", "--project", quota_project], timeout=120.0)
 
 
 def _adopt_cmd() -> list[str] | None:

@@ -1055,7 +1055,14 @@ class Engine:
                             why_sw = ("; ".join(failover_notes[-3:]) if failover_notes
                                       else f"first available account for {acc}")
                             self._switch_account(cand_acct, reason=why_sw)
-                        ledger.record_availability(self.acct, acc, True, "reconciled" if alloc.reconciled else "")
+                        if getattr(alloc, "high_mem_used", False) and not self.spec.get("high_mem"):
+                            self.result["high_mem_fallback"] = True
+                            self.log(f"allocated {acc} (High-RAM shape fallback via {alloc.api_mode}) on {self.acct}")
+                        if getattr(alloc, "api_mode", None):
+                            self.result["api_mode"] = alloc.api_mode
+                        if getattr(alloc, "runtime_name", None):
+                            self.result["runtime_name"] = alloc.runtime_name
+                        ledger.record_availability(self.acct, acc, True, "reconciled" if alloc.reconciled else alloc.api_mode)
                         failures.record_breaker_success(self.acct, acc)
                         failures.cache_availability(self.acct, acc, status="available", detail="allocated")
                         self.result.pop("failure_classification", None)
@@ -1372,7 +1379,8 @@ class Engine:
         delta = after.rate_hourly - before.rate_hourly
         if not self.result.get("adopted_endpoint") and after.assignments == before.assignments + 1 and delta > 0:
             self.rate, src = delta, "observed (provider burn-rate delta)"
-            ledger.record_rate(self.acct, self.job["accelerator"], "high" if self.spec.get("high_mem") else "std",
+            shape_lbl = "high" if (self.spec.get("high_mem") or self.result.get("high_mem_fallback")) else "std"
+            ledger.record_rate(self.acct, self.job["accelerator"], shape_lbl,
                                delta, "provider burn-rate delta")
         else:
             r = budget.rate_for(self.job["accelerator"])

@@ -548,3 +548,103 @@ def test_adopt_browser_runtime_via_flag_and_rcx_adopt_command(repo, isolated_4ac
     j_w = ledger.get_job(jid_w)
     assert j_w["state"] == "succeeded", j_w["result"]
     assert j_w["result"]["endpoint"] == "gpu-a100-s-webui-002"
+
+
+def test_public_api_allocation_high_mem_fallback_and_service_disabled_tunnel_fallback(
+    repo, isolated_4acct, monkeypatch, capsys
+):
+    """Colab Public API (`colaboratory.googleapis.com`):
+    1. Structured error reasons classify accurately (`NO_RUNTIMES`, `TOO_MANY_ACTIVE_RUNTIMES`,
+       `QUOTA_EXCEEDED_USAGE_TIME`, `DENYLISTED`, `DEADLINE_EXCEEDED`).
+    2. When `SHAPE_STANDARD` returns `NO_RUNTIMES`, automatically tries `SHAPE_HIGHMEM` on the same
+       account and records `high_mem_fallback=True` + `api_mode='public_api'`.
+    3. When `SERVICE_DISABLED` / 403 is returned, seamlessly falls back to legacy `colab new`.
+    4. `rcx public-api setup` and `rcx public-api status --json` configure and verify `quota_project`."""
+    from rcx import accounts, approval, cli, colabcli, config, failures, jobs, ledger, paths, registry
+
+    # 1. Structured Public API error classifications
+    assert failures.classify("NO_RUNTIMES: CreateAssignment: generic::resource_exhausted: assignWithRetry: after 1 retries: context deadline exceeded",
+                             account="lab_main", accelerator="A100", provider_allows_failover=True).kind == failures.FailureKind.TRANSIENT_CAPACITY
+    assert failures.classify("TOO_MANY_ACTIVE_RUNTIMES: limit reached",
+                             account="lab_main", accelerator="A100", provider_allows_failover=True).kind == failures.FailureKind.CONCURRENCY_LIMIT
+    assert failures.classify("QUOTA_EXCEEDED_USAGE_TIME: insufficient quota",
+                             account="lab_main", accelerator="A100", provider_allows_failover=True).kind == failures.FailureKind.RATE_LIMITED
+    assert failures.classify("DENYLISTED: blocked",
+                             account="lab_main", accelerator="A100", provider_allows_failover=True).kind == failures.FailureKind.ACCOUNT_RESTRICTED
+    cf_dl = failures.classify("DEADLINE_EXCEEDED: operation timed out",
+                              account="lab_main", accelerator="A100", provider_allows_failover=True)
+    assert cf_dl.kind == failures.FailureKind.NETWORK_FAILURE and cf_dl.reconcile_required is True
+
+    monkeypatch.setattr(accounts, "require_verified", lambda a, live=True: None)
+    monkeypatch.setattr(jobs, "spawn_engine", lambda job_id: jobs.Engine(job_id).run() or 0)
+    approval.authorize_repo(str(repo), "research")
+
+    # 2. `rcx public-api setup` persists quota_project into config.toml
+    monkeypatch.setattr(
+        colabcli, "public_enable_service",
+        lambda acct, *, quota_project: {
+            "ok": True, "project": quota_project, "service": "colaboratory.googleapis.com",
+            "enabled_now": True, "subscription_tier": "SUBSCRIPTION_TIER_PRO",
+            "eligible_specs": [{"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_HIGHMEM"}],
+        },
+    )
+    capsys.readouterr()
+    assert cli.main(["public-api", "setup", "lab_main", "--project", "demo-proj-123", "--json"]) == 0
+    setup_out = json.loads(capsys.readouterr().out)
+    assert setup_out["ok"] is True and setup_out["project"] == "demo-proj-123"
+    assert config.account("lab_main").quota_project == "demo-proj-123"
+
+    # 3. Public API: SHAPE_STANDARD -> NO_RUNTIMES, automatic SHAPE_HIGHMEM fallback -> succeeds!
+    pub_calls: list[tuple[str, str, bool]] = []
+    monkeypatch.setattr(colabcli, "public_api_quota_project", lambda acct: config.account(acct).quota_project or None)
+
+    def fake_pub_create(account, session_name, accelerator, *, quota_project, high_mem=False, wait_seconds=200.0):
+        pub_calls.append((account, accelerator, high_mem))
+        if not high_mem:
+            return {
+                "ok": False, "http_status": None, "rpc_code": 9,
+                "reason": "NO_RUNTIMES", "message": "assignWithRetry: context deadline exceeded",
+            }
+        # Register fake server + local session so exec/upload/stop run cleanly end-to-end!
+        srv_dir = Path(os.environ["FAKE_COLAB_STATE"]) / account
+        srv_dir.mkdir(parents=True, exist_ok=True)
+        srv_file = srv_dir / "server.json"
+        srv_data = json.loads(srv_file.read_text()) if srv_file.exists() else {"balance": 300.0, "sessions": {}}
+        ep = f"gpu-a100-hm-pub-{session_name}"
+        srv_data["sessions"][session_name] = {"acc": accelerator, "endpoint": ep}
+        srv_file.write_text(json.dumps(srv_data))
+        sf = paths.sessions_file(account)
+        sf.parent.mkdir(parents=True, exist_ok=True)
+        local = json.loads(sf.read_text()) if sf.exists() else {}
+        local[session_name] = {"name": session_name, "token": "t", "url": "u", "endpoint": ep, "accelerator": accelerator}
+        sf.write_text(json.dumps(local))
+        return {
+            "ok": True, "endpoint": ep, "runtime_name": f"runtimes/r-{session_name}",
+            "accelerator": accelerator, "variant": "GPU", "machine_shape": "HIGH_RAM", "high_mem": True,
+        }
+
+    monkeypatch.setattr(colabcli, "public_create_runtime", fake_pub_create)
+    spec = jobs.JobSpec(runs=[{"id": "r0", "command": "python src/train.py"}], repo=str(repo),
+                        accelerator="A100", max_hours=1, account="lab_main")
+    jid = jobs.submit([spec])[0]
+    j = ledger.get_job(jid)
+    assert j["state"] == "succeeded", j["result"]
+    assert pub_calls == [("lab_main", "A100", False), ("lab_main", "A100", True)]
+    assert j["result"]["api_mode"] == "public_api"
+    assert j["result"]["high_mem_fallback"] is True
+    assert j["result"]["runtime_name"].startswith("runtimes/r-")
+
+    # 4. Public API SERVICE_DISABLED falls back seamlessly to legacy `colab new`!
+    monkeypatch.setattr(
+        colabcli, "public_create_runtime",
+        lambda *a, **kw: {"ok": False, "http_status": 403, "reason": "SERVICE_DISABLED", "message": "disabled"},
+    )
+    spec_fb = jobs.JobSpec(runs=[{"id": "r0", "command": "python src/train.py"}], repo=str(repo),
+                           accelerator="T4", max_hours=1, account="lab_main")
+    jid_fb = jobs.submit([spec_fb])[0]
+    j_fb = ledger.get_job(jid_fb)
+    assert j_fb["state"] == "succeeded", j_fb["result"]
+    assert j_fb["result"]["api_mode"] == "tunnel"
+
+    # Clean up quota_project on isolated config
+    registry.update_account("lab_main", quota_project=None)

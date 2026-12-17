@@ -298,6 +298,7 @@ def add_account(
     denied_accelerators: list[str] | tuple[str, ...] = (),
     tags: list[str] | tuple[str, ...] = (),
     notes: str = "",
+    quota_project: str = "",
 ) -> dict[str, Any]:
     """Dynamically register a new compute account in config.toml without code changes."""
     err = validate_alias(name)
@@ -345,6 +346,8 @@ def add_account(
             entry["denied_accelerators"] = [a.upper() for a in denied_accelerators]
         if notes:
             entry["notes"] = notes
+        if quota_project:
+            entry["quota_project"] = str(quota_project).strip()
         accts[name] = entry
         backup = save_config(raw)
     ledger.event("registry", f"added account {name} (role={role}, enabled={enabled})", account=name)
@@ -408,7 +411,7 @@ def update_account(name: str, **updates: Any) -> dict[str, Any]:
         "email", "enabled", "provider", "priority", "plan", "antigravity_alias",
         "monthly_allocation_cu", "renewal_day", "drive_root", "local_drive_mount",
         "max_concurrent", "reserve_cu", "max_job_cu", "max_job_hours", "monthly_cu_cap",
-        "allowed_accelerators", "denied_accelerators", "tags", "notes",
+        "allowed_accelerators", "denied_accelerators", "tags", "notes", "quota_project",
     }
     unknown = set(updates) - allowed_fields
     if unknown:

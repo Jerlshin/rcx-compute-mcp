@@ -64,6 +64,9 @@ class AllocationResult:
     failure: failures.ClassifiedFailure | None = None
     raw_output: str = ""
     reconciled: bool = False
+    runtime_name: str | None = None
+    high_mem_used: bool = False
+    api_mode: str = "tunnel"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -301,6 +304,23 @@ class ColabProvider(ComputeProvider):
             except colabcli.ColabError:
                 pre_endpoints = None
 
+        # 1. Prefer the official Colab Public REST API (colaboratory.googleapis.com LRO with up to
+        #    200s wait deadline, avoiding legacy /tun/m/assign's ~30s HTTP 503 frontend cutoff) when
+        #    this account has a configured GCP quota project.
+        quota_proj = colabcli.public_api_quota_project(account)
+        if quota_proj:
+            pub_res = self._allocate_public_api(
+                account, session, acc,
+                quota_project=quota_proj,
+                high_mem=high_mem,
+                timeout=timeout,
+                active_assignments=active_assignments,
+                max_concurrent=max_concurrent,
+                pre_endpoints=pre_endpoints,
+            )
+            if pub_res is not None:
+                return pub_res
+
         rcfg = config.resilience()
         if assign_retries is not None:
             eff_retries = max(0, int(assign_retries))
@@ -362,6 +382,121 @@ class ColabProvider(ComputeProvider):
                                         endpoint=ep, raw_output=detail, reconciled=True)
         return AllocationResult(ok=False, account=account, accelerator=acc, session=session,
                                 failure=fail, raw_output=detail)
+
+    _PUBLIC_FALLBACK_REASONS = frozenset({
+        "SERVICE_DISABLED",
+        "USER_PROJECT_DENIED",
+        "PERMISSION_DENIED",
+        "API_KEY_INVALID",
+    })
+    _DUAL_SHAPE_ACCELS = frozenset({"A100", "T4", "CPU", "NONE"})
+
+    def _allocate_public_api(
+        self,
+        account: str,
+        session: str,
+        acc: str,
+        *,
+        quota_project: str,
+        high_mem: bool,
+        timeout: float,
+        active_assignments: int | None,
+        max_concurrent: int | None,
+        pre_endpoints: set[str] | None,
+    ) -> AllocationResult | None:
+        """Allocate via `colaboratory.googleapis.com/v1beta/runtimes` LRO.
+
+        Returns `None` only when the Public API is unconfigured/denied for the quota project
+        (`SERVICE_DISABLED` / 403 / 401), signalling `allocate()` to fall back cleanly to the
+        legacy Tunnel API (`colab new`).
+        """
+        cap = config.load().get("capacity") or {}
+        allow_hm_fb = bool(cap.get("allow_high_mem_fallback", True))
+        wait_s = min(200.0, max(60.0, float(timeout) - 30.0))
+        shapes_to_try = [True] if high_mem else (
+            [False, True] if (allow_hm_fb and acc in self._DUAL_SHAPE_ACCELS) else [False]
+        )
+
+        last_detail = ""
+        last_fail: failures.ClassifiedFailure | None = None
+        for idx, try_hm in enumerate(shapes_to_try):
+            try:
+                res = colabcli.public_create_runtime(
+                    account, session, acc,
+                    quota_project=quota_project,
+                    high_mem=try_hm,
+                    wait_seconds=wait_s,
+                )
+            except colabcli.ColabError as e:
+                detail = str(e)
+                fail = failures.classify(
+                    detail, provider="colab", account=account, accelerator=acc,
+                    has_prior_success=failures.has_prior_success(account),
+                    active_assignments=active_assignments, max_concurrent=max_concurrent,
+                    provider_allows_failover=self.capabilities().supports_cross_account_failover,
+                )
+                if fail.reconcile_required:
+                    ep = self._reconcile_session(
+                        account, session, expected_accelerator=acc, high_mem=try_hm, pre_endpoints=pre_endpoints,
+                    )
+                    if ep:
+                        return AllocationResult(
+                            ok=True, account=account, accelerator=acc, session=session,
+                            endpoint=ep, raw_output=detail, reconciled=True,
+                            high_mem_used=try_hm, api_mode="public_api",
+                        )
+                return AllocationResult(
+                    ok=False, account=account, accelerator=acc, session=session,
+                    failure=fail, raw_output=detail, api_mode="public_api",
+                )
+
+            if res.get("ok"):
+                return AllocationResult(
+                    ok=True,
+                    account=account,
+                    accelerator=acc,
+                    session=session,
+                    endpoint=str(res.get("endpoint") or ""),
+                    runtime_name=res.get("runtime_name"),
+                    high_mem_used=bool(res.get("high_mem", try_hm)),
+                    raw_output=f"public-api:{res.get('runtime_name') or ''}",
+                    api_mode="public_api",
+                )
+
+            reason = str(res.get("reason") or "").upper()
+            http_status = res.get("http_status")
+            msg = str(res.get("message") or reason or "public API allocation failed")
+            if reason in self._PUBLIC_FALLBACK_REASONS or http_status in (401, 403):
+                # Quota project not enabled or lacks permission: fall back seamlessly to legacy Tunnel CLI.
+                return None
+
+            detail = f"HTTP {http_status} {reason}: {msg}" if http_status else f"{reason}: {msg}"
+            fail = failures.classify(
+                detail, provider="colab", account=account, accelerator=acc,
+                has_prior_success=failures.has_prior_success(account),
+                active_assignments=active_assignments, max_concurrent=max_concurrent,
+                provider_allows_failover=self.capabilities().supports_cross_account_failover,
+            )
+            if fail.reconcile_required and reason in ("DEADLINE_EXCEEDED", "NETWORK_ERROR"):
+                ep = self._reconcile_session(
+                    account, session, expected_accelerator=acc, high_mem=try_hm, pre_endpoints=pre_endpoints,
+                )
+                if ep:
+                    return AllocationResult(
+                        ok=True, account=account, accelerator=acc, session=session,
+                        endpoint=ep, raw_output=detail, reconciled=True,
+                        high_mem_used=try_hm, api_mode="public_api",
+                    )
+            last_detail, last_fail = detail, fail
+            # Only attempt SHAPE_HIGHMEM fallback when SHAPE_STANDARD hit NO_RUNTIMES capacity exhaustion.
+            if idx + 1 < len(shapes_to_try) and fail.kind == failures.FailureKind.TRANSIENT_CAPACITY:
+                continue
+            break
+
+        return AllocationResult(
+            ok=False, account=account, accelerator=acc, session=session,
+            failure=last_fail, raw_output=last_detail, api_mode="public_api",
+        )
 
     def _reconcile_session(
         self,

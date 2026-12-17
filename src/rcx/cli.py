@@ -302,6 +302,7 @@ def cmd_accounts(args) -> int:
             monthly_cu_cap=args.monthly_cu_cap,
             allowed_accelerators=args.allow_gpu or (), denied_accelerators=args.deny_gpu or (),
             tags=args.tag or (), notes=args.note or "",
+            quota_project=getattr(args, "quota_project", None) or "",
         )
         if not _json(args, res):
             print(f"added account '{args.account}' ({args.role}, enabled={not args.disabled}); "
@@ -765,6 +766,67 @@ def cmd_wait(args) -> int:
     return 0 if state == "succeeded" else (0 if state not in jobs.TERMINAL else 1)
 
 
+def cmd_public_api(args) -> int:
+    from rcx import colabcli, config, gdrive, registry, util
+
+    names = [args.account] if args.account else list(config.enabled_accounts())
+    results = []
+    any_fail = False
+    for name in names:
+        acct = config.account(name)
+        proj = (args.project or "").strip() if args.account else ""
+        if not proj:
+            proj = acct.quota_project.strip()
+        if not proj and args.action == "setup":
+            # Auto-detect the account's existing Drive OAuth client GCP project from Keychain if present.
+            try:
+                cc = gdrive.client_config(name) or {}
+                inner = cc.get("installed") or cc.get("web") or cc
+                if isinstance(inner, dict) and inner.get("project_id"):
+                    proj = str(inner["project_id"]).strip()
+            except Exception:
+                pass
+        if not proj:
+            rec = {
+                "account": name, "ok": False, "project": None,
+                "error": "no quota_project configured (pass --project GCP_PROJECT_ID)",
+            }
+            results.append(rec)
+            any_fail = True
+            continue
+        try:
+            if args.action == "setup":
+                res = colabcli.public_enable_service(name, quota_project=proj)
+                if res.get("ok"):
+                    registry.update_account(name, quota_project=proj)
+            else:
+                res = colabcli.public_probe(name, quota_project=proj)
+        except colabcli.ColabError as e:
+            res = {"ok": False, "project": proj, "error": str(e)}
+        rec = {"account": name, **res}
+        results.append(rec)
+        if not rec.get("ok"):
+            any_fail = True
+
+    if _json(args, results[0] if (args.account and results) else results):
+        return 0 if not any_fail else 1
+    rows = []
+    for r in results:
+        specs = r.get("eligible_specs") or []
+        gpus = sorted({s.get("accelerator") for s in specs if s.get("variant") == "VARIANT_GPU" and s.get("accelerator")})
+        rows.append([
+            r["account"],
+            r.get("project") or "-",
+            "yes" if r.get("ok") else "NO",
+            r.get("subscription_tier") or "-",
+            ",".join(gpus) or "-",
+            len(r.get("active_runtimes") or []) if r.get("ok") else "-",
+            (r.get("message") or r.get("error") or r.get("reason") or "")[:60],
+        ])
+    print(util.table(rows, ["account", "quota_project", "ready", "tier", "eligible GPUs", "active", "detail"]))
+    return 0 if not any_fail else 1
+
+
 def cmd_adopt(args) -> int:
     from rcx import jobs
 
@@ -1144,6 +1206,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--deny-gpu", action="append", default=[])
     s.add_argument("--tag", action="append", default=[])
     s.add_argument("--note", default="")
+    s.add_argument("--quota-project", default="", help="GCP quota project ID with colaboratory.googleapis.com enabled")
     s.add_argument("--disabled", action="store_true")
     s.add_argument("--enabled-only", action="store_true")
     s.add_argument("--live", action="store_true")
@@ -1213,6 +1276,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("job")
     s.add_argument("--timeout", type=float, default=540)
     s.set_defaults(func=cmd_wait)
+    s = sub.add_parser("public-api", help="enable or check Google Colab Public REST API (colaboratory.googleapis.com)")
+    s.add_argument("action", choices=["status", "setup"])
+    s.add_argument("account", nargs="?", help="account alias (default: all enabled accounts)")
+    s.add_argument("--project", default=None, help="GCP quota project ID (for setup; auto-detects Drive project if omitted)")
+    s.set_defaults(func=cmd_public_api)
+
     s = sub.add_parser("adopt", help="attach an existing unmanaged Colab runtime (e.g. Web UI) to a waiting job")
     s.add_argument("job", help="waiting or provisioning job id")
     s.add_argument("--account", default=None, help="account alias holding the live runtime")
@@ -1328,7 +1397,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 JSON_COMMANDS = (
-    "doctor", "accounts", "capacity", "queue", "config", "mcp",
+    "doctor", "accounts", "capacity", "queue", "config", "mcp", "public-api",
     "auth", "usage", "budget", "gpus", "plan", "run", "sweep", "jobs", "status", "wait",
     "adopt", "stop", "resume", "pull", "runs", "grants", "repo", "snapshot", "storage", "data", "drive", "reap",
 )
