@@ -7,14 +7,16 @@ login Keychain under ``research-compute/drive/<account>`` (users ``oauth_client`
 
 Credential boundary (exact implementation):
 - Refresh tokens and OAuth client secrets NEVER leave the macOS Keychain.
-- For **primary-account** unattended runtimes when `[autonomy] drive_api_upload = true`, the laptop
-  engine mints a short-lived (~1 h) OAuth access token for the primary account only (`access_token()`),
-  pushes it to the primary runtime (`0600`), refreshes it before expiry, and the runner scrubs it on exit.
-  This grants the primary's own VM the same Drive access Colab's built-in Drive mount provides, without
-  exposing the refresh token or client secret. Set `[autonomy] drive_api_upload = false` to disable.
-- **Secondary-account** runtimes NEVER receive any primary credential or Drive API token. They access
-  authorized datasets via least-privilege read-only Drive shares (with Drive mount) or via the laptop
-  relay, and outputs are archived into the single authoritative primary Google Drive.
+- One storage, many compute accounts: the primary's My Drive/<drive_root> holds every durable byte (datasets,
+  checkpoints, outputs, HF cache) whichever account's runtime computes. When `[autonomy] drive_api_upload` is
+  on, the laptop engine mints a short-lived (~1 h) OAuth access token for the PRIMARY (`access_token()`),
+  pushes it to the job's runtime (`0600`), refreshes it before expiry while the runner works, stops refreshing
+  once it finalises, and the runner scrubs it on exit. With `[autonomy] drive_api_all_accounts = true`
+  (default) that includes runtimes of non-primary accounts, which therefore never mount their own Drive.
+  All accounts are the same person's; the token grants a runtime what a primary Drive mount would.
+- `drive_api_all_accounts = false` restores the older isolation: non-primary runtimes get no primary token
+  and use least-privilege read-only dataset shares (with their own Drive mount) or the laptop relay.
+  `drive_api_upload = false` disables Drive API tokens on runtimes entirely.
 
 Scopes: the least privilege that works.
 - primary: ``drive``. ``drive.file`` cannot act on files created by Drive for desktop, which is
@@ -349,8 +351,8 @@ def run_folder(account: str, names: list[str]) -> str:
 
 
 def access_token(account: str, min_valid_s: float = 2700) -> dict:
-    """A short-lived (about 1 h) access token for a runtime of this same account. The refresh token and the
-    OAuth client secret never leave the Keychain."""
+    """A short-lived (about 1 h) access token for this account's Drive, pushed to job runtimes (of any account
+    under shared primary storage). The refresh token and the OAuth client secret never leave the Keychain."""
     import calendar
 
     from google.auth.transport.requests import Request

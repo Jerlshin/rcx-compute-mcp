@@ -5,6 +5,71 @@ All notable changes to `rcx` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **One storage, many compute accounts (ADR-007).** Runtimes of every enabled account write checkpoints and
+  outputs straight into the primary Drive through the Drive API, using the primary's short-lived token.
+  - They also read datasets, resume checkpoints and the HF cache from there.
+  - Before, a job that the scheduler or capacity failover put on a secondary lost direct Drive access. It fell
+    back to the laptop relay: about 2.4 MB/s, every `checkpoint_sync_minutes`, and only while the laptop was
+    awake.
+  - Non-primary runtimes no longer mount their own Drive, and datasets are no longer shared with other
+    accounts.
+  - `[autonomy] drive_api_all_accounts = false` restores the previous isolation model.
+- `config.allow_account_failover()` is the single failover switch. An explicit `[defaults]
+  allow_auto_secondary = false` now disables failover, as documented; before, nothing read it.
+  - Migration carries the value over, and `rcx config validate` / `rcx doctor` warn when the two keys disagree.
+
+### Fixed
+- **Checkpoints lost after a failed final Drive sync.** The VM fallback package now includes every file not
+  confirmed on Drive, checkpoints included.
+- **Inconclusive Drive verification.** A Drive API job whose verification was inconclusive ended with no local
+  outputs. It now pulls from Drive, and so do `lost` and `stop --now` jobs.
+- **Runner Drive API path:**
+  - jittered backoff up to 64 s for 403 rate-limit, 429 and 5xx errors;
+  - one failing file no longer aborts the whole sync pass;
+  - a 308 response with no `Range` header is read as offset 0;
+  - a 401 re-reads the token before failing;
+  - no more duplicate same-name files after an error;
+  - rotated checkpoints are trashed on Drive;
+  - files over 1 GiB that keep changing are re-uploaded at most every 30 min;
+  - the HF cache upload skips symlinks and files already on Drive, and runs after the run outputs are safe.
+- **Runner sync races:** the periodic syncer no longer races the final pass, and relay bundles hash exactly the
+  bytes that were archived. One changing checkpoint used to stall the relay for the rest of the job.
+- **STOP and the deadline** are honoured during dependency setup and dataset staging.
+- **Stop and adopt requests:**
+  - `rcx stop` arriving during an allocation round was overwritten by the engine. Live-state writes no longer
+    replace an external stop.
+  - `rcx adopt` requests survive the engine's result writes.
+- **412 "precondition failed"** with free slots is no longer classified as a concurrency limit, which had
+  skipped same-account fallbacks. Bare 412s on accounts with prior successes no longer spend the
+  ambiguous-retry budget, and that budget resets after a busy round.
+- **`colab exec --timeout`** (seconds without output) is no longer cut to 90 s. The runtime-side unpack step
+  is idempotent and prints a heartbeat.
+- **`release_verified` and engine `finally`** no longer raise past the point where a job is marked done. A
+  restarted engine finalises a job whose runtime was already released, instead of calling it `lost`.
+- **Restart during launch** waits for the detached launcher instead of starting a second runner.
+- **Failed submissions** (for example a missing `--secret-env`) no longer leave an `approved` row for the
+  reaper to start.
+- **`rcx resume`:**
+  - refuses before any GPU is allocated when the old job has no checkpoints;
+  - no longer inherits `--adopt` or the old failover pool;
+  - works for jobs that were computed on any account.
+- **Failover and budgets:**
+  - failover never moves non-shareable datasets to another account's runtime;
+  - the job budget and the reserve follow the account that actually computes.
+- **Laptop-only relay archives** (Drive for desktop not running) are reported as not durable and are never
+  pruned.
+- **MCP server:**
+  - tool output no longer pollutes the JSON-RPC stdout;
+  - malformed or batch requests are rejected without stopping the server;
+  - local runs return their `job_id`;
+  - `rcx_status` reports storage, `artifact_locations` and persistence;
+  - new `rcx_logs` and `rcx_pull` tools.
+- **`--json` CLI** always prints one JSON object, even on unexpected errors. Local jobs never stay `running`
+  after an exception.
+
 ## [1.1.1] - 2026-12-17
 
 ### Fixed

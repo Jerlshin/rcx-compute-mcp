@@ -315,6 +315,15 @@ def upsert_job(job: dict[str, Any]) -> None:
             tuple(row[k] for k in JOB_COLUMNS))
 
 
+# States an engine writes while it works. An external `rcx stop` (state "stopped"/"cancelled") must never be
+# overwritten by one of them, or a stop that lands during a long allocation round is silently lost.
+_LIVE_STATES = frozenset({"queued", "approved", "waiting", "provisioning", "uploading", "launching", "running",
+                          "finishing", "fetching", "datasets"})
+# Result keys written from OUTSIDE the engine (`rcx adopt`). The engine rewrites the whole result from memory, so
+# these are carried over from the stored row unless the new result sets them; clear_result_key() removes them.
+_EXTERNAL_RESULT_KEYS = ("adopt_request",)
+
+
 def update_job(job_id: str, **fields: Any) -> None:
     if not fields:
         return
@@ -325,9 +334,34 @@ def update_job(job_id: str, **fields: Any) -> None:
     for k in ("spec", "result", "approval"):
         if k in fields and fields[k] is not None and not isinstance(fields[k], str):
             fields[k] = json.dumps(util.redact_obj(fields[k]), default=str)
+    sets, vals = [], []
+    for k, v in fields.items():
+        if k == "state" and v in _LIVE_STATES:
+            sets.append("state=CASE WHEN state IN ('stopped','cancelled') THEN state ELSE ? END")
+            vals.append(v)
+        elif k == "result" and isinstance(v, str):
+            expr = "?"
+            vals_r: list[Any] = [v]
+            for key in _EXTERNAL_RESULT_KEYS:
+                path = f"$.{key}"
+                expr = (f"CASE WHEN json_valid(result) AND json_valid({expr}) "
+                        f"AND json_type(result,'{path}') IS NOT NULL AND json_type({expr},'{path}') IS NULL "
+                        f"THEN json_set({expr},'{path}',json(json_extract(result,'{path}'))) ELSE {expr} END")
+                vals_r = vals_r * 4
+            sets.append(f"result={expr}")
+            vals.extend(vals_r)
+        else:
+            sets.append(f"{k}=?")
+            vals.append(v)
     with connect() as con:
-        con.execute(f"UPDATE jobs SET {','.join(f'{k}=?' for k in fields)} WHERE id=?",
-                    (*fields.values(), job_id))
+        con.execute(f"UPDATE jobs SET {','.join(sets)} WHERE id=?", (*vals, job_id))
+
+
+def clear_result_key(job_id: str, key: str) -> None:
+    """Remove one externally written result key (e.g. a consumed `adopt_request`) from the stored row."""
+    with connect() as con:
+        con.execute("UPDATE jobs SET result=json_remove(result, ?), updated=? WHERE id=? AND json_valid(result)",
+                    (f"$.{key}", time.time(), job_id))
 
 
 def get_job(job_id: str) -> dict[str, Any] | None:

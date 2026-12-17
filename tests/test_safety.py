@@ -302,11 +302,11 @@ def test_resume_without_checkpoints_fails_loudly_instead_of_restarting(repo, inl
     approval.authorize_repo(str(repo), "research")
     first = jobs.submit([_spec(repo, "python src/fail.py")])[0]
     assert ledger.get_job(first)["state"] == "failed"
-    second = jobs.resume(first) if "resume" in dir(jobs) else None
-    j = ledger.get_job(second[0] if isinstance(second, list) else second)
-    assert j["state"] in ("error", "failed")
-    st = json.loads((jobs.paths.RUNS / j["id"] / "status.json").read_text())
-    assert "no checkpoint files" in json.dumps(st)
+    before = {j["id"] for j in ledger.list_jobs(limit=500)}
+    # refused on the laptop BEFORE any job or GPU exists (it used to allocate, then fail on the runtime)
+    with pytest.raises(SystemExit, match="no checkpoint"):
+        jobs.resume(first)
+    assert {j["id"] for j in ledger.list_jobs(limit=500)} == before
 
 
 def test_resume_restores_checkpoints_and_signals_resume(repo, inline):
@@ -659,8 +659,8 @@ def test_primary_runtime_uploads_straight_to_drive_without_the_laptop(repo, inli
         assert r["persistence"]["verified"] is True
         assert r["persistence"]["google_drive"]["verified"] == r["persistence"]["google_drive"]["files"] >= 2
         assert r.get("primary_copy") is None                 # nothing copied through the laptop
-        token = json.loads((vm / "drive_token.json").read_text())
-        assert set(token) == {"access_token", "expiry"}      # no refresh token, no client secret
+        tok_p = vm / "drive_token.json"                     # deleted at exit unless the laptop pushed one after
+        assert not tok_p.exists() or set(json.loads(tok_p.read_text())) == {"access_token", "expiry"}  # no refresh token
 
         # a SECONDARY runtime writes straight into the SAME primary Drive with the primary's short-lived token
         # (its dataset comes from the laptop when the primary's cloud copy is not verifiable, sha256-checked)

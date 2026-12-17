@@ -216,13 +216,31 @@ def format_plan(p: dict) -> str:
 
 # ---------------------------------------------------------------- local ----
 
-def run_local(spec: JobSpec, decision: router.Decision, *, detach: bool = False) -> int:
+def run_local(spec: JobSpec, decision: router.Decision, *, detach: bool = False,
+              info: dict | None = None) -> int:
     job_id = util.new_id("j-")
     jd = paths.RUNS / job_id
     cwd = Path(spec.repo) if spec.repo else Path.cwd()
     ledger.upsert_job({"id": job_id, "created": time.time(), "state": "running", "account": None,
                        "target": decision.target, "accelerator": decision.accelerator, "repo": spec.repo,
                        "max_hours": spec.max_hours, "est_cu": 0.0, "pid": os.getpid(), "spec": asdict(spec)})
+    if info is not None:
+        info.update(job_id=job_id, run_dir=str(jd / "run"))
+    overall = 0
+    try:
+        overall = _run_local_runs(spec, decision, job_id, jd, cwd, detach)
+    except BaseException as e:      # never leave a local job "running" forever (bad cwd, Ctrl-C, agent timeout)
+        ledger.update_job(job_id, state="error", result={"exit_code": None, "run_dir": str(jd),
+                                                         "error": f"{type(e).__name__}: {e}"})
+        raise
+    state = "succeeded" if overall == 0 else "failed"
+    ledger.update_job(job_id, state=state, result={"exit_code": overall, "run_dir": str(jd)})
+    util.eprint(f"rcx: [{job_id}] {state} (exit {overall}); outputs in {jd}/run")
+    return overall
+
+
+def _run_local_runs(spec: JobSpec, decision: router.Decision, job_id: str, jd: Path, cwd: Path,
+                    detach: bool) -> int:
     overall = 0
     for run in spec.runs:
         rd = jd / "run" / run["id"]
@@ -254,9 +272,6 @@ def run_local(spec: JobSpec, decision: router.Decision, *, detach: bool = False)
         overall = overall or rc
         if rc != 0 and spec.stop_on_failure:
             break
-    state = "succeeded" if overall == 0 else "failed"
-    ledger.update_job(job_id, state=state, result={"exit_code": overall, "run_dir": str(jd)})
-    util.eprint(f"rcx: [{job_id}] {state} (exit {overall}); outputs in {jd}/run")
     return overall
 
 
@@ -472,6 +487,8 @@ def submit(specs: list[JobSpec], *, dry_run: bool = False, wait: bool = False,
         if unattended and spec.use_drive and _unattended_drive() == "relay":
             spec.require_drive = False      # durability through the laptop relay if nobody grants Drive consent
         _write_remote_job(j, requirements=j["requirements"])
+        if spec.secret_env:
+            _stage_secrets(j["dir"], spec.secret_env)   # before the ledger row: a missing secret leaves no job
         should_queue = bool(enqueue_only or j.get("must_queue") or (j.get("sched") and j["sched"].should_queue))
         init_state = "queued" if should_queue else "approved"
         sched_summary = j["sched"].to_dict() if j.get("sched") else None
@@ -486,20 +503,26 @@ def submit(specs: list[JobSpec], *, dry_run: bool = False, wait: bool = False,
                 e["ref"]: e.get("share") for e in j["ds_plan"]}},
             "result": {"phase": init_state, "scheduling": sched_summary}})
         ledger.event("job", f"{init_state} ({appr['method']})", job_id=j["id"], account=j["account"])
-        if spec.secret_env:
-            _stage_secrets(j["dir"], spec.secret_env)
-        if should_queue:
-            queue_mgr.enqueue(
-                j["id"], account=j["account"], provider=config.account(j["account"]).provider,
-                accelerator=d.accelerator, priority=spec.priority,
-                reason="queued on submission" if enqueue_only else "concurrency saturated",
-            )
-            ids.append(j["id"])
-            print(f"{j['id']}  queued -> {j['account']} / {d.accelerator} (priority {spec.priority})")
-        else:
-            spawn_engine(j["id"])
-            ids.append(j["id"])
-            print(f"{j['id']}  started -> {j['account']} / {d.accelerator}")
+        try:
+            if should_queue:
+                queue_mgr.enqueue(
+                    j["id"], account=j["account"], provider=config.account(j["account"]).provider,
+                    accelerator=d.accelerator, priority=spec.priority,
+                    reason="queued on submission" if enqueue_only else "concurrency saturated",
+                )
+                ids.append(j["id"])
+                print(f"{j['id']}  queued -> {j['account']} / {d.accelerator} (priority {spec.priority})")
+            else:
+                spawn_engine(j["id"])
+                ids.append(j["id"])
+                print(f"{j['id']}  started -> {j['account']} / {d.accelerator}")
+        except BaseException as e:
+            # Never leave an "approved"/"queued" row behind that the reaper would later start on its own.
+            if (ledger.get_job(j["id"]) or {}).get("state") in ("approved", "queued"):
+                queue_mgr.cancel_queued(j["id"])
+                ledger.update_job(j["id"], state="refused",
+                                  result={"phase": "refused", "error": f"submission failed: {e}"})
+            raise
     if enqueue_only:
         dispatch_queue()
     print("follow:  rcx status <job> | rcx logs <job> | rcx wait <job> | rcx stop <job>")
@@ -834,6 +857,10 @@ class Engine:
                 if st.get("mismatched") or (st.get("error") and not st.get("pending")):
                     return self._refuse(f"dataset {ref}: primary cloud copy not usable: "
                                         f"{st.get('error') or 'mismatched ' + ', '.join(st['mismatched'][:3])}")
+                if self._stop_requested():
+                    self.log("stopped while waiting for the dataset upload; nothing was allocated")
+                    self.phase("stopped", "stopped")
+                    return False
                 if time.time() > deadline:
                     return self._refuse(f"dataset {ref}: not fully on Google Drive after {wait_s / 60:.0f} min "
                                         f"({len(st['pending'])} pending, {len(st['missing'])} missing)")
@@ -922,6 +949,10 @@ class Engine:
             return
         self.acct = new_acct
         self.job["account"] = new_acct
+        new_max = float(config.effective_budget(new_acct)["max_job_cu"] or 0)
+        if new_max and float(self.job.get("budget_cu") or 0) > new_max:
+            self.job["budget_cu"] = new_max          # the per-job cap of the account that pays
+            ledger.update_job(self.id, budget_cu=new_max)
         ledger.update_job(self.id, account=new_acct)
         ev_rec = {"from": old_acct, "to": new_acct, "reason": reason, "ts": time.time()}
         self.result["account_failover"] = ev_rec
@@ -1160,6 +1191,7 @@ class Engine:
                         alloc.raw_output, provider=prov.capabilities().name, account=cand_acct,
                         accelerator=acc, active_assignments=before.assignments, max_concurrent=acct_max_conc,
                         provider_allows_failover=prov.capabilities().supports_cross_account_failover,
+                        has_prior_success=failures.has_prior_success(cand_acct),
                     )
                     self._round_failures.append(cf)
                     self.result["failure_classification"] = cf.to_dict()
@@ -1238,7 +1270,7 @@ class Engine:
             want_accs = [str(adopt_req["accelerator"]).upper()] if adopt_req.get("accelerator") else list(tries)
             # Consume one-shot request so a missing endpoint doesn't spin-loop.
             self.result.pop("adopt_request", None)
-            ledger.update_job(self.id, result=self.result)
+            ledger.clear_result_key(self.id, "adopt_request")
         else:
             cand_accts = self._candidate_accounts()
             target_ep = spec_ep
@@ -1347,6 +1379,9 @@ class Engine:
                 return "ok", chosen_acc, before, before
         return None
 
+    def _stop_requested(self) -> bool:
+        return (ledger.get_job(self.id) or {}).get("state") in ("stopped", "cancelled")
+
     def _sleep_unless_stopped(self, seconds: float) -> bool:
         return self._wait_or_wake(seconds) != "stopped"
 
@@ -1411,11 +1446,18 @@ class Engine:
             outcome, got, before, after = self._allocate_round(tries, hours)
             if outcome == "ok":
                 break
+            if self._stop_requested():
+                self.log("stopped while waiting for capacity; nothing was allocated")
+                queue_mgr.release_reservation(self.id, state="cancelled")
+                self.phase("stopped", "stopped")
+                return False
             if outcome == "refused":
                 queue_mgr.release_reservation(self.id, state="released")
                 return False
             if outcome == "ambiguous":
                 ambig_attempts += 1
+            elif outcome == "busy":
+                ambig_attempts = 0      # the ambiguous budget counts consecutive ambiguous rounds only
             can_retry = (
                 (outcome == "busy")
                 or (outcome == "ambiguous" and ambig_attempts < ambig_max)
@@ -1670,14 +1712,17 @@ class Engine:
         relay_every = float(config.budget()["checkpoint_sync_minutes"]) * 60
         misses = 0
         stop_sent = False
+        remote_state = None
         while True:
             if getattr(self, "_launcher_proc", None) and self._launcher_proc.poll() is not None:
                 self._launcher_proc = None
             if (ledger.get_job(self.id) or {}).get("state") == "stopped":
-                self.log("job was stopped externally (`rcx stop --now`)")
+                self.log("job was stopped externally (`rcx stop --now`); the runtime was released immediately")
+                self._stopped_now = True
                 return "stopped"
-            if self.result.get("drive_api"):
-                # Refresh 20 minutes before expiry (and at least every 20 min) so the runtime never hits a gap.
+            if self.result.get("drive_api") and remote_state not in TERMINAL:
+                # Refresh 20 minutes before expiry (and at least every 20 min) so the runtime never hits a gap,
+                # including during the final sync ("finishing"), which can be long for multi-GB checkpoints.
                 exp = getattr(self, "_token_expiry", 0.0)
                 pushed = getattr(self, "_token_pushed", 0.0)
                 if time.time() >= exp - 1200 or time.time() - pushed >= 20 * 60:
@@ -1705,7 +1750,7 @@ class Engine:
                     misses = 0 if alive else misses
             else:
                 misses = 0
-                state = st.get("state")
+                state = remote_state = st.get("state")
                 env = st.get("env") or {}
                 if env.get("drive") and not self.result.get("drive_mount_df"):
                     # Observed 2026-12-05: df of the Drive mount reports the VM disk (253 GB), not the account's
@@ -1724,12 +1769,13 @@ class Engine:
                     self.job["state"] = "running"
                 if state in ("succeeded", "failed", "timeout", "stopped", "error"):
                     self.log(f"remote state: {state}")
+                    if self.result.get("drive_api"):
+                        self._blank_remote_token()
                     return state
             if not stop_sent and spent > float(self.job["budget_cu"]):
                 self.log(f"estimated spend {spent:.1f} CU exceeded job budget {self.job['budget_cu']}; "
                          "requesting graceful stop", "warn")
-                self.request_stop("job budget exhausted")
-                stop_sent = True
+                stop_sent = self._try_request_stop("job budget exhausted")
             hard_deadline = provisioned_at + (float(self.job["max_hours"]) + 0.5) * 3600
             if time.time() > hard_deadline:
                 self.log("runtime exceeded max_hours + 30 min without finishing; releasing it", "warn")
@@ -1738,14 +1784,23 @@ class Engine:
                 try:
                     u = colabcli.usage(self.acct)
                     ledger.record_usage(self.acct, u.balance, u.rate_hourly, u.assignments)
-                    if u.balance <= float(config.budget()["reserve_cu"]) and not stop_sent:
+                    if u.balance <= float(config.effective_budget(self.acct)["reserve_cu"]) and not stop_sent:
                         self.log(f"balance {u.balance:.1f} CU reached the reserve; stopping gracefully", "warn")
-                        self.request_stop("account reserve reached")
-                        stop_sent = True
+                        stop_sent = self._try_request_stop("account reserve reached")
                 except colabcli.ColabError:
                     pass
                 last_usage = time.time()
             time.sleep(POLL_S)
+
+    def _try_request_stop(self, why: str) -> bool:
+        """Ask the runner to stop gracefully; a failed upload is retried on the next poll, never fatal (an
+        exception here would release the runtime without the runner's final sync)."""
+        try:
+            self.request_stop(why)
+            return True
+        except (colabcli.ColabError, subprocess.TimeoutExpired, OSError) as e:
+            self.log(f"could not deliver the stop request ({e}); retrying", "warn")
+            return False
 
     def request_stop(self, why: str) -> None:
         flag = self.dir / "STOP"
@@ -1843,6 +1898,16 @@ class Engine:
                  + (f", MISMATCH: {res['mismatched_files']}" if res["mismatched_files"] else ""),
                  "error" if res["mismatched_files"] else "info")
         return res
+
+    def _fetch_from_drive_best_effort(self) -> None:
+        try:
+            res = self.fetch_from_drive()
+            res.setdefault("note", "fetched from the primary Drive without a verified persistence check")
+            self.result["artifacts"] = res
+        except Exception as e:
+            self.log(f"could not fetch outputs from Google Drive ({e}); they stay there (`rcx pull {self.id}`)",
+                     "warn")
+            self.result["artifacts"] = {"fetched": False, "error": str(e), "source": "drive-api"}
 
     def to_primary_storage(self) -> str | None:
         """Atomically & idempotently archive fetched outputs into the primary account's Drive."""
@@ -2006,13 +2071,30 @@ class Engine:
         self._token_pushed = time.time()
         self._token_expiry = float(tok.get("expiry") or (time.time() + 3000))
 
+    def _blank_remote_token(self) -> None:
+        """The runner is done: overwrite drive_token.json on the VM with an empty token, so a refresh this engine
+        pushed after the runner's own scrub never outlives the job (e.g. on a --keep runtime)."""
+        tmp = self.dir / ".drive_token.blank"
+        try:
+            tmp.write_text(json.dumps({"access_token": "", "expiry": 0}))
+            colabcli.upload_file(self.acct, self.session, tmp, f"{self.remote}/drive_token.json", timeout=120,
+                                 retries=2)
+        except Exception as e:
+            self.log(f"could not blank the Drive token on the runtime ({e}); it expires within the hour", "warn")
+        finally:
+            tmp.unlink(missing_ok=True)
+
     def _relay(self) -> bool:
         """An unattended job planned for the laptop relay (it never depends on Drive consent)."""
         return bool(self.spec.get("unattended")) and not self.spec.get("require_drive", True)
 
     def _archive_dir(self) -> Path:
         """Where this job's files live durably: the primary storage run folder (Drive for desktop uploads it
-        under the primary account), or the job's own folder when primary storage is not available locally."""
+        under the primary account), or the job's own folder when primary storage is not available locally.
+        A relay archive recorded by an earlier engine wins (Drive for desktop may have been off back then)."""
+        rec = (self.result.get("relay") or {}).get("archive")
+        if rec and Path(rec).is_dir():
+            return Path(rec)
         root = storage.local_root(config.primary_account())
         if root:
             return root / "runs" / storage.slug(Path(self.job["repo"]).name) / \
@@ -2053,22 +2135,38 @@ class Engine:
         colabcli.mkdir_remote(self.acct, self.session, stage)
         for n in names:
             colabcli.upload_file(self.acct, self.session, tmp / n, f"{stage}/{n}", timeout=900, retries=3)
-        code = (f"import hashlib, os, shutil, tarfile\nstage, dst, names = {stage!r}, {remote_dir!r}, {names!r}\n"
-                "tar_p = os.path.join(stage, 'assembled.tar')\n"
-                "h = hashlib.sha256()\n"
-                "with open(tar_p, 'wb') as out:\n"
-                "    for n in names:\n"
-                "        with open(os.path.join(stage, n), 'rb') as pf:\n"
-                "            for ch in iter(lambda: pf.read(4*1024*1024), b''):\n"
-                "                h.update(ch); out.write(ch)\n"
-                f"assert h.hexdigest() == {h.hexdigest()!r}, 'checksum'\n"
-                "os.makedirs(dst, exist_ok=True)\n"
-                "with tarfile.open(tar_p) as tf:\n"
-                "    for m in tf.getmembers():\n"
-                "        assert not m.name.startswith('/') and '..' not in m.name.split('/'), m.name\n"
-                "    tf.extractall(dst, filter='data')\n"
-                "shutil.rmtree(stage)\nprint('RCX_PUSH_OK')\n")
-        if "RCX_PUSH_OK" not in self._exec(code, timeout=600):
+        digest = h.hexdigest()
+        # Idempotent and chatty: `colab exec --timeout` counts seconds WITHOUT output, and a retry may run after
+        # (or instead of) a first attempt, so the cell prints a heartbeat while it works and a done-marker named
+        # after the archive's sha256 makes a repeated run a no-op. The stage is removed only after success.
+        code = (f"import hashlib, os, shutil, tarfile, threading, time\n"
+                f"stage, dst, names, digest = {stage!r}, {remote_dir!r}, {names!r}, {digest!r}\n"
+                "marker = stage + '-' + digest[:16] + '.done'\n"
+                "if os.path.exists(marker):\n"
+                "    shutil.rmtree(stage, ignore_errors=True); print('RCX_PUSH_OK', flush=True)\n"
+                "else:\n"
+                "    done = threading.Event()\n"
+                "    def _beat():\n"
+                "        while not done.wait(20): print('rcx: unpacking ...', flush=True)\n"
+                "    threading.Thread(target=_beat, daemon=True).start()\n"
+                "    tar_p = os.path.join(stage, 'assembled.tar')\n"
+                "    h = hashlib.sha256()\n"
+                "    with open(tar_p, 'wb') as out:\n"
+                "        for n in names:\n"
+                "            with open(os.path.join(stage, n), 'rb') as pf:\n"
+                "                for ch in iter(lambda: pf.read(4*1024*1024), b''):\n"
+                "                    h.update(ch); out.write(ch)\n"
+                "    assert h.hexdigest() == digest, 'checksum'\n"
+                "    os.makedirs(dst, exist_ok=True)\n"
+                "    with tarfile.open(tar_p) as tf:\n"
+                "        for m in tf.getmembers():\n"
+                "            assert not m.name.startswith('/') and '..' not in m.name.split('/'), m.name\n"
+                "        tf.extractall(dst, filter='data')\n"
+                "    open(marker, 'w').write(str(time.time()))\n"
+                "    done.set()\n"
+                "    shutil.rmtree(stage, ignore_errors=True)\n"
+                "    print('RCX_PUSH_OK', flush=True)\n")
+        if "RCX_PUSH_OK" not in self._exec(code, timeout=max(600, int(total_bytes / 20e6))):
             raise colabcli.ColabError(f"uploading {what} failed")
         shutil.rmtree(tmp, ignore_errors=True)
         self.log(f"uploaded {what}: {len(files)} file(s), {total_bytes / 1e6:.1f} MB (sha256-verified on the runtime)")
@@ -2226,6 +2324,13 @@ class Engine:
             out.update(verified=bool(files) and not missing, method="laptop relay into primary storage (sha256 "
                        "per file)", relay={"files": len(files), "verified": len(files) - len(missing),
                                            "missing": len(missing)})
+            if not storage.local_root(config.storage_account()):
+                # Drive for desktop is not mounted: the relayed files exist only on this laptop.
+                out.update(verified=False, location="laptop-only", archive=str(self._archive_dir()))
+                self.result["persistence"] = out
+                self.log(f"relayed run files are ONLY on this laptop ({self._archive_dir()}): Google Drive for "
+                         "desktop is not running for the primary account, so nothing reached Google Drive", "error")
+                return
             self.result["persistence"] = out
             self.log((f"durable copy verified in primary storage: {len(files)}/{len(files)} run file(s) relayed "
                       "with the runtime's sha256") if out["verified"] else
@@ -2350,17 +2455,28 @@ class Engine:
         final = "error"
         self._released = False
         try:
-            if phase == "fetching" and self.result.get("drive_api") \
-                    and (self.result.get("release") or {}).get("verified"):
-                # Prior engine already verified Drive persistence and released the GPU, then died mid-fetch.
+            if (self.result.get("release") or {}).get("verified") and phase not in ("queued", "approved"):
+                # A prior engine released the runtime (after verifying Drive persistence, or on `stop --now`) and
+                # died before writing "done". Finalise from what is known; never monitor a released runtime.
                 self._released = True
                 st = util.read_json(self.dir / "status.json", {}) or {}
-                final = st.get("state") if st.get("state") in TERMINAL else "succeeded"
-                self.result["artifacts"] = self.fetch_from_drive()
+                final = st.get("state") if st.get("state") in TERMINAL else (
+                    "succeeded" if phase == "fetching" else "lost")
+                if self.result.get("drive_api") and not (self.result.get("artifacts") or {}).get("fetched"):
+                    self._fetch_from_drive_best_effort()
                 return 0 if final == "succeeded" else 1
             if phase == "launching":
-                # Crashed mid-launch: never start a second runner (it would queue behind the first).
-                phase = "launched" if self.fetch_status() is not None else "uploaded"
+                # Crashed mid-launch: never start a second runner. The launcher is detached and survives the
+                # engine, so trust its pid line in exec.log and give a slow cold start time to write status.json.
+                exec_log = self.dir / "exec.log"
+                started = exec_log.exists() and "RCX_RUNNER_PID" in exec_log.read_text(errors="ignore")
+                seen = self.fetch_status() is not None
+                grace_end = time.time() + float(os.environ.get("RCX_LAUNCH_GRACE_S", "120"))
+                while not (seen or started) and time.time() < grace_end:
+                    time.sleep(min(10.0, max(0.1, grace_end - time.time())))
+                    seen = self.fetch_status() is not None
+                    started = exec_log.exists() and "RCX_RUNNER_PID" in exec_log.read_text(errors="ignore")
+                phase = "launched" if (seen or started) else "uploaded"
             if phase in ("queued", "approved", "datasets"):
                 if not self.prepare_datasets():
                     return 1
@@ -2392,9 +2508,15 @@ class Engine:
                 phase = "launched"
             final = self.monitor()
             if self.spec.get("use_drive", True) and not self.result.get("drive_mounted") \
-                    and not self.result.get("drive_api"):
+                    and not self.result.get("drive_api") and not getattr(self, "_stopped_now", False):
                 self.pull_relay()       # the last bundle (also after a lost runtime: whatever was pulled stays)
-            if final != "lost":
+            if getattr(self, "_stopped_now", False) or final == "lost":
+                # The runtime is gone: whatever reached the primary Drive is the result. Pull it (unverified).
+                if self.result.get("drive_api"):
+                    self._fetch_from_drive_best_effort()
+                self.log("outputs synced before the runtime ended are in the primary storage "
+                         f"(`rcx pull {self.id}`; `rcx resume {self.id}` continues from the last checkpoint)")
+            elif final != "lost":
                 keep = self.spec.get("keep_runtime") and final in ("succeeded", "failed")
                 if self.result.get("drive_api"):
                     try:
@@ -2411,8 +2533,18 @@ class Engine:
                         except Exception as e:
                             self.log(f"Drive output download warning (files remain on Google Drive): {e}", "warn")
                             self.result["artifacts"] = {"fetched": False, "error": str(e), "source": "drive-api"}
+                    elif (util.read_json(self.dir / "status.json", {}) or {}).get("artifacts_via_drive"):
+                        # The runner confirmed every upload (Google's sha256 per file) and therefore built no VM
+                        # package; Google just has not reported every checksum to the laptop yet. Fetching from
+                        # the VM would find nothing, so pull from Drive after release and say it is unverified.
+                        self.log("Google has not yet confirmed every file to this laptop, but the runtime confirmed "
+                                 "each upload; fetching the outputs from Google Drive", "warn")
+                        if not keep:
+                            self.release()
+                        self._fetch_from_drive_best_effort()
                     else:
-                        # Drive API didn't verify everything: fall back to fetching from VM before releasing.
+                        # The runtime could not upload everything: it packaged every file not confirmed on Drive
+                        # (checkpoints included), so fetch that package from the VM before releasing.
                         self.result["artifacts"] = self.fetch_artifacts()
                 else:
                     self.result["artifacts"] = self.fetch_artifacts()
@@ -2437,7 +2569,10 @@ class Engine:
                         or self.result.get("runtime_name")
                     )
                     if not keep and has_runtime and not self._released:
-                        self.release()
+                        try:
+                            self.release()
+                        except Exception as e:   # never skip "done": the reaper retries unverified releases
+                            self.log(f"RELEASE FAILED for {self.session} ({e}); the reaper retries", "error")
                     elif keep and has_runtime:
                         self.log(f"runtime kept (--keep); the reaper stops it after "
                                  f"{config.budget()['idle_stop_minutes']} idle minutes")
@@ -2446,7 +2581,7 @@ class Engine:
                             u = colabcli.usage(self.acct)
                             ledger.record_usage(self.acct, u.balance, u.rate_hourly, u.assignments)
                             self.result["balance_after"] = u.balance
-                        except colabcli.ColabError:
+                        except Exception:
                             pass
                     self.phase("done", final, ended=time.time())
                     util.notify(f"rcx job {final}", f"{self.id} on {self.acct}/{self.job['accelerator']}")
@@ -2486,7 +2621,12 @@ def stop(job_id: str, *, now: bool = False) -> None:
         ledger.update_job(job["id"], state="stopped")
         print(f"{job['id']}: runtime released immediately (unsynced work on the VM is lost)")
     else:
-        eng.request_stop("rcx stop")
+        try:
+            eng.request_stop("rcx stop")
+        except (colabcli.ColabError, subprocess.TimeoutExpired, OSError) as e:
+            raise SystemExit(f"rcx: could not deliver the stop request to the runtime of {job['id']} ({e}). If the "
+                             f"runtime is gone, run `rcx stop {job['id']} --now` to close the job and release "
+                             "anything left") from None
         print(f"{job['id']}: graceful stop requested (SIGTERM, final sync, fetch, release)")
 
 
@@ -2561,6 +2701,9 @@ def prune_runs(*, older_than_days: float = 14.0, apply: bool = False) -> list[di
         job = ledger.get_job(d.name)
         if job and job["state"] in ACTIVE:
             continue
+        relay_files = d / "relay" / "files"
+        if relay_files.is_dir() and any(f.is_file() for f in relay_files.rglob("*")):
+            continue        # the only copy of a relay job whose primary storage was unavailable: never pruned
         ts = job["created"] if job else d.stat().st_mtime
         if ts >= cutoff:
             continue
@@ -2570,6 +2713,38 @@ def prune_runs(*, older_than_days: float = 14.0, apply: bool = False) -> list[di
         if apply:
             shutil.rmtree(d, ignore_errors=True)
     return victims
+
+
+def _require_resume_checkpoints(old: dict, res: dict) -> None:
+    """Before any GPU is allocated: the old job's checkpoints must exist in the primary storage (Drive API run
+    folder, or its local archive). An unreachable Drive is not a refusal; the runtime checks again."""
+    from rcx import gdrive
+
+    jd = paths.RUNS / old["id"]
+    files = util.read_json(jd / "files.json", None) or util.read_json(jd / "outputs" / "_rcx" / "files.json", None)
+    if files is not None:           # the old runtime's own integrity manifest of every run file it produced
+        if any("checkpoints" in Path(rel).parts for rel in files):
+            return
+        raise SystemExit(f"rcx: job {old['id']} produced no checkpoint files (its run manifest lists none); nothing "
+                         "to resume from. Did the job write to $RCX_CKPT_DIR?")
+    store = config.storage_account()
+    if gdrive.ready(store):
+        try:
+            s = gdrive.session(store)
+            fid = res.get("drive_api_folder") or gdrive.find_path(
+                s, gdrive._get(s, "root", "id")["id"],
+                run_folder_names(old["repo"], (old.get("spec") or {}).get("experiment"), old["id"]))
+            if fid and any("checkpoints" in Path(rel).parts for rel in gdrive.walk(s, fid)):
+                return
+        except Exception:
+            return
+    src = Engine(old["id"])._archive_dir()
+    if src.is_dir() and any(p.is_file() and "checkpoints" in p.relative_to(src).parts for p in src.rglob("*")):
+        return
+    if res.get("drive_mounted"):
+        return      # written through a primary mount; Drive for desktop may still be syncing. The runtime checks.
+    raise SystemExit(f"rcx: no checkpoints of {old['id']} were found in the primary storage (Google Drive run folder "
+                     f"or {src}); nothing to resume from. Did the job write to $RCX_CKPT_DIR?")
 
 
 def resume(job_id: str, *, max_hours: float | None = None, accelerator: str | None = None,
@@ -2596,6 +2771,11 @@ def resume(job_id: str, *, max_hours: float | None = None, accelerator: str | No
         primary_vm_run_dir(old["repo"], spec.experiment, old["id"])
     spec.resume_of = old["id"]
     spec.require_drive = True
+    # One-shot or per-run choices of the old job never carry over: adopting a browser runtime the user opened
+    # later, the old failover pool, the auto-fallback list and the pinned schedule are decided afresh.
+    spec.adopt_existing, spec.adopt_endpoint = False, None
+    spec.failover_accounts, spec.auto_fallbacks = [], []
+    _require_resume_checkpoints(old, res)
     if account:
         config.account(account, require_enabled=True)
         spec.account = account

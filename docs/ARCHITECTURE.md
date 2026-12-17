@@ -38,7 +38,7 @@
 | `jobs.py` | job planning, scheduling integration, submission/queue dispatch, and the crash-resumable **engine** (phase machine with resilience loop, verified release, and atomic idempotent primary archival). |
 | `remote/runner.py` | VM supervisor: heartbeat, STOP flag, max-hours watchdog, resume checkpoint SHA-256 verification, periodic Drive/API/relay sync, bounded resumable uploads, log secret redaction, and `drive_token.json` scrubbing on exit. |
 | `storage.py` | centralized primary Drive tree (`ResearchCompute/{datasets,registry,runs,checkpoints,models,hf-cache,exports,archives}`), local APFS-locked dataset registry, atomic copy helper, cloud-copy verification, retention/prune, quota. |
-| `gdrive.py` | Drive API on the laptop: one Personal-mode OAuth client per account in Keychain (`research-compute/drive/<alias>`), locked `drive_ids.json`, least-privilege per-version read-only sharing & secondary shortcuts, and short-lived primary-only access token minting when `drive_api_upload = true`. |
+| `gdrive.py` | Drive API on the laptop: one Personal-mode OAuth client per account in Keychain (`research-compute/drive/<alias>`), locked `drive_ids.json`, least-privilege per-version read-only sharing & secondary shortcuts, and short-lived primary access-token minting for job runtimes of any account (ADR-007). |
 | `ledger.py` | SQLite (WAL, `busy_timeout=30000`, serialized first-boot init, `BEGIN IMMEDIATE` transactions, column allowlists, redacted events): usage samples, rates, availability, jobs, runtimes, events, reservations, queue, circuit breakers, account health, availability cache, scheduling decisions. |
 | `reaper.py` | stops idle RCX runtimes, reports unmanaged orphans, restarts dead engines, reclaims stale reservations & dead queue claims, dispatches queued jobs, and inspects disabled accounts that still have open ledger runtimes. |
 | `skills.py`, `doctor.py`, `util.py` | agent skill installation, structured health diagnostics (`doctor --json`), atomic writes, file locking, and centralized secret redaction. |
@@ -60,17 +60,19 @@ Drive API clients and refresh tokens are separate Keychain items per account
 only its own Personal-mode client (Google refuses any other account for it), and rcx refuses to
 import one account's client for any other account.
 
-**Direct Drive API token boundary (reconciled):**
-- **Secondary accounts** never receive any primary credentials or Drive API tokens (`_push_token()`
-  and `setup_drive_api()` enforce `is_primary` defense-in-depth and raise `PermissionError` for
-  non-primary accounts). Secondary runtimes read authorized datasets only via per-version Viewer
-  shares + shortcuts or laptop relay.
-- **Primary account only:** when `[autonomy] drive_api_upload = true` (default) and Drive is not
-  mounted, the laptop engine uploads a short-lived (~1 h) primary-only OAuth access token
-  (`drive_token.json`, mode `0600`) to the primary runtime and refreshes it every 30 min. Refresh
-  tokens and client secrets never leave the Keychain, and `runner.py` scrubs `drive_token.json` to
-  `{"access_token": "", "expiry": 0}` in `finally:` immediately after final sync. Set
-  `drive_api_upload = false` to disable this path entirely.
+**One storage, many compute accounts (ADR-007):**
+- The primary (`config.storage_account()`) holds every durable byte. The account whose runtime computes is
+  independent of it: `jobs.run_folder_names()` puts every run at `<primary drive_root>/runs/<repo>/<exp>/<job>`.
+- When `[autonomy] drive_api_upload = true` (default) and Drive is not mounted, the laptop engine pushes a
+  short-lived (~1 h) **primary** OAuth access token (`drive_token.json`, `0600`) to the runtime.
+  - It refreshes the token while the runner works and stops once the runner finalises.
+  - `runner.py` scrubs the token and deletes the file at exit.
+  - Refresh tokens and client secrets never leave the Keychain.
+- With `drive_api_all_accounts = true` (default) this covers runtimes of non-primary accounts too. Those
+  runtimes never mount Drive, because a mount would be their own Drive. Without the Drive API they fall back to
+  the laptop relay.
+- With `drive_api_all_accounts = false` (the ADR-005 isolation) non-primary runtimes get no primary token. They
+  read per-version Viewer shares or use the laptop relay.
 
 Other agents' credentials (Antigravity's `~/.gemini`, Claude Code and Codex configs) are never read or modified.
 
@@ -145,7 +147,9 @@ Other agents' credentials (Antigravity's `~/.gemini`, Claude Code and Codex conf
 
 The engine runs detached under `caffeinate -i` and holds a per-job lock. If it dies, for example
 because the laptop sleeps or the process is killed, `rcx monitor JOB` or the reaper restarts it,
-and it continues from the recorded phase without creating a second runtime or a second runner.
+and it continues from the recorded phase without creating a second runtime or a second runner (a restart
+during launch trusts the detached launcher's `RCX_RUNNER_PID` line and waits for `status.json` before it
+would ever launch again; a restart after a verified release finalises the job instead of monitoring it).
 On the VM, the runner enforces max_hours on its own: SIGTERM, then SIGKILL after a grace period.
 It also keeps syncing to Drive, so a job can survive the laptop disconnecting.
 

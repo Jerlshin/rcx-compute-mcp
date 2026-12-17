@@ -119,17 +119,19 @@ the job requests a Hugging Face cache on the mounted filesystem. Jobs that try t
 without opening a browser and can continue through the laptop relay if consent is required or
 mounting times out.
 
-**Primary-account jobs: direct Drive API upload (default).** If `rcx drive login primary` has
-been done, the runtime uploads checkpoints and outputs straight to
+**Every job: direct Drive API upload into the primary Drive (default).** If `rcx drive login primary` has
+been done, the runtime (of whichever account computes it, ADR-007) uploads checkpoints and outputs straight to
 `My Drive/ResearchCompute/runs/<repo>/<experiment>/<job>/`. It uses the Drive API inside Google's
 network (resumable 64 MiB chunks), and Google's sha256 of every upload is checked against the
 runtime's. The laptop carries none of the data. It creates the job folder and gives the runtime
 only a 1-hour access token, refreshed every 30 minutes; the refresh token and client secret stay
 in the Keychain. That token can reach the whole primary Drive, which is the same access Colab's
-own Drive mount gives a runtime. Turn it off with `[autonomy] drive_api_upload = false`.
+own Drive mount gives a runtime. Non-primary runtimes never mount their own Drive. Keep the token off
+non-primary runtimes with `[autonomy] drive_api_all_accounts = false`, or off every runtime with
+`[autonomy] drive_api_upload = false`.
 
-**Secondary-account jobs** (never given primary credentials), and primary jobs without Drive API
-access, use the **laptop relay**: Durability then comes from the **laptop relay**:
+**Jobs without Drive API access** (primary Drive login missing, or the switches above turned off) get
+their durability from the **laptop relay**:
 - rcx uploads the job's registered datasets and, for `rcx resume`, the previous job's checkpoints
   from the primary storage, sha256-verified on the runtime;
 - every `checkpoint_sync_minutes`, the runner bundles new and changed run files. The engine
@@ -274,7 +276,7 @@ Run it manually with `rcx reap --dry-run`. Logs go to `state/logs/reaper.*.log`.
 | `not signed in` (exit 4) | `rcx auth login <account>` in a terminal |
 | exit 77 `NOT APPROVED` | dialog denied or timed out; or no GUI and an agent context. Approve, or create a grant. |
 | `budget policy refused` | read the listed violation; lower `--max-hours`, use a cheaper accelerator, wait for runtimes to end |
-| `waiting` | All candidate accounts returned a retryable failure (`transient_capacity`, `ambiguous_provider`, `rate_limited`, `concurrency_limit`, or `network_failure`). `rcx status JOB --json` reports `failure_classification` and `retry_status` (attempt, backoff, next retry, deadline). `rcx stop JOB` cancels within 1 s. |
+| `waiting` | All candidate accounts returned a retryable failure (`transient_capacity`, `ambiguous_provider`, `rate_limited`, `concurrency_limit`, or `network_failure`). `rcx status JOB --json` reports `failure_classification` and `retry_status` (attempt, backoff, next retry, deadline). `rcx stop JOB` cancels while it waits within about 1 s; a stop that arrives during an allocation attempt takes effect when that attempt returns, and a runtime it still obtained is released at once. |
 | `ambiguous_provider` (HTTP 503 on a new account) | If an account has never succeeded on Colab before, HTTP 503 may mean Colab Terms of Service have not been accepted yet. Open `https://colab.research.google.com/` once in a browser as that account. When `allow_account_failover = true` (default), RCX automatically tries your other enabled accounts; if all fail ambiguously, retries are capped by `ambiguous_503_max_retries`. |
 | `account_restricted` / circuit breaker open | Colab returned HTTP 403 or abuse/restriction text, or repeated failures tripped the breaker. Inspect `rcx capacity --json` and `rcx doctor --json`. Unpinned jobs automatically skip circuit-broken accounts and try remaining healthy accounts; pinned `--account` jobs fail fast. |
 | `corrupted resume checkpoint … sha256 mismatch` | `runner.py` verified restored checkpoints against `_rcx/files.json` and detected corruption. Inspect the Drive run folder and recover an intact checkpoint before resuming. |

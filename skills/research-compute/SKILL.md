@@ -40,7 +40,8 @@ recovery and SHA-256 verified artifact retrieval.
    sign-in). If an account fails with `auth_failure`, ask the user to run `rcx auth login <alias>`.
 5. **Data safety:** Snapshots exclude secrets, `.env*`, keys, venvs, caches, datasets and weights,
    and block uploads containing credentials. Never send employer/corporate/confidential repositories
-   to the cloud. Secondary runtimes never receive primary Drive credentials. Never use `--secret-env`
+   to the cloud. Runtimes only ever get a short-lived (~1 h) primary Drive access token, never a refresh
+   token or client secret. Never use `--secret-env`
    unless the user asks.
 6. **Local source stays authoritative:** Results land in `~/.research-compute/runs/<job>/outputs/`
    and in the single primary Google Drive (`My Drive/ResearchCompute/`). Never overwrite repo files
@@ -112,13 +113,17 @@ rcx runs prune                               # dry-run cleanup of old local runs
 ## Storage & autonomous Drive transfers
 - One authoritative primary Google Drive (`My Drive/ResearchCompute/`): `datasets/`, `registry/`,
   `runs/<repo>/<experiment>/<job>/`, `checkpoints/`, `models/`, `hf-cache/hub/`, `exports/`, `archives/`.
-- Primary-account unattended runtimes use direct Drive API transfers (Google-internal speed) with a
-  short-lived (~1 h) access token refreshed by the laptop and scrubbed on exit (refresh token and
-  client secret never leave Keychain). Outputs download from Drive after GPU release with no 200 MB
-  cap (`max_fetch_mb = 0`).
-- Secondary-account runtimes never receive primary Drive credentials; they use least-privilege
-  read-only dataset shares (`rcx data share NAME --to ALIAS`) or the laptop relay (~2.4 MB/s), and
-  all outputs archive atomically into the primary Drive tree with SHA-256 verification.
+- **One storage, many compute accounts.** Whichever account's GPU runs the job (chosen, scheduled or reached
+  by failover), its runtime writes checkpoints and outputs straight into the primary Drive's
+  `runs/<repo>/<experiment>/<job>/` through the Drive API (Google-internal speed), reads datasets and resume
+  checkpoints from there, and shares the primary's `hf-cache/`. It uses a short-lived (~1 h) primary access
+  token refreshed by the laptop and scrubbed on exit (refresh token and client secret never leave Keychain).
+  Outputs download from Drive after GPU release with no 200 MB cap (`max_fetch_mb = 0`).
+- The laptop relay (~2.4 MB/s, every `checkpoint_sync_minutes`) is only the fallback when the primary's Drive
+  API access is not set up (`rcx drive status`; the user runs `rcx drive login <primary>`). If a job log says
+  "laptop relay", tell the user that, rather than treating the secondary account as the cause.
+- `rcx status JOB --json` → `artifact_locations` shows where outputs are; `rcx pull JOB [--checkpoints]`
+  fetches them from the primary Drive for any account's job.
 
 ## Hardware & precision notes
 - On **T4** (Turing, sm_75), use **fp16 autocast + GradScaler**, never bf16 (measured 21.9 vs 2.8
