@@ -45,7 +45,9 @@ schema = 2
 
 [defaults]
 account = "primary"            # preferred account alias when --account / RCX_ACCOUNT is omitted
-allow_auto_secondary = true    # allow automatic failover across enabled accounts on capacity/usage errors
+# Legacy: `allow_auto_secondary` in this table is an alias of [scheduling] allow_account_failover, the
+# canonical cross-account failover switch. It is still honoured: an explicit false in either key disables
+# failover (false wins). Prefer setting only [scheduling] allow_account_failover.
 
 [scheduling]
 # Scheduling modes:
@@ -58,7 +60,8 @@ allow_auto_secondary = true    # allow automatic failover across enabled account
 mode = "primary_preference"
 # Enable automatic multi-account scheduling and cross-account failover across all enabled accounts
 # when a runtime returns HTTP 503, usage/quota/concurrency/rate errors, or is out of CU.
-# Set allow_account_failover = false to strictly stay on a single account without switching.
+# allow_account_failover is THE cross-account failover switch: set it to false to strictly stay on a single
+# account without switching (a legacy [defaults] allow_auto_secondary = false has the same effect).
 allow_multi_account = true
 allow_account_failover = true
 authorized_accounts = []       # optional allowlist of account aliases for multi-account modes ([] = all enabled)
@@ -488,9 +491,16 @@ def shared_primary_storage() -> bool:
 
 
 def allow_account_failover() -> bool:
-    """True when rcx may seamlessly fail over across enabled accounts on capacity/usage errors."""
-    sched = scheduling()
-    return bool(sched.get("allow_account_failover", True))
+    """True when rcx may seamlessly fail over across enabled accounts on capacity/usage errors.
+
+    The single source of truth for the cross-account failover switch. `[scheduling] allow_account_failover`
+    is the canonical key; the legacy `[defaults] allow_auto_secondary` is honoured as an alias. Failover is
+    off when either key is explicitly false (false wins), on otherwise.
+    """
+    if not bool(scheduling().get("allow_account_failover", True)):
+        return False
+    legacy = (load().get("defaults") or {}).get("allow_auto_secondary")
+    return legacy is None or bool(legacy)
 
 
 def resilience() -> dict[str, Any]:

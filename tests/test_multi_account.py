@@ -312,6 +312,14 @@ secondary = 150
     assert parsed["budget"]["reserve_cu"] == 20
     assert parsed["budget"]["monthly_cu"] == {"primary": 200, "secondary": 150}
     assert "scheduling" in parsed and "resilience" in parsed
+    # The v1 fixture opted out of failover with the legacy key: the canonical switch must carry it over
+    # (never silently re-enable cross-account failover), and the legacy key itself is preserved.
+    assert parsed["scheduling"]["allow_account_failover"] is False
+    assert parsed["defaults"]["allow_auto_secondary"] is False
+    assert any("allow_account_failover=false" in c for c in res["changes"])
+    config.reload()
+    assert config.allow_account_failover() is False
+    assert not any("allow_auto_secondary" in w for w in registry.validate().warnings)
 
     # Idempotent: second run is a clean no-op
     res2 = registry.migrate_config(dry_run=False)

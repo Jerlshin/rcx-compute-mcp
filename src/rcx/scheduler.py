@@ -1,8 +1,9 @@
 """Extensible, explainable, policy-compliant compute scheduler.
 
 Separates account/accelerator placement from execution mechanics while enforcing
-provider policies (specifically Google Colab's prohibition on cross-account failover,
-speculative multi-account provisioning, and parallel allocation races).
+provider policies: cross-account failover is sequential and only when
+`config.allow_account_failover()` allows it; speculative multi-account provisioning and
+parallel allocation races are never used.
 """
 
 from __future__ import annotations
@@ -176,7 +177,7 @@ def _resolve_pool(req: ScheduleRequest) -> tuple[SchedulingMode, list[str], list
 
     # 4. Multi-account pool (enabled by default for seamless failover across configured accounts)
     allow_multi = bool(sched_cfg.get("allow_multi_account", True))
-    allow_failover = bool(sched_cfg.get("allow_account_failover", True))
+    allow_failover = config.allow_account_failover()
     if req.authorized_accounts:
         pool = []
         for a in req.authorized_accounts:

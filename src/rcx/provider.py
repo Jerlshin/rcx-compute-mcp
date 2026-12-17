@@ -1,8 +1,10 @@
 """Provider-agnostic compute abstraction and Google Colab provider implementation.
 
 Every cloud provider exposes its capabilities explicitly. For Google Colab managed runtimes,
-cross-account failover, speculative multi-account provisioning, and parallel allocation races
-are permanently disabled (fail-closed) in accordance with the Colab FAQ.
+sequential cross-account failover across enabled accounts is allowed when
+`config.allow_account_failover()` says so (`[scheduling] allow_account_failover`, default true);
+speculative multi-account provisioning and parallel allocation races are always disabled
+(fail-closed), so a failover never leaks a duplicate billing runtime.
 """
 
 from __future__ import annotations
@@ -117,9 +119,8 @@ class ColabProvider(ComputeProvider):
     """Official Google Colab CLI provider with configurable multi-account failover."""
 
     def capabilities(self) -> ProviderCapabilities:
-        sched = config.scheduling()
-        allow_failover = bool(sched.get("allow_account_failover", True))
-        allow_multi = bool(sched.get("allow_multi_account", True))
+        allow_failover = config.allow_account_failover()
+        allow_multi = bool(config.scheduling().get("allow_multi_account", True))
         return ProviderCapabilities(
             name="colab",
             supports_non_allocating_availability=False,

@@ -158,6 +158,20 @@ def validate(cfg: dict[str, Any] | None = None) -> ValidationResult:
     gmc = int(sched.get("global_max_concurrent", 0) or 0)
     if gmc < 0:
         errors.append("scheduling.global_max_concurrent must be >= 0")
+    legacy_failover = (raw.get("defaults") or {}).get("allow_auto_secondary")
+    canonical_failover = bool(sched.get("allow_account_failover", True))
+    if legacy_failover is not None and bool(legacy_failover) != canonical_failover:
+        if canonical_failover:
+            warnings.append(
+                "defaults.allow_auto_secondary = false (legacy alias) overrides scheduling.allow_account_failover = "
+                "true: cross-account failover is DISABLED. Set [scheduling] allow_account_failover = false and "
+                "remove defaults.allow_auto_secondary, or remove the legacy key to enable failover"
+            )
+        else:
+            warnings.append(
+                "defaults.allow_auto_secondary = true (legacy alias) has no effect: scheduling.allow_account_failover "
+                "= false disables cross-account failover. Remove defaults.allow_auto_secondary"
+            )
 
     res = raw.get("resilience") or {}
     if float(res.get("base_backoff_seconds", 60)) <= 0:
@@ -495,17 +509,25 @@ def migrate_config(*, dry_run: bool = False) -> dict[str, Any]:
             if "tags" not in a:
                 a["tags"] = []
 
+        # The legacy [defaults] allow_auto_secondary = false carries over to the canonical switch.
+        legacy_failover = (migrated.get("defaults") or {}).get("allow_auto_secondary")
+        failover = legacy_failover is None or bool(legacy_failover)
         if "scheduling" not in migrated:
             migrated["scheduling"] = {
                 "mode": "primary_preference",
                 "allow_multi_account": True,
-                "allow_account_failover": True,
+                "allow_account_failover": failover,
                 "authorized_accounts": [],
                 "global_max_concurrent": 0,
                 "fairness": "round_robin",
                 "queue_poll_seconds": 10,
             }
-            changes.append("added [scheduling] section (mode='primary_preference', allow_account_failover=true)")
+            changes.append("added [scheduling] section (mode='primary_preference', "
+                           f"allow_account_failover={str(failover).lower()}"
+                           + ("" if failover else ", from defaults.allow_auto_secondary = false") + ")")
+        elif not failover and "allow_account_failover" not in migrated["scheduling"]:
+            migrated["scheduling"]["allow_account_failover"] = False
+            changes.append("scheduling.allow_account_failover = false (from defaults.allow_auto_secondary = false)")
 
         if "resilience" not in migrated:
             migrated["resilience"] = copy.deepcopy(config._DEFAULTS["resilience"])
