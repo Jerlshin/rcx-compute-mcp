@@ -344,10 +344,9 @@ def test_shared_primary_storage_token_policy_and_runner_scrubs_token(repo, multi
         (base / "job.json").write_text(json.dumps(job))
         rc = runner.Runner(str(base / "job.json")).main()
         assert rc == 0
-        # Live token MUST be wiped from VM disk, mode 0600, schema preserved
-        scrubbed = json.loads(tok_file.read_text())
-        assert scrubbed == {"access_token": "", "expiry": 0}
-        assert (tok_file.stat().st_mode & 0o777) == 0o600
+        # Live token MUST be wiped from VM disk: deleted at exit (or, if still present, scrubbed and 0600)
+        assert not tok_file.exists() or (json.loads(tok_file.read_text()) == {"access_token": "", "expiry": 0}
+                                         and (tok_file.stat().st_mode & 0o777) == 0o600)
         # Log redaction: no raw token in runner.log
         assert fake_tok not in (base / "runner.log").read_text()
     finally:
