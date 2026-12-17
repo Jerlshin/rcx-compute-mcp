@@ -10,6 +10,7 @@ Launch: `rcx mcp serve`
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from dataclasses import asdict
@@ -89,8 +90,10 @@ def _tool_run(args: dict[str, Any]) -> Any:
     if d.target != "colab":
         if dry_run:
             return {"route": asdict(d), "jobs": [], "dry_run": True}
-        rc = jobs.run_local(spec, d, detach=True)
-        return {"route": asdict(d), "local_exit_code": rc}
+        info: dict[str, Any] = {}
+        rc = jobs.run_local(spec, d, detach=True, info=info)
+        return {"route": asdict(d), "local_exit_code": rc, "job_id": info.get("job_id"),
+                "run_dir": info.get("run_dir")}
     ids = jobs.submit([spec], dry_run=dry_run, wait=False, enqueue_only=bool(args.get("queue", False)))
     j = ledger.get_job(ids[0]) if ids else None
     return {
@@ -118,13 +121,65 @@ def _tool_status(args: dict[str, Any]) -> Any:
     if not j:
         raise ValueError(f"unknown job {jid!r}")
     res = j.get("result") or {}
+    out_dir = config.paths.RUNS / j["id"] / "outputs"
     return {
         "job": j,
         "failure_classification": res.get("failure_classification"),
         "retry_status": res.get("retry_status"),
         "scheduling": res.get("scheduling"),
         "queue_item": queue_mgr.get_queue_item(j["id"]),
+        "storage": _storage_summary(j),
+        "artifact_locations": {
+            "local_outputs": str(out_dir) if out_dir.exists() else None,
+            "primary_copy": res.get("primary_copy"),
+            "drive_api_folder": res.get("drive_api_folder"),
+            "relay_archive": (res.get("relay") or {}).get("archive"),
+        },
+        "persistence": res.get("persistence"),
+        "artifacts": res.get("artifacts"),
     }
+
+
+def _storage_summary(j: dict[str, Any]) -> dict[str, Any]:
+    """Where this job's checkpoints/outputs go, in one line an agent can relay to the user."""
+    res = j.get("result") or {}
+    if res.get("drive_api"):
+        how = (f"direct to the primary Google Drive via the Drive API (compute on {j.get('account')}, storage on "
+               f"{res.get('drive_api_account') or config.storage_account()})")
+    elif res.get("drive_mounted"):
+        how = f"Drive mount of {j.get('account')}"
+    elif (j.get("spec") or {}).get("use_drive", True) and res.get("phase") not in ("queued", "approved", None):
+        how = ("laptop relay every checkpoint_sync_minutes (primary Drive API access is not set up or failed; "
+               "`rcx drive status`)")
+    else:
+        how = "not decided yet" if (j.get("spec") or {}).get("use_drive", True) else "none (--no-drive)"
+    return {"mode": how, "run_folder": "/".join(jobs.run_folder_names(j["repo"], (j.get("spec") or {}).get(
+        "experiment"), j["id"])) if j.get("repo") else None}
+
+
+def _tool_logs(args: dict[str, Any]) -> Any:
+    jid = str(args.get("job_id") or "")
+    if not jid:
+        raise ValueError("'job_id' is required")
+    j = ledger.get_job(jid)
+    if not j:
+        raise ValueError(f"unknown job {jid!r}")
+    n = max(1, min(int(args.get("lines", 60)), 1000))
+    jd = config.paths.RUNS / j["id"]
+    out: dict[str, Any] = {"job_id": j["id"], "state": j["state"]}
+    log = jd / "engine.log"
+    out["engine_log"] = log.read_text(errors="replace").splitlines()[-n:] if log.exists() else []
+    st = util.read_json(jd / "status.json", {}) or {}
+    out["runtime_tail"] = (st.get("tail") or [])[-n:]
+    return out
+
+
+def _tool_pull(args: dict[str, Any]) -> Any:
+    jid = str(args.get("job_id") or "")
+    if not jid:
+        raise ValueError("'job_id' is required")
+    return jobs.pull_artifacts(jid, checkpoints=bool(args.get("checkpoints", False)),
+                               path_filter=args.get("path"), max_mb=float(args.get("max_mb", 0) or 0))
 
 
 def _tool_jobs(args: dict[str, Any]) -> Any:
@@ -230,6 +285,20 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[dict[str, Any]], Any]]] = 
         {"type": "object", "properties": {"job_id": {"type": "string"}}},
         _tool_status,
     ),
+    "rcx_logs": (
+        "Tail a job's engine log (allocation, storage, sync, release) and the runtime's latest output lines.",
+        {"type": "object", "required": ["job_id"], "properties": {"job_id": {"type": "string"},
+                                                                    "lines": {"type": "integer"}}},
+        _tool_logs,
+    ),
+    "rcx_pull": (
+        "Download a job's outputs (and optionally checkpoints) from the primary Google Drive into "
+        "~/.research-compute/runs/<job>/outputs, sha256-verified. Works for jobs computed on any account.",
+        {"type": "object", "required": ["job_id"], "properties": {
+            "job_id": {"type": "string"}, "checkpoints": {"type": "boolean"}, "path": {"type": "string"},
+            "max_mb": {"type": "number"}}},
+        _tool_pull,
+    ),
     "rcx_jobs": (
         "List recent jobs recorded in the RCX ledger.",
         {"type": "object", "properties": {"limit": {"type": "integer"}, "account": {"type": "string"}}},
@@ -294,6 +363,10 @@ def _read_resource(uri: str) -> Any:
 
 def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 MCP message and return a JSON-RPC response (or None for notifications)."""
+    if not isinstance(req, dict):
+        return {"jsonrpc": "2.0", "id": None,
+                "error": {"code": -32600, "message": "invalid request: expected a JSON-RPC object (batches are "
+                                                     "not supported)"}}
     req_id = req.get("id")
     method = req.get("method")
     params = req.get("params") or {}
@@ -325,7 +398,11 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
                         "error": {"code": -32601, "message": f"unknown tool: {tname}"}}
             _, _, fn = TOOLS[tname]
             try:
-                data = util.redact_obj(fn(targs))
+                if not isinstance(targs, dict):
+                    raise ValueError("tool arguments must be a JSON object")
+                # stdout is the JSON-RPC channel: anything a tool prints goes to stderr instead
+                with contextlib.redirect_stdout(sys.stderr):
+                    data = util.redact_obj(fn(targs))
                 result = {"content": [{"type": "text", "text": json.dumps(data, indent=1, default=str)}], "isError": False}
             except (SystemExit, Exception) as exc:
                 msg = util.redact_secrets(str(exc.code if isinstance(exc, SystemExit) else exc))
@@ -359,7 +436,11 @@ def serve(stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
         except json.JSONDecodeError as e:
             resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"parse error: {e}"}}
         else:
-            resp = handle_request(req)
+            try:
+                resp = handle_request(req)
+            except Exception as e:      # one bad message never takes the server down
+                resp = {"jsonrpc": "2.0", "id": None,
+                        "error": {"code": -32603, "message": util.redact_secrets(str(e))}}
         if resp is not None:
             out.write(json.dumps(resp, default=str) + "\n")
             out.flush()

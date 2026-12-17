@@ -1431,6 +1431,13 @@ def main(argv: list[str] | None = None) -> int:
             err_msg = util.redact_secrets(str(e.code)) if not isinstance(e.code, int) else None
             real.write(json.dumps({"error": err_msg, "exit_code": e.code if isinstance(e.code, int) else 1}) + "\n")
             raise
+        except KeyboardInterrupt:
+            real.write(json.dumps({"error": "interrupted", "exit_code": 130}) + "\n")
+            return 130
+        except Exception as e:     # --json callers (agents) always get one JSON object, never an empty stdout
+            real.write(json.dumps({"error": util.redact_secrets(f"rcx: {type(e).__name__}: {e}"),
+                                   "exit_code": 1}) + "\n")
+            return 1
         out_obj = util.redact_obj(_JSON[-1] if _JSON else {"exit_code": rc})
         real.write(json.dumps(out_obj, indent=1, default=str) + "\n")
         return rc

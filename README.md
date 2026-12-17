@@ -39,7 +39,7 @@ Whether driven directly by researchers and ML engineers in a terminal, automated
 | **1..N Account Orchestration** | Dynamic account registry (`schema = 2`) with one authoritative primary storage account and `0..N` independent compute accounts. Isolated macOS Keychain profiles per alias, atomic SQLite reservations, persistent priority queue, and 6 scheduling modes. |
 | **Seamless Failover & Resilience** | 10-class failure taxonomy, circuit breakers, bounded exponential backoff, post-503 orphan assignment reconciliation, transient Keychain lock retry, and sequential failover across enabled accounts (or strict pinning via `--account`). |
 | **Provider-Verified Budgets** | Checks live balance, burn rate, and active assignments before provisioning; enforces reserve floors, per-job CU/hour ceilings, and concurrency caps; never buys compute units (`colab pay` is hard-blocked). |
-| **Durable Checkpoints & Storage** | Content-hashed, deduplicated datasets on primary Google Drive, least-privilege per-version Viewer sharing for secondary accounts, direct Drive API uploads for primary runtimes, laptop relay fallback, and bit-identical `rcx resume`. |
+| **Durable Checkpoints & Storage** | Content-hashed, deduplicated datasets on primary Google Drive, direct Drive API uploads into the primary Drive from runtimes of every account (one storage, many compute accounts), laptop relay fallback, and bit-identical `rcx resume`. |
 | **Optional Browser Runtime Adoption** | Explicitly hand off a live Web UI runtime to a waiting job (`rcx adopt JOB` or `rcx run --adopt`) without ever touching unmanaged sessions unless requested. |
 | **CLI, JSON, Skills & Optional MCP** | Full `--json` output scrubbed for secrets across operational commands, guarded `colab` wrapper, agent skill bundles, and an optional zero-dependency stdio MCP adapter (`rcx mcp serve`). |
 
@@ -170,7 +170,7 @@ flowchart LR
     end
     subgraph Google["Google Cloud & Colab"]
         PD[("Primary Google Drive<br/>ResearchCompute/ (authoritative)")]
-        SD[("Secondary Drives (0..N)<br/>ResearchCompute-shared/ shortcuts")]
+        SD[("Secondary Drives (0..N)<br/>only with drive_api_all_accounts = false")]
         CP["Primary Colab Runtime"]
         CS["Secondary Colab Runtimes (0..N)"]
     end
@@ -179,7 +179,7 @@ flowchart LR
     DFS <-->|"sync"| PD
     DRV -->|"per-version Viewer share + shortcut"| PD & SD
     CP <-->|"short-lived Drive API token or mount"| PD
-    CS <-->|"laptop relay or scoped mount (zero primary creds)"| SD
+    CS <-->|"Drive API, short-lived primary token (relay fallback)"| PD
     SD -. "read-only shortcut" .-> PD
 ```
 
@@ -205,7 +205,7 @@ sequenceDiagram
     R->>API: POST /v1beta/runtimes (LRO :wait <=200s; SHAPE_HIGHMEM fallback on NO_RUNTIMES)
     API-->>R: live runtime + resolved Tunnel endpoint
     R->>VM: measure live burn rate, upload snapshot + runner, stage verified dataset
-    VM->>PD: periodic checkpoints & outputs (primary: direct Drive API; secondary: relay/mount)
+    VM->>PD: periodic checkpoints & outputs (direct Drive API from any account; relay fallback)
     R->>VM: fetch outputs & verify SHA-256 against manifest
     R->>PD: archive secondary outputs to primary storage & re-verify
     R->>API: colab stop + Public API DELETE, confirm endpoint absent from provider
@@ -304,7 +304,7 @@ rcx mcp serve
 > `rcx` is a cooperative policy-enforcing guardrail for tools using `rcx` / `colab` from `PATH`. It is **not** an OS sandbox against a process that intentionally bypasses it.
 
 - **Keychain-only long-lived secrets:** Colab OAuth tokens, Drive refresh tokens, OAuth client secrets, and approval HMAC keys never leave macOS login Keychain and are never printed to stdout/stderr.
-- **Secondary account isolation:** Secondary runtimes never receive primary credentials and see only explicitly shared dataset versions (read-only). Primary runtimes optionally receive only a short-lived (~1 h, `0600`, scrubbed on exit) Drive upload token.
+- **One storage, many compute accounts:** every runtime, whichever account computes, writes to the primary Drive with only a short-lived (~1 h, `0600`, scrubbed on exit) primary access token; refresh tokens and client secrets never leave the Keychain. `[autonomy] drive_api_all_accounts = false` restores strict isolation (no primary token on non-primary runtimes).
 - **Snapshot hygiene:** Uploads automatically exclude `.env`, keys, secrets, caches, virtualenvs, and data directories; credential-like files fail closed before upload.
 - **Budget-bounded autonomy:** Default `[approval] mode = "auto"` logs every run and gates allocations strictly on `[budget]` limits. Set `[approval] mode = "ask"` for native macOS confirmation dialogs or HMAC-signed scoped grants (`rcx approve`).
 
@@ -337,7 +337,7 @@ gitleaks detect --no-git --source . --redact
 - **macOS only:** relies on login Keychain, `caffeinate`, optional `osascript` dialogs, and Drive for desktop paths.
 - **Sub-unit CU reporting:** Colab reports account CU balances as integers; sub-unit costs are calculated from observed provider burn rate × wall time.
 - **Declared monthly quotas:** Google does not expose monthly CU grants or renewal dates via API; configure them manually if desired.
-- **Drive API token refresh:** Primary direct Drive uploads refresh a 1-hour access token from the laptop (sleep/offline falls back to local relay when reconnected; secondary relay runs at ~2.4 MB/s).
+- **Drive API token refresh:** Direct Drive uploads (from any account's runtime) refresh a 1-hour access token from the laptop; while the laptop sleeps the runtime keeps files locally and catches up after reconnecting. The laptop relay (~2.4 MB/s) is only used without primary Drive API access.
 - **Personal-mode Drive OAuth expiry:** Google deletes unused Personal-mode OAuth clients after 6 months of inactivity; re-create via [docs/RUNBOOK.md §5](docs/RUNBOOK.md#5-secondary-account-dataset-access-automatic-least-privilege).
 
 ---

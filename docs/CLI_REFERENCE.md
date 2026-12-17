@@ -43,11 +43,11 @@ and scrubbed through `util.redact_obj()` to prevent accidental secret exposure.
 |---|---|---|
 | `rcx capacity [--live] [--accelerator ACC]` | Unified fleet inventory: per-account status, local Apple Silicon capabilities, queue/reservation summary, and observability-only non-transferable CU aggregate | `--json` |
 | `rcx plan [opts] -- CMD` | Explainable routing + scheduling plan (selected account, accelerator order, score breakdown, policy checks, worst-case CU, no side effects) | `--json` |
-| `rcx run [opts] -- CMD` | Submit local or cloud job (`--target auto\|cpu\|mps\|mlx\|colab`, `--gpu auto\|T4\|L4\|A100\|G4\|H100`, `--tpu V5E1\|V6E1`, `--fallback-gpu ...`, `--account ALIAS`, `--accounts A,B`, `--schedule-mode MODE`, `--priority 0..100`, `--queue`, `--adopt`, `--endpoint EP`, `--max-hours H`, `--budget-cu C`, `--data REF`, `--wait`, `--dry-run`) | `--json` |
+| `rcx run [opts] -- CMD` | Submit local or cloud job (`--target auto\|cpu\|mps\|mlx\|colab`, `--gpu auto\|T4\|L4\|A100\|G4\|H100\|V5E1\|V6E1`, `--fallback-gpu ...`, `--account ALIAS`, `--accounts A,B`, `--schedule-mode MODE`, `--priority 0..100`, `--queue`, `--adopt`, `--endpoint EP`, `--max-hours H`, `--budget-cu C`, `--data REF`, `--wait`, `--dry-run`) | `--json` |
 | `rcx adopt JOB [--account ALIAS] [--endpoint EP]` | Opt-in handoff of an existing live unmanaged Colab runtime (e.g., Web UI) to a waiting or provisioning job | `--json` |
 | `rcx sweep [opts] -- CMD` | Expand parameter grid (`--grid k=v1,v2 --seeds 1,2`) into independent jobs | `--json` |
 | `rcx status JOB` | Detailed job state, timeline, GPU metadata, scheduling rationale, `failure_classification`, `retry_status`, release verification, and `artifact_locations` | `--json` |
-| `rcx jobs [--state S] [--limit N]` | List recent jobs across all accounts and local runs | `--json` |
+| `rcx jobs [--limit N]` | List recent jobs across all accounts and local runs | `--json` |
 | `rcx logs JOB [-n LINES] [-f]` | Inspect engine and remote execution logs | — |
 | `rcx wait JOB [--timeout SEC]` | Bounded wait for job completion | `--json` |
 | `rcx stop JOB [--now]` | Cancel a queued/waiting job immediately or request graceful SIGTERM + final sync + verified release on a running job | — |
@@ -135,11 +135,11 @@ rcx mcp info --json   # inspect exposed tools, resources, and client snippet
 rcx mcp serve         # start JSON-RPC 2.0 MCP server on stdin/stdout
 ```
 
-**Exposed MCP Tools (12):** `rcx_accounts_list`, `rcx_accounts_status`, `rcx_capacity`,
-`rcx_plan`, `rcx_run`, `rcx_status`, `rcx_jobs`, `rcx_queue`, `rcx_usage`, `rcx_stop`,
-`rcx_resume`, `rcx_doctor`.
+**Exposed MCP Tools (14):** `rcx_accounts_list`, `rcx_accounts_status`, `rcx_capacity`,
+`rcx_plan`, `rcx_run`, `rcx_status` (with `storage`, `artifact_locations`, `persistence`), `rcx_logs`,
+`rcx_pull`, `rcx_jobs`, `rcx_queue`, `rcx_usage`, `rcx_stop`, `rcx_resume`, `rcx_doctor`.
 
-**Exposed MCP Resources (4):** `rcx://accounts`, `rcx://inventory`, `rcx://queue`, `rcx://jobs`.
+**Exposed MCP Resources (4):** `rcx://accounts`, `rcx://inventory`, `rcx://queue`, `rcx://jobs/active`.
 
 **Deliberately Excluded from MCP:** Interactive OAuth login (`auth login`, `drive setup/login`),
 billing (`colab pay`), and destructive account deletion remain terminal-only.
