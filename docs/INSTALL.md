@@ -45,8 +45,10 @@ Edit `config.toml` (or add/manage accounts dynamically with `rcx accounts add|en
 | `accounts.<alias>.email` | Google account email verified at login; must be unique across configured accounts |
 | `accounts.<alias>.enabled` | `true` or `false` (`rcx accounts enable\|disable <alias>`) |
 | `accounts.<alias>.local_drive_mount` | Drive for desktop folder on the primary account, e.g. `~/Library/CloudStorage/GoogleDrive-you@example.com/My Drive` |
+| `accounts.<alias>.quota_project` | optional GCP project ID with `colaboratory.googleapis.com` enabled for Public API LRO allocation (`rcx public-api setup`) |
 | `accounts.<alias>.priority`, `max_concurrent`, `reserve_cu`, `max_job_cu`, `monthly_cu_cap`, `allowed_accelerators`, `denied_accelerators` | optional per-account overrides of `[budget]` defaults |
-| `[scheduling]` | default scheduling mode (`primary_preference`), `allow_multi_account` (`false` fail-closed default), `global_max_concurrent`, queue `fairness` |
+| `[scheduling]` | default scheduling mode (`primary_preference`), `allow_multi_account` (`true`), `allow_account_failover` (`true`), `global_max_concurrent`, queue `fairness` |
+| `[capacity]` | `wait_minutes`, `retry_minutes`, `use_public_api` (`true`), `allow_high_mem_fallback` (`true`) |
 | `[resilience]` | `probe_max_workers`, circuit breaker thresholds/cooldowns, `ambiguous_503_max_retries`, `availability_cache_ttl_seconds` |
 | `[budget]` | global default reserve, per-job cap, max hours, per-account concurrency |
 | `[agents] skill_dirs` | agent skill directories to link into |
@@ -65,7 +67,23 @@ rcx capacity --live            # unified fleet inventory + local Apple Silicon
 ```
 
 rcx verifies that each token belongs to the configured e-mail. On a mismatch it signs that profile
-out again. Signing in to Antigravity or any other Google tool does **not** sign in the Colab CLI.
+out again. Signing in to another Google tool does **not** sign in the Colab CLI.
+
+## 4b. Enable Colab Public API (recommended for fast headless A100/GPU allocation)
+
+Google's official Colab Public REST API (`colaboratory.googleapis.com`) allocates runtimes via
+Long-Running Operations (`:wait` up to 200 s) instead of legacy `/tun/m/assign`'s ~30 s HTTP 503
+cutoff, and supports automatic `SHAPE_HIGHMEM` fallback on `NO_RUNTIMES`. Enabling the service on
+your own GCP quota project is free and requires no billing account:
+
+```bash
+rcx public-api setup                          # auto-detects Drive OAuth GCP project per account
+rcx public-api setup primary --project ID     # or specify an explicit GCP project ID
+rcx public-api status
+```
+
+If an account does not have `quota_project` configured (or `colaboratory.googleapis.com` returns
+`SERVICE_DISABLED` / `401` / `403`), `rcx` falls back transparently to legacy `colab new`.
 
 ## 5. Google Drive API (automatic dataset sharing; optional)
 

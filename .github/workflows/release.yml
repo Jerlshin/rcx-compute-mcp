@@ -1,0 +1,93 @@
+# Automated release build and GitHub Release publication on SemVer tags (vX.Y.Z).
+name: release
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v1.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      RCX_NO_GUI: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install locked dependencies
+        run: |
+          uv venv --python 3.12 venv
+          uv pip sync --python venv/bin/python requirements.lock
+          uv pip install --python venv/bin/python "pytest>=8"
+          echo "$PWD/venv/bin" >> "$GITHUB_PATH"
+      - name: Run test suite
+        run: venv/bin/python -m pytest -q -p no:cacheprovider tests
+      - name: Lint and privacy check
+        run: |
+          uvx ruff@0.9.10 check --select E9,F --target-version py312 src tests scripts examples
+          python3 scripts/privacy_check.py
+          for f in install.sh bin/rcx bin/colab scripts/build_release.sh; do sh -n "$f"; done
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Build release archive and checksums
+        run: ./scripts/build_release.sh "${{ steps.meta.outputs.tag }}" "${{ steps.meta.outputs.tag }}"
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        run: |
+          python3 - "${{ steps.meta.outputs.tag }}" <<'PY' > release_notes.md
+          import re, sys
+          tag = sys.argv[1]
+          ver = tag.lstrip("v")
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if m:
+              body = m.group(1).strip()
+          else:
+              body = f"Release {tag}."
+          print(body)
+          print("")
+          print("### Verification")
+          print("```bash")
+          print(f"curl -fsSLO https://github.com/Jerlshin/rcx-compute-mcp/releases/download/{tag}/rcx-{tag}.tar.gz")
+          print(f"curl -fsSLO https://github.com/Jerlshin/rcx-compute-mcp/releases/download/{tag}/SHA256SUMS.txt")
+          print("shasum -a 256 -c SHA256SUMS.txt")
+          print(f"tar -xzf rcx-{tag}.tar.gz && cd rcx-{tag} && ./install.sh")
+          print("```")
+          PY
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "rcx $TAG" --notes-file release_notes.md
+            gh release upload "$TAG" "dist/rcx-${TAG}.tar.gz" "dist/SHA256SUMS.txt" --clobber
+          else
+            gh release create "$TAG" \
+              "dist/rcx-${TAG}.tar.gz" \
+              "dist/SHA256SUMS.txt" \
+              --title "rcx $TAG" \
+              --notes-file release_notes.md \
+              --latest
+          fi

@@ -15,13 +15,15 @@ and scrubbed through `util.redact_obj()` to prevent accidental secret exposure.
 |---|---|---|
 | `rcx accounts list [--all]` | List configured accounts, roles, priorities, enabled state, tags, and registry validation summary | `--json` |
 | `rcx accounts status [--live]` | Non-allocating health, auth verification, balance, slots, and breaker status across accounts | `--json` |
-| `rcx accounts add ALIAS --email EMAIL [opts]` | Dynamically add an account (`--role secondary\|primary`, `--priority N`, `--max-concurrent N`, `--reserve-cu X`, `--max-job-cu X`, `--max-job-hours X`, `--monthly-cu-cap X`, `--allow-accel A,B`, `--deny-accel C`, `--tag T`, `--disabled`) | `--json` |
+| `rcx accounts add ALIAS --email EMAIL [opts]` | Dynamically add an account (`--role secondary\|primary`, `--priority N`, `--quota-project ID`, `--max-concurrent N`, `--reserve-cu X`, `--max-job-cu X`, `--max-job-hours X`, `--monthly-cu-cap X`, `--allow-accel A,B`, `--deny-accel C`, `--tag T`, `--disabled`) | `--json` |
 | `rcx accounts enable ALIAS` | Re-enable a disabled account without deleting credentials or ledger history | `--json` |
 | `rcx accounts disable ALIAS` | Disable an account for new allocations (reaper continues monitoring any open runtimes) | `--json` |
 | `rcx accounts remove ALIAS [--force]` | Remove a non-primary account from `config.toml` (refuses removing primary or accounts with active runtimes unless `--force`) | `--json` |
 | `rcx auth login ACCOUNT [--force]` | Human-only interactive TTY OAuth sign-in into isolated Keychain profile `research-compute/colab/<ACCOUNT>/google-colab-cli` | — |
 | `rcx auth logout ACCOUNT` | Sign out one account's isolated Keychain profile only | — |
 | `rcx auth status` | Live identity verification + provider balance, burn rate, and active assignments across accounts | `--json` |
+| `rcx public-api setup [ALIAS] [--project ID]` | Enable `colaboratory.googleapis.com` on each account's GCP quota project (free, no billing) and persist `quota_project` in `config.toml` | `--json` |
+| `rcx public-api status [ALIAS]` | Verify Colab Public API readiness, subscription tier, eligible runtime specs, and active Public API runtimes | `--json` |
 
 ---
 
@@ -41,7 +43,8 @@ and scrubbed through `util.redact_obj()` to prevent accidental secret exposure.
 |---|---|---|
 | `rcx capacity [--live] [--accelerator ACC]` | Unified fleet inventory: per-account status, local Apple Silicon capabilities, queue/reservation summary, and observability-only non-transferable CU aggregate | `--json` |
 | `rcx plan [opts] -- CMD` | Explainable routing + scheduling plan (selected account, accelerator order, score breakdown, policy checks, worst-case CU, no side effects) | `--json` |
-| `rcx run [opts] -- CMD` | Submit local or cloud job (`--target auto\|cpu\|mps\|mlx\|colab`, `--gpu auto\|T4\|L4\|A100\|G4\|H100`, `--tpu V5E1\|V6E1`, `--fallback-gpu ...`, `--account ALIAS`, `--accounts A,B`, `--schedule-mode MODE`, `--priority 0..100`, `--queue`, `--max-hours H`, `--budget-cu C`, `--data REF`, `--wait`, `--dry-run`) | `--json` |
+| `rcx run [opts] -- CMD` | Submit local or cloud job (`--target auto\|cpu\|mps\|mlx\|colab`, `--gpu auto\|T4\|L4\|A100\|G4\|H100`, `--tpu V5E1\|V6E1`, `--fallback-gpu ...`, `--account ALIAS`, `--accounts A,B`, `--schedule-mode MODE`, `--priority 0..100`, `--queue`, `--adopt`, `--endpoint EP`, `--max-hours H`, `--budget-cu C`, `--data REF`, `--wait`, `--dry-run`) | `--json` |
+| `rcx adopt JOB [--account ALIAS] [--endpoint EP]` | Opt-in handoff of an existing live unmanaged Colab runtime (e.g., Web UI) to a waiting or provisioning job | `--json` |
 | `rcx sweep [opts] -- CMD` | Expand parameter grid (`--grid k=v1,v2 --seeds 1,2`) into independent jobs | `--json` |
 | `rcx status JOB` | Detailed job state, timeline, GPU metadata, scheduling rationale, `failure_classification`, `retry_status`, release verification, and `artifact_locations` | `--json` |
 | `rcx jobs [--state S] [--limit N]` | List recent jobs across all accounts and local runs | `--json` |

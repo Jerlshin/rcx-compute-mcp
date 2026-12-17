@@ -41,7 +41,7 @@ jobs:
       - name: Privacy check (e-mails, home paths, OAuth client IDs/secrets, tokens)
         run: python3 scripts/privacy_check.py
       - name: Shell syntax
-        run: for f in install.sh bin/rcx bin/colab; do sh -n "$f"; done
+        run: for f in install.sh bin/rcx bin/colab scripts/build_release.sh; do sh -n "$f"; done
   secret-scan:
     runs-on: ubuntu-latest
     permissions:

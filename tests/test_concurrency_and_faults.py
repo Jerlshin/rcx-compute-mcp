@@ -478,19 +478,19 @@ def test_failed_runtime_termination_keeps_ledger_open_until_verified(repo, multi
     assert len(ledger.open_runtimes("primary")) == 1
     assert queue_mgr.reserved_summary("primary")["slots"] == 1
 
-    # Simulate provider failing to terminate runtime (verified=False)
-    monkeypatch.setattr(
-        colabcli, "release_verified",
-        lambda acct, sess, ep: {"verified": False, "attempts": ["stop-by-name", "stop-by-endpoint"], "still_present": [ep]},
-    )
-    eng.release()
+    # Simulate provider failing to terminate runtime (verified=False) without undoing fixture monkeypatches
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            colabcli, "release_verified",
+            lambda acct, sess, ep: {"verified": False, "attempts": ["stop-by-name", "stop-by-endpoint"], "still_present": [ep]},
+        )
+        eng.release()
     # CRITICAL INVARIANT: ledger row and reservation MUST remain open when termination is unverified!
     assert len(ledger.open_runtimes("primary")) == 1
     assert eng.result["release"]["verified"] is False
     assert queue_mgr.reserved_summary("primary")["slots"] == 1
 
     # Now provider actually terminates it -> release succeeds cleanly and clears ledger + reservation
-    monkeypatch.undo()
     eng.release()
     assert not ledger.open_runtimes("primary")
     assert eng.result["release"]["verified"] is True
