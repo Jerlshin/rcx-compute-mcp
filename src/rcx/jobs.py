@@ -942,8 +942,8 @@ class Engine:
 
     def _switch_account(self, new_acct: str, *, reason: str) -> None:
         """Seamlessly switch this job to a failover account that granted allocation, updating
-        ledger attribution, remote job paths, and dataset/Drive settings while preserving strict
-        credential isolation (secondary runtimes never receive primary Drive tokens)."""
+        ledger attribution, remote job paths, and dataset/Drive settings. Storage stays the primary Drive
+        (ADR-007); with `drive_api_all_accounts = false` the new runtime gets no primary token (legacy isolation)."""
         old_acct = self.acct
         if new_acct == old_acct:
             return
@@ -978,8 +978,8 @@ class Engine:
                 if not self.prepare_datasets():
                     force_relay = True
             else:
-                # No Drive API share configured for the failover secondary: fall back to laptop relay
-                # so the job stages sha256-verified datasets cleanly without failing.
+                # Legacy isolation without Drive API shares: fall back to the laptop relay so the job
+                # stages sha256-verified datasets cleanly without failing.
                 force_relay = True
         for path in (self.dir / "upload" / "job.json", self.dir / "remote_job.json"):
             if not path.exists():

@@ -219,6 +219,32 @@ def _resolve_tunnel_endpoint(sess: AuthorizedSession, proxy_url: str, *, attempt
     return None
 
 
+def _pending_update(path: str | None, **fields: Any) -> None:
+    """Record (or with `_done=True` remove) an in-flight CreateRuntime operation for the laptop reaper.
+
+    The file outlives this process on purpose: if the LRO finishes after we stopped waiting (deadline,
+    network error, helper killed), the runtime it creates belongs to nobody, and only the operation name
+    identifies it. The reaper polls that operation and deletes the runtime unless a job adopted it.
+    """
+    if not path:
+        return
+    p = Path(path)
+    try:
+        if fields.pop("_done", False):
+            p.unlink(missing_ok=True)
+            return
+        data: dict[str, Any] = {}
+        if p.exists():
+            try:
+                data = json.loads(p.read_text()) or {}
+            except (OSError, json.JSONDecodeError):
+                data = {}
+        data.update(fields)
+        _write_map_atomic(p, data)
+    except OSError:
+        pass
+
+
 def _parse_expire(expire_time: str | None) -> datetime:
     if expire_time:
         try:
@@ -258,6 +284,8 @@ def cmd_create(args) -> int:
 
     op = r.json()
     op_name = op.get("name")
+    if op_name:
+        _pending_update(args.pending_file, operation=op_name, request_id=req_id)
     deadline = t0 + max(30.0, float(args.wait_seconds))
     while not op.get("done") and time.monotonic() < deadline and op_name:
         rem = max(5, min(60, int(deadline - time.monotonic())))
@@ -296,6 +324,7 @@ def cmd_create(args) -> int:
         return 0
 
     if op.get("error"):
+        _pending_update(args.pending_file, _done=True)   # the operation failed: no runtime exists
         out = _parse_op_error(op["error"])
         out["operation"] = op_name
         out["elapsed_s"] = elapsed
@@ -341,6 +370,7 @@ def cmd_create(args) -> int:
     )
     StateStore(args.config).add(sess_state)
     _record_runtime_name(args.config, args.session, endpoint, runtime_name, proxy_url)
+    _pending_update(args.pending_file, _done=True)       # handed to the caller: tracked from here on
 
     json.dump({
         "ok": True,
@@ -354,6 +384,34 @@ def cmd_create(args) -> int:
         "version": rt.get("version"),
         "elapsed_s": elapsed,
     }, sys.stdout)
+    return 0
+
+
+def cmd_operation(args) -> int:
+    """Report a CreateRuntime operation: whether it is done and which runtime it created (no secrets)."""
+    sess, hdrs = _authorized_session(args.project)
+    try:
+        r = sess.get(f"{PUBLIC_API}/v1/{args.name}", headers=hdrs, timeout=30)
+    except requests.RequestException as e:
+        json.dump({"ok": False, "reason": "NETWORK_ERROR", "message": str(e)[:300]}, sys.stdout)
+        return 0
+    if r.status_code == 404:
+        json.dump({"ok": True, "done": True, "gone": True}, sys.stdout)
+        return 0
+    if not r.ok:
+        json.dump(_parse_error(r), sys.stdout)
+        return 0
+    op = r.json()
+    out: dict[str, Any] = {"ok": True, "done": bool(op.get("done")), "failed": bool(op.get("error"))}
+    rt = op.get("response") or {}
+    if rt.get("name"):
+        ci = rt.get("connectionInfo") or {}
+        out["runtime_name"] = str(rt["name"])
+        ep = str(ci.get("endpoint") or "")
+        if not ep and ci.get("url"):
+            ep = _resolve_tunnel_endpoint(sess, str(ci["url"]), attempts=2) or ""
+        out["endpoint"] = ep or None
+    json.dump(out, sys.stdout)
     return 0
 
 
@@ -544,7 +602,13 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--high-mem", action="store_true")
     c.add_argument("--wait-seconds", type=float, default=200.0)
     c.add_argument("--request-id", default=None)
+    c.add_argument("--pending-file", default=None)
     c.set_defaults(func=cmd_create)
+
+    o = sub.add_parser("operation")
+    o.add_argument("--project", required=True)
+    o.add_argument("--name", required=True)
+    o.set_defaults(func=cmd_operation)
 
     d = sub.add_parser("delete")
     d.add_argument("--project", required=True)

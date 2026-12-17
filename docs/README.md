@@ -38,7 +38,7 @@ Then, optionally:
 - record each plan's monthly compute-unit allocation and deposit day in `~/.research-compute/config.toml`
   (`monthly_allocation_cu`, `renewal_day`). Google doesn't expose these through the CLI, and `rcx`
   labels them "declared" (see [AUDIT](AUDIT.md));
-- give the secondary account read-only access to shared datasets ([RUNBOOK §5](RUNBOOK.md#5-secondary-account-dataset-access-least-privilege)).
+- (legacy isolation mode only, `drive_api_all_accounts = false`) give the secondary account read-only access to shared datasets ([RUNBOOK §5](RUNBOOK.md#5-drive-api-setup-and-legacy-secondary-dataset-access)).
 
 ## Daily use
 

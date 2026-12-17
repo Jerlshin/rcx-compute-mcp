@@ -53,6 +53,6 @@ install: done. Next (docs/INSTALL.md):
   1. edit config.toml: accounts.primary.email (and accounts.secondary.email, or delete that table)
   2. rcx auth login primary            # Colab CLI sign-in, one browser consent per account
   3. rcx public-api setup              # recommended: enable Colab Public API LRO for fast GPU allocation
-  4. rcx drive setup primary --client-json FILE && rcx drive login primary   # optional: Drive API
+  4. rcx drive setup primary --client-json FILE && rcx drive login primary   # recommended: every account then stores straight into the primary Drive
   5. rcx doctor
 EOF

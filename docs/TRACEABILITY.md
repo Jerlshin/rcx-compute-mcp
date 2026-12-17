@@ -17,7 +17,7 @@ BLOCKED (needs a human action), NOT EXPOSED (no official interface reports it).
 | 3 | Duration and concurrency limits | not exposed; rcx enforces ≤ 11.5 h and ≤ 2 concurrent | `config.toml [budget]`; tests | NOT EXPOSED / TEST |
 | 3 | Explain 600 vs 200 without inventing | provider vs documented rules vs hypothesis kept separate | VERIFICATION §2 | done (unverified hypothesis) |
 | 4 | Primary storage and layout | `storage.init`, `SUBDIRS` (+ `exports/`) | tree on Google Drive (`isUploaded = 1`, item IDs) | LIVE |
-| 4 | Secondary: authorised datasets only, own output, no full-Drive sharing | Viewer share of `datasets/` + `ResearchCompute-secondary/`; offline `isShared` preflight | RUNBOOK §5; live refusal; `test_secondary_dataset_job_refused_before_approval_when_datasets_are_not_shared` | BLOCKED (your share) / LIVE (refusal) |
+| 4 | Secondary (legacy `drive_api_all_accounts = false` only; default is ADR-007 shared primary storage): authorised datasets only, own output, no full-Drive sharing | Viewer share of `datasets/` + `ResearchCompute-secondary/`; offline `isShared` preflight | RUNBOOK §5; live refusal; `test_secondary_dataset_job_refused_before_approval_when_datasets_are_not_shared` | BLOCKED (your share) / LIVE (refusal) |
 | 4 | Permissions, isolation, integrity, checkpoint persistence | `_rcx/files.json` + Drive read-back; sha256 dataset staging | A: 10/10, B: 8/8 Drive copies verified; checkpoint hash identical across runtime, Drive, laptop and B | LIVE |
 | 4 | Stage datasets to the runtime SSD | runner `stage()` → `/content/rcx-data/<name>` | A and B: staged and sha256-verified in 1 s / 4 s | LIVE |
 | 4 | No destructive operations | prune is dry-run by default; nothing deletes Drive data | code review | TEST |

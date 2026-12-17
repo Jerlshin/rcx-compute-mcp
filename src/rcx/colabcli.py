@@ -804,6 +804,11 @@ def _forget_public_runtime(account: str, *keys: str) -> None:
                 pass
 
 
+def pending_public_ops_dir():
+    """CreateRuntime operations whose outcome the engine never saw (see `public_create_runtime`)."""
+    return paths.STATE / "public_ops_pending"
+
+
 def public_create_runtime(
     account: str,
     session_name: str,
@@ -813,17 +818,41 @@ def public_create_runtime(
     high_mem: bool = False,
     wait_seconds: float = 200.0,
 ) -> dict:
-    """Create a Colab runtime via the official Public REST API (`colaboratory.googleapis.com`)."""
+    """Create a Colab runtime via the official Public REST API (`colaboratory.googleapis.com`).
+
+    A pending-operation record is written before the call and removed by the helper once the operation
+    has either failed or been handed back here. If it survives (deadline, network error, helper killed),
+    `reaper.reconcile_pending_public_ops` resolves the operation later and deletes a runtime nobody adopted.
+    """
+    import uuid
+
+    from rcx import util
+
     cfg = paths.sessions_file(account)
     cfg.parent.mkdir(parents=True, exist_ok=True)
+    req_id = str(uuid.uuid4())
+    pdir = pending_public_ops_dir()
+    pdir.mkdir(parents=True, exist_ok=True)
+    pending = pdir / f"{req_id}.json"
+    util.write_json(pending, {"account": account, "project": quota_project, "session": session_name,
+                              "accelerator": accelerator, "request_id": req_id, "created": time.time()}, mode=0o600)
     args = [
         "create", "--project", quota_project, "--config", str(cfg),
         "--session", session_name, "--accelerator", accelerator,
         "--wait-seconds", f"{max(30.0, float(wait_seconds)):g}",
+        "--request-id", req_id, "--pending-file", str(pending),
     ]
     if high_mem:
         args.append("--high-mem")
-    return _run_public_api(account, args, timeout=max(90.0, float(wait_seconds) + 60.0))
+    res = _run_public_api(account, args, timeout=max(90.0, float(wait_seconds) + 60.0))
+    if res.get("ok"):
+        pending.unlink(missing_ok=True)
+    return res
+
+
+def public_operation(account: str, *, quota_project: str, name: str) -> dict:
+    """Poll a CreateRuntime long-running operation (`done`, `failed`, `runtime_name`, `endpoint`)."""
+    return _run_public_api(account, ["operation", "--project", quota_project, "--name", name], timeout=60.0)
 
 
 def public_delete_runtime(

@@ -45,8 +45,9 @@ LOCAL_POLICY = """
 > **Local policy on this machine (research-compute).** The `colab` on PATH is the official CLI behind a
 > guard. It differs from the text below in these ways:
 > - Accounts are separate keychain profiles chosen with `RCX_ACCOUNT=<alias>` (default: configured
->   default/primary; run `rcx accounts list`). Use non-primary accounts only when explicitly requested
->   for independent work; never switch accounts to work around a limit or HTTP 503.
+>   default/primary; run `rcx accounts list`). For GPU jobs prefer `rcx run`: it pools compute across the
+>   enabled accounts (budget-checked failover) and always stores in the primary Drive. Don't hand-switch raw
+>   `colab` sessions between accounts; let rcx choose.
 > - `--auth=adc`, `-c`, `colab stop --all` and `colab pay` are **disabled**. Ignore the ADC advice
 >   below. If a profile is not signed in, ask the user to run `rcx auth login <account>` in their own
 >   terminal.

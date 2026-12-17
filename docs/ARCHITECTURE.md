@@ -65,7 +65,7 @@ import one account's client for any other account.
   independent of it: `jobs.run_folder_names()` puts every run at `<primary drive_root>/runs/<repo>/<exp>/<job>`.
 - When `[autonomy] drive_api_upload = true` (default) and Drive is not mounted, the laptop engine pushes a
   short-lived (~1 h) **primary** OAuth access token (`drive_token.json`, `0600`) to the runtime.
-  - It refreshes the token while the runner works and stops once the runner finalises.
+  - It refreshes the token about every 20 minutes until the run, final sync included, has ended, then blanks it.
   - `runner.py` scrubs the token and deletes the file at exit.
   - Refresh tokens and client secrets never leave the Keychain.
 - With `drive_api_all_accounts = true` (default) this covers runtimes of non-primary accounts too. Those
@@ -83,7 +83,7 @@ Other agents' credentials (Antigravity's `~/.gemini`, Claude Code and Codex conf
                                                                                                    ▼
  <install root>/runs/<job>/        snapshot.tar.gz, manifest.json ──(colab upload, 24 MB parts)──► VM /content/rcx/<job>/
                                                                                                    │ extract (safe paths only)
- primary Drive  My Drive/ResearchCompute/datasets/<name>/<ver> ──(Drive mount, cp, sha256 check)──► VM SSD /content/rcx-data/<name>
+ primary Drive  My Drive/ResearchCompute/datasets/<name>/<ver> ──(Drive API or mount, sha256 check)──► VM SSD /content/rcx-data/<name>
                                                                                                    │
                                                                                      training process (RCX_* contract)
                                                                                                    │ checkpoints / outputs / logs / metrics
@@ -91,8 +91,8 @@ Other agents' credentials (Antigravity's `~/.gemini`, Claude Code and Codex conf
         │   _rcx/manifest.json (provenance), _rcx/files.json (sha256)
         ▼
  laptop  runs/<job>/outputs/  ◄──(chunked download, verified against files.json)── VM
- (secondary account: its own ResearchCompute-secondary/ on its Drive; reads datasets only through the
-  primary's Viewer share; results copied into the primary tree by the laptop)
+ (any account's runtime: no mount; reads datasets and writes run files through the Drive API with the primary's
+  short-lived token (ADR-007). Without primary Drive API access: laptop relay into the same primary tree)
 
  credentials: Keychain item per account ──► official CLI only (laptop). Never uploaded; nothing on the VM.
  money:      provider ccu-info (balance, rate, eligibility) ──► budget checks ──► approval ──► ledger
