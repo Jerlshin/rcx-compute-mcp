@@ -59,7 +59,8 @@ _AUTH_RE = re.compile(
     r"identity mismatch|signed in as .+, expected|unauthenticated|authentication failed|"
     r"public api access denied|tunnel api access denied|oauth|credentials.{0,20}(?:missing|expired|invalid)", re.I)
 _KEYCHAIN_TRANSIENT_RE = re.compile(
-    r"keychain.{0,30}(?:locked|failed|temporarily unavailable|unavailable|interaction is not allowed)", re.I)
+    r"keychain.{0,30}(?:locked|failed|temporarily unavailable|unavailable|interaction is not allowed)|"
+    r"secitem|errsecinteractionnotallowed|user interaction is not allowed|keyring.{0,30}failed", re.I)
 _CU_RE = re.compile(
     r"no compute units|insufficient compute units|balance.{0,30}below.{0,20}reserve|"
     r"balance\s*(?:is|=|:)?\s*0(?:\.0+)?\s*(?:cu|compute units)|"

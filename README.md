@@ -61,7 +61,7 @@ Whether driven directly by researchers and ML engineers in a terminal, automated
 #### Option A — Verified Release Tarball *(Recommended)*
 
 ```bash
-VERSION=v1.1.0
+VERSION=v1.1.1
 curl -fsSLO "https://github.com/Jerlshin/rcx-compute-mcp/releases/download/${VERSION}/rcx-${VERSION}.tar.gz"
 curl -fsSLO "https://github.com/Jerlshin/rcx-compute-mcp/releases/download/${VERSION}/SHA256SUMS.txt"
 shasum -a 256 -c SHA256SUMS.txt
@@ -314,7 +314,7 @@ Full threat model and policy details: [SECURITY.md](SECURITY.md) · [docs/POLICY
 
 ## Testing & Building a Release
 
-The entire test suite (`136` tests) runs against fake Colab CLI, fake VM filesystem, and in-memory Drive API doubles—it requires **zero credentials** and **cannot allocate cloud compute**.
+The entire test suite (`147` tests) runs against fake Colab CLI, fake VM filesystem, and in-memory Drive API doubles—it requires **zero credentials** and **cannot allocate cloud compute**.
 
 ```bash
 # Run full test suite (matches CI):

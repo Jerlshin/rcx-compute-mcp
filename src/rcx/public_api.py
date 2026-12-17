@@ -12,6 +12,7 @@ Security invariant: runtime proxy tokens and OAuth tokens are written ONLY into 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import sys
@@ -20,6 +21,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 from colab_cli.auth import AuthProvider, get_credentials
@@ -113,53 +115,83 @@ def _runtime_map_path(config_path: str) -> Path:
     return Path(config_path).parent / "public_runtimes.json"
 
 
+def _write_map_atomic(p: Path, data: dict[str, Any]) -> None:
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _record_runtime_name(config_path: str, session_name: str, endpoint: str, runtime_name: str, url: str) -> None:
     p = _runtime_map_path(config_path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        data = json.loads(p.read_text()) if p.exists() else {}
-    except (OSError, json.JSONDecodeError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    rec = {"runtime_name": runtime_name, "endpoint": endpoint, "session": session_name, "url": url, "ts": time.time()}
-    data[session_name] = rec
-    if endpoint:
-        data[endpoint] = rec
-    tmp = p.with_suffix(".json.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, p)
+    lock_p = p.with_name(f"{p.name}.lock")
+    with open(lock_p, "a") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            try:
+                data = json.loads(p.read_text()) if p.exists() else {}
+            except (OSError, json.JSONDecodeError):
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            # Key ONLY by session_name (never duplicate top-level endpoint keys).
+            data[session_name] = {
+                "runtime_name": runtime_name,
+                "endpoint": endpoint,
+                "session": session_name,
+                "url": url,
+                "ts": time.time(),
+            }
+            _write_map_atomic(p, data)
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
 
 
 def _forget_runtime_name(config_path: str, *keys: str) -> None:
     p = _runtime_map_path(config_path)
     if not p.exists():
         return
-    try:
-        data = json.loads(p.read_text())
-    except (OSError, json.JSONDecodeError):
+    key_set = {k for k in keys if k}
+    if not key_set:
         return
-    if not isinstance(data, dict):
-        return
-    changed = False
-    for k in list(data.keys()):
-        rec = data.get(k)
-        if k in keys or (isinstance(rec, dict) and (rec.get("runtime_name") in keys or rec.get("endpoint") in keys)):
-            data.pop(k, None)
-            changed = True
-    if changed:
-        tmp = p.with_suffix(".json.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp, p)
+    lock_p = p.with_name(f"{p.name}.lock")
+    with open(lock_p, "a") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            try:
+                data = json.loads(p.read_text())
+            except (OSError, json.JSONDecodeError):
+                return
+            if not isinstance(data, dict):
+                return
+            changed = False
+            for k in list(data.keys()):
+                rec = data.get(k)
+                if k in key_set or (
+                    isinstance(rec, dict)
+                    and (rec.get("runtime_name") in key_set or rec.get("endpoint") in key_set or rec.get("session") in key_set)
+                ):
+                    data.pop(k, None)
+                    changed = True
+            if changed:
+                _write_map_atomic(p, data)
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
 
 
-def _resolve_tunnel_endpoint(sess: AuthorizedSession, proxy_url: str, *, attempts: int = 2) -> str | None:
+def _resolve_tunnel_endpoint(sess: AuthorizedSession, proxy_url: str, *, attempts: int = 5) -> str | None:
     """Resolve the canonical Tunnel endpoint ID (`gpu-a100-...`) matching `proxy_url` so
     `colab sessions`, `colab exec`, `colab upload`, and `colab stop` interoperate seamlessly."""
+    want_url = (proxy_url or "").rstrip("/")
+    want_host = urlparse(want_url).netloc.lower()
+    delays = (0.5, 1.0, 1.5, 2.0)
     for attempt in range(max(1, attempts)):
         try:
             r = sess.get(
@@ -170,13 +202,20 @@ def _resolve_tunnel_endpoint(sess: AuthorizedSession, proxy_url: str, *, attempt
             )
             if r.ok:
                 body = r.text.removeprefix(")]}'\n")
-                for a in json.loads(body).get("assignments") or []:
-                    if (a.get("runtimeProxyInfo") or {}).get("url") == proxy_url and a.get("endpoint"):
+                assigns = json.loads(body).get("assignments") or []
+                for a in assigns:
+                    au = str((a.get("runtimeProxyInfo") or {}).get("url") or "").rstrip("/")
+                    if au and au == want_url and a.get("endpoint"):
                         return str(a["endpoint"])
+                if want_host:
+                    for a in assigns:
+                        au = str((a.get("runtimeProxyInfo") or {}).get("url") or "").rstrip("/")
+                        if au and urlparse(au).netloc.lower() == want_host and a.get("endpoint"):
+                            return str(a["endpoint"])
         except Exception:
             pass
         if attempt + 1 < attempts:
-            time.sleep(1.0)
+            time.sleep(delays[min(attempt, len(delays) - 1)])
     return None
 
 
@@ -276,7 +315,8 @@ def cmd_create(args) -> int:
         }, sys.stdout)
         return 0
 
-    endpoint = str(ci.get("endpoint") or "") or _resolve_tunnel_endpoint(sess, proxy_url) or runtime_name.removeprefix("runtimes/")
+    tunnel_ep = str(ci.get("endpoint") or "") or _resolve_tunnel_endpoint(sess, proxy_url)
+    endpoint = tunnel_ep or runtime_name.removeprefix("runtimes/")
     rt_spec = rt.get("runtimeSpec") or {}
     got_var = str(rt_spec.get("variant") or variant)
     got_acc = str(rt_spec.get("accelerator") or acc_val).upper()
@@ -305,6 +345,7 @@ def cmd_create(args) -> int:
     json.dump({
         "ok": True,
         "endpoint": endpoint,
+        "tunnel_endpoint_resolved": bool(tunnel_ep),
         "runtime_name": runtime_name,
         "accelerator": "CPU" if cli_acc == "NONE" else cli_acc,
         "variant": cli_variant,
@@ -324,10 +365,20 @@ def cmd_delete(args) -> int:
         if p.exists():
             try:
                 data = json.loads(p.read_text())
-                for key in (args.session, args.endpoint):
-                    if key and isinstance(data.get(key), dict) and data[key].get("runtime_name"):
-                        rname = str(data[key]["runtime_name"])
-                        break
+                if isinstance(data, dict):
+                    for key in (args.session, args.endpoint):
+                        if key and isinstance(data.get(key), dict) and data[key].get("runtime_name"):
+                            rname = str(data[key]["runtime_name"])
+                            break
+                    if not rname:
+                        for rec in data.values():
+                            if not isinstance(rec, dict) or not rec.get("runtime_name"):
+                                continue
+                            if (args.session and rec.get("session") == args.session) or (
+                                args.endpoint and rec.get("endpoint") == args.endpoint
+                            ):
+                                rname = str(rec["runtime_name"])
+                                break
             except (OSError, json.JSONDecodeError):
                 pass
     if not rname and args.endpoint:

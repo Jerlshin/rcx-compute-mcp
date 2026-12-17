@@ -373,7 +373,10 @@ def submit(specs: list[JobSpec], *, dry_run: bool = False, wait: bool = False,
             if spec.account or len(spec.failover_accounts) <= 1:
                 continue
             accel = j["decision"].accelerator
-            chk0, _, _ = budget.check_job(j["account"], accel, j["hours"], budget_cu=spec.budget_cu, jobs=1)
+            chk0, _, _ = budget.check_job(
+                j["account"], accel, j["hours"], budget_cu=spec.budget_cu, jobs=1,
+                adopting_existing=bool(spec.adopt_existing or spec.adopt_endpoint),
+            )
             if chk0.ok:
                 continue
             for alt in spec.failover_accounts:
@@ -384,7 +387,10 @@ def submit(specs: list[JobSpec], *, dry_run: bool = False, wait: bool = False,
                 v = accounts.verify(alt, live=True)
                 if not v["ok"]:
                     continue
-                chk_alt, _, _ = budget.check_job(alt, accel, j["hours"], budget_cu=spec.budget_cu, jobs=1)
+                chk_alt, _, _ = budget.check_job(
+                    alt, accel, j["hours"], budget_cu=spec.budget_cu, jobs=1,
+                    adopting_existing=bool(spec.adopt_existing or spec.adopt_endpoint),
+                )
                 if chk_alt.ok:
                     util.eprint(f"rcx: {j['account']} cannot host {accel} ({'; '.join(chk0.violations)}); "
                                 f"failing over seamlessly to {alt}")
@@ -401,7 +407,10 @@ def submit(specs: list[JobSpec], *, dry_run: bool = False, wait: bool = False,
     for acct, js in by_acct.items():
         accel = js[0]["decision"].accelerator
         max_h = max(j["hours"] for j in js)
-        chk, est, rate = budget.check_job(acct, accel, max_h, budget_cu=js[0]["spec"].budget_cu, jobs=len(js))
+        chk, est, rate = budget.check_job(
+            acct, accel, max_h, budget_cu=js[0]["spec"].budget_cu, jobs=len(js),
+            adopting_existing=all(bool(j["spec"].adopt_existing or j["spec"].adopt_endpoint) for j in js),
+        )
         total_est += est
         if not chk.ok:
             non_conc = [v for v in chk.violations if "already active" not in v and "global concurrency" not in v]
@@ -692,6 +701,23 @@ def _stage_secrets(jd: Path, names: list[str]) -> None:
     fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write("\n".join(lines) + "\n")
+
+
+def engine_lock_held(job_id: str) -> bool:
+    """Return True iff a live Engine process currently holds `runs/<job_id>/engine.lock`."""
+    lock_path = paths.RUNS / job_id / "engine.lock"
+    if not lock_path.exists():
+        return False
+    try:
+        with open(lock_path, "a") as lf:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(lf, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
 
 
 def spawn_engine(job_id: str) -> int:
@@ -1062,6 +1088,16 @@ class Engine:
                             self.result["api_mode"] = alloc.api_mode
                         if getattr(alloc, "runtime_name", None):
                             self.result["runtime_name"] = alloc.runtime_name
+                        # Record endpoint & open runtime in the ledger IMMEDIATELY after provider allocation
+                        # so neither a subsequent transient `usage()` failure nor a concurrent reaper run
+                        # can ever leak or misclassify this brand-new runtime.
+                        self.endpoint = alloc.endpoint or colabcli.session_endpoint(self.acct, self.session)
+                        if self.endpoint:
+                            self.result["endpoint"] = self.endpoint
+                        ledger.runtime_started(
+                            self.acct, self.session, acc, self.id, "rcx-job", endpoint=self.endpoint,
+                        )
+                        ledger.update_job(self.id, result=self.result)
                         ledger.record_availability(self.acct, acc, True, "reconciled" if alloc.reconciled else alloc.api_mode)
                         failures.record_breaker_success(self.acct, acc)
                         failures.cache_availability(self.acct, acc, status="available", detail="allocated")
@@ -1070,8 +1106,12 @@ class Engine:
                             self.log(f"using {acc} instead of {self.job['accelerator']} on {self.acct}")
                             ledger.update_job(self.id, accelerator=acc)
                             self.job["accelerator"] = acc
-                        after = colabcli.usage(self.acct)
-                        ledger.record_usage(self.acct, after.balance, after.rate_hourly, after.assignments)
+                        try:
+                            after = colabcli.usage(self.acct)
+                            ledger.record_usage(self.acct, after.balance, after.rate_hourly, after.assignments)
+                        except colabcli.ColabError as e:
+                            self.log(f"post-allocation usage probe failed ({e}); continuing with observed/seed rate", "warn")
+                            after = before
                         return "ok", acc, before, after
 
                     # Allocation failed: release pending reservation immediately and classify the failure.
@@ -1247,8 +1287,14 @@ class Engine:
 
                 if cand_acct != self.acct:
                     self._switch_account(cand_acct, reason=f"adopted existing live runtime {chosen.endpoint}")
-                self.result["adopted_endpoint"] = str(adopted["endpoint"])
+                self.endpoint = str(adopted["endpoint"])
+                self.result["endpoint"] = self.endpoint
+                self.result["adopted_endpoint"] = self.endpoint
                 self.result.pop("failure_classification", None)
+                ledger.runtime_started(
+                    self.acct, self.session, chosen_acc, self.id, "rcx-adopted", endpoint=self.endpoint,
+                )
+                ledger.update_job(self.id, result=self.result)
                 ledger.record_availability(self.acct, chosen_acc, True, f"adopted:{chosen.endpoint}")
                 failures.record_breaker_success(self.acct, chosen_acc)
                 failures.cache_availability(self.acct, chosen_acc, status="available", detail="adopted")
@@ -1294,6 +1340,11 @@ class Engine:
                 self.rate = r.cu_per_hour
                 queue_mgr.activate_reservation(self.id, accelerator=self.job["accelerator"],
                                                actual_cu=self.rate * float(self.job["max_hours"]))
+                if not any(rt["session"] == self.session for rt in ledger.open_runtimes(self.acct)):
+                    ledger.runtime_started(
+                        self.acct, self.session, self.job["accelerator"], self.id, "rcx-job",
+                        rate=self.rate, rate_source=r.source, endpoint=existing_ep,
+                    )
                 self.log(f"adopting existing runtime {self.session} on {self.acct} (endpoint {existing_ep}) after engine restart")
                 self.phase("provisioned", "uploading", rate=self.rate, rate_source=r.source,
                            provisioned_at=self.result.get("provisioned_at") or time.time(), endpoint=existing_ep)
@@ -1375,7 +1426,12 @@ class Engine:
             return False
         self.result.pop("next_try", None)
         self.result.pop("retry_status", None)
-        self.endpoint = self.result.get("adopted_endpoint") or colabcli.session_endpoint(self.acct, self.session)
+        self.endpoint = (
+            getattr(self, "endpoint", None)
+            or self.result.get("adopted_endpoint")
+            or self.result.get("endpoint")
+            or colabcli.session_endpoint(self.acct, self.session)
+        )
         delta = after.rate_hourly - before.rate_hourly
         if not self.result.get("adopted_endpoint") and after.assignments == before.assignments + 1 and delta > 0:
             self.rate, src = delta, "observed (provider burn-rate delta)"
@@ -1388,8 +1444,20 @@ class Engine:
         projected = self.rate * hours
         queue_mgr.activate_reservation(self.id, accelerator=self.job["accelerator"], actual_cu=projected)
         rt_source = "rcx-adopted" if self.result.get("adopted_endpoint") else "rcx-job"
-        ledger.runtime_started(self.acct, self.session, self.job["accelerator"], self.id, rt_source,
-                               rate=self.rate, rate_source=src, endpoint=self.endpoint)
+        if any(rt["session"] == self.session for rt in ledger.open_runtimes(self.acct)):
+            ledger.runtime_update(
+                self.acct, self.session, accelerator=self.job["accelerator"].upper(),
+                endpoint=self.endpoint, rate_hourly=self.rate, rate_source=src,
+            )
+        else:
+            ledger.runtime_started(self.acct, self.session, self.job["accelerator"], self.id, rt_source,
+                                   rate=self.rate, rate_source=src, endpoint=self.endpoint)
+        # If `rcx stop` arrived while the provider allocation call was in-flight, release immediately.
+        if (ledger.get_job(self.id) or {}).get("state") in ("stopped", "cancelled"):
+            self.log("stop requested while allocation was in-flight; releasing newly allocated runtime", "warn")
+            self.release()
+            self.phase("stopped", "stopped")
+            return False
         self.phase("provisioned", "uploading", rate=self.rate, rate_source=src, provisioned_at=time.time(),
                    endpoint=self.endpoint, balance_before=before.balance)
         self.log(f"runtime {self.session} ready (endpoint {self.endpoint}); burn rate {self.rate:.2f} CU/h [{src}]")
@@ -1535,10 +1603,24 @@ class Engine:
         return st
 
     def session_alive(self) -> bool | None:
+        ep = getattr(self, "endpoint", None) or self.result.get("endpoint")
         try:
-            return any(a.name == self.session for a in colabcli.sessions(self.acct))
+            live = colabcli.sessions(self.acct)
         except colabcli.ColabError:
             return None
+        for a in live:
+            if a.name == self.session:
+                return True
+            if ep and a.endpoint == ep:
+                # Endpoint is still live on the server even though local sessions.json dropped its name;
+                # self-heal sessions.json so status polling and artifact downloads resume seamlessly.
+                if a.name == "?":
+                    try:
+                        colabcli.adopt_assignment(self.acct, self.session, endpoint=ep)
+                    except colabcli.ColabError:
+                        pass
+                return True
+        return False
 
     def monitor(self) -> str:
         provisioned_at = self.result.get("provisioned_at") or time.time()
@@ -2162,7 +2244,11 @@ class Engine:
             return
         endpoint = getattr(self, "endpoint", None) or self.result.get("endpoint") \
             or colabcli.session_endpoint(self.acct, self.session)
-        rel = colabcli.release_verified(self.acct, self.session, endpoint)
+        rname = self.result.get("runtime_name")
+        if rname:
+            rel = colabcli.release_verified(self.acct, self.session, endpoint, runtime_name=rname)
+        else:
+            rel = colabcli.release_verified(self.acct, self.session, endpoint)
         if rel["verified"]:
             self._released = True
         try:
@@ -2282,7 +2368,12 @@ class Engine:
             try:
                 if self.result.get("phase") not in ("unavailable", "aborted", "refused", "stopped"):
                     keep = self.spec.get("keep_runtime") and final in ("succeeded", "failed")
-                    has_runtime = bool(self.result.get("provisioned_at") or getattr(self, "endpoint", None))
+                    has_runtime = bool(
+                        self.result.get("provisioned_at")
+                        or getattr(self, "endpoint", None)
+                        or self.result.get("endpoint")
+                        or self.result.get("runtime_name")
+                    )
                     if not keep and has_runtime and not self._released:
                         self.release()
                     elif keep and has_runtime:

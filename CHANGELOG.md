@@ -5,6 +5,50 @@ All notable changes to `rcx` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-17
+
+### Fixed
+- **Critical reaper idle-kill regression (`idle 499301h`)**:
+  - Switched `reaper._local_sessions()` from a `*.json` denylist to a strict allowlist
+    (`sessions.json` and `agent-*.json`, matching `guard.py`) with `SessionState` validation so
+    `public_runtimes.json` and other profile metadata files can never overwrite session names or
+    execution timestamps.
+  - Added a hard zero-timestamp safety invariant: when no positive activity timestamp exists, the
+    reaper records `first_seen` in `reaper.json` and waits a full `idle_stop_minutes` instead of
+    computing idle age from Unix epoch 0.
+  - Added 4-layer active-job ownership protection in `reaper` (ledger `open_runtimes` by session
+    and endpoint, `jobs.ACTIVE` by session and endpoint, `rcx-<id>` session-name derivation, and
+    `engine.lock` check before terminal cleanup or engine respawn) so an active job's runtime can
+    never be killed even in the pre-ledger allocation window, and live engines never have their PID
+    clobbered by duplicate spawns.
+  - Added `util.read_session_json()` using shared `LOCK_SH` on `<sessions>.lock` with brief retries
+    so readers never see an empty/half-written `sessions.json` during `StateStore`'s in-place write.
+- **Public API runtime tracking & verified release**:
+  - Locked all reads/writes to `public_runtimes.json` (`public_runtimes.json.lock`, atomic PID temp
+    file, mode `0600`) and keyed entries strictly by `session_name` (eliminating duplicate top-level
+    endpoint keys and concurrent-job write races).
+  - Hardened `_resolve_tunnel_endpoint()` with normalized URL + hostname matching and 5 progressive
+    retries so Public API sessions reliably bind canonical Tunnel endpoints and are never pruned by
+    `colab sessions`.
+  - Updated `colabcli.release_verified()` to accept `runtime_name` / `session_file`, delete and
+    verify Public API `r-...` runtime IDs via `GET /v1beta/runtimes` (never falsely reporting
+    verified from an empty Tunnel list), and clean up `public_runtimes.json`.
+- **Job engine & reservation pipeline hardening**:
+  - Recorded `endpoint` and `ledger.runtime_started()` immediately upon provider allocation/adoption
+    (before post-allocation `colabcli.usage()`) and wrapped post-allocation `usage()` in graceful
+    fallback so transient usage probe errors can never crash `Engine` or leak a live GPU runtime.
+  - Added an in-flight stop check right after allocation returns so `rcx stop` during an active LRO
+    immediately releases the newly created runtime instead of launching the workload.
+  - Updated `Engine.session_alive()` to match by endpoint as well as session name and self-heal
+    `sessions.json` if a live runtime lost its local name record instead of falsely marking the job
+    `lost`.
+  - Fixed `queue_mgr.acquire_reservation()` on cross-account failover to release the prior account's
+    reservation and enforce concurrency/reserve checks on the new account.
+  - Fixed `jobs.submit()` to forward `adopting_existing=True` into budget checks for `--adopt` /
+    `--endpoint` jobs when slots are at `max_concurrent_per_account`.
+  - Broadened transient macOS Keychain lock classification in `failures.py` to cover raw CLI
+    `SecItem` / `User interaction is not allowed` errors.
+
 ## [1.1.0] - 2026-12-17
 
 ### Added

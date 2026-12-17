@@ -126,18 +126,24 @@ def acquire_reservation(
             "WHERE state='reserved' AND expires IS NOT NULL AND expires <= ?",
             (ts, ts),
         )
-        # Idempotent: reuse if this job already holds an active reservation for this account.
+        # Idempotent: reuse if this job already holds an active reservation on THIS SAME account;
+        # if it switched accounts (failover), release the old reservation and validate the new account.
         existing = con.execute(
             "SELECT * FROM reservations WHERE job_id=? AND state IN ('reserved','active') LIMIT 1",
             (job_id,),
         ).fetchone()
         if existing:
+            if existing["account"] == account:
+                con.execute(
+                    "UPDATE reservations SET accelerator=?, reserved_cu=?, expires=?, updated=? WHERE id=?",
+                    (acc, float(reserved_cu), ts + ttl if existing["state"] == "reserved" else None, ts, existing["id"]),
+                )
+                row = con.execute("SELECT * FROM reservations WHERE id=?", (existing["id"],)).fetchone()
+                return True, dict(row), None
             con.execute(
-                "UPDATE reservations SET accelerator=?, reserved_cu=?, expires=?, updated=? WHERE id=?",
-                (acc, float(reserved_cu), ts + ttl if existing["state"] == "reserved" else None, ts, existing["id"]),
+                "UPDATE reservations SET state='released', updated=? WHERE id=?",
+                (ts, existing["id"]),
             )
-            row = con.execute("SELECT * FROM reservations WHERE id=?", (existing["id"],)).fetchone()
-            return True, dict(row), None
 
         # Global concurrency check across all accounts.
         if glob_cap > 0:

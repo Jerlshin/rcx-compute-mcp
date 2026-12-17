@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import plistlib
 import subprocess
@@ -38,25 +37,56 @@ def _pid_alive(pid: int | None) -> bool:
         return True
 
 
+def _session_files(account: str) -> list[Path]:
+    """Allowlisted Colab CLI session files for `account` (matches `guard.py`).
+
+    Never glob arbitrary `*.json` files in `profile_dir`: metadata caches such as
+    `identity.json`, `ccu_info.json`, or `public_runtimes.json` are NOT session stores.
+    """
+    pdir = paths.profile_dir(account)
+    files: list[Path] = []
+    primary = paths.sessions_file(account)
+    if primary.exists():
+        files.append(primary)
+    for f in sorted(pdir.glob("agent-*.json")):
+        if f != primary:
+            files.append(f)
+    return files
+
+
+def _is_session_entry(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    if not entry.get("endpoint"):
+        return False
+    if "runtime_name" in entry and not (entry.get("token") or entry.get("url")):
+        return False
+    return bool(entry.get("token") or entry.get("url") or entry.get("name"))
+
+
 def _local_sessions(account: str) -> dict[str, dict]:
-    """endpoint -> {name, last_execution, running, file} across all of the account's session files."""
+    """endpoint -> {name, last_execution, running, file} across allowlisted session files."""
     out: dict[str, dict] = {}
-    for f in paths.profile_dir(account).glob("*.json"):
-        if f.name in ("identity.json", "ccu_info.json"):
-            continue
-        try:
-            data = json.loads(f.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        for name, s in data.items():
-            if isinstance(s, dict) and s.get("endpoint"):
-                out[s["endpoint"]] = {"name": name, "last_execution": s.get("last_execution"),
-                                      "running": s.get("running"), "file": f}
+    for f in _session_files(account):
+        data = util.read_session_json(f)
+        for key, s in data.items():
+            if not _is_session_entry(s):
+                continue
+            ep = str(s["endpoint"])
+            sname = str(s.get("name") or key)
+            # Prefer sessions.json (listed first) over agent-*.json if both reference the same endpoint.
+            if ep not in out or f == paths.sessions_file(account):
+                out[ep] = {
+                    "name": sname,
+                    "last_execution": s.get("last_execution"),
+                    "running": s.get("running"),
+                    "file": f,
+                }
     return out
 
 
 def _last_activity(local: dict, created: float | None) -> float:
-    ts = created or 0.0
+    ts = float(created) if created and float(created) > 0 else 0.0
     le = local.get("last_execution")
     if le and len(le) >= 3 and le[2]:
         try:
@@ -77,7 +107,9 @@ def reap(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
 def _reap_locked(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
     actions: list[str] = []
     seen_file = paths.STATE / "reaper.json"
-    seen = util.read_json(seen_file, {"orphans": {}}) or {"orphans": {}}
+    seen = util.read_json(seen_file, {"orphans": {}, "first_seen": {}}) or {"orphans": {}, "first_seen": {}}
+    seen.setdefault("orphans", {})
+    seen.setdefault("first_seen", {})
     idle_limit = float(config.budget()["idle_stop_minutes"]) * 60
 
     # 0. Reclaim expired reservations and dead queue claims.
@@ -90,12 +122,34 @@ def _reap_locked(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
             actions.append(f"requeued {qid} (claimer process died)")
 
     # 1. Job engines that died (never bypass queue for 'queued' jobs; dispatch handles those).
+    #    Check BOTH PID and the authoritative `engine.lock` so a live engine's PID is never
+    #    clobbered by a duplicate spawn, and allow a 30s grace period for brand-new 'approved' jobs.
     non_queued_active = tuple(s for s in jobs.ACTIVE if s != "queued")
+    now_ts = time.time()
     for job in ledger.list_jobs(states=non_queued_active, limit=200):
-        if job["target"] == "colab" and not _pid_alive(job.get("pid")):
-            actions.append(f"restart engine for {job['id']} (was {job['state']})")
-            if not dry_run:
-                jobs.spawn_engine(job["id"])
+        if job["target"] != "colab":
+            continue
+        if _pid_alive(job.get("pid")) or jobs.engine_lock_held(job["id"]):
+            continue
+        if job["state"] == "approved" and now_ts - float(job.get("created") or 0.0) < 30.0:
+            continue
+        actions.append(f"restart engine for {job['id']} (was {job['state']})")
+        if not dry_run:
+            jobs.spawn_engine(job["id"])
+
+    # Index all active jobs by session name and endpoint so the reaper NEVER kills a runtime
+    # belonging to an active job — even in the brief window between provider allocation and
+    # `ledger.runtime_started()`, or if local session metadata lagged.
+    active_jobs = ledger.list_jobs(states=jobs.ACTIVE, limit=500)
+    active_by_session: dict[str, dict] = {}
+    active_by_endpoint: dict[str, dict] = {}
+    for aj in active_jobs:
+        if aj.get("session"):
+            active_by_session[str(aj["session"])] = aj
+        ares = aj.get("result") or {}
+        for ep_key in ("endpoint", "adopted_endpoint"):
+            if ares.get(ep_key):
+                active_by_endpoint[str(ares[ep_key])] = aj
 
     # 2. Check every configured account (including disabled ones that still have open ledger runtimes
     #    so disabling an account can never orphan an active VM).
@@ -119,17 +173,37 @@ def _reap_locked(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
         # A runtime rcx created stays ours even if the CLI dropped its local name record
         # (e.g. `colab stop` removed it but the server call failed): match by server endpoint.
         open_by_ep = {r["endpoint"]: r for r in open_rt.values() if r["endpoint"]}
-        live_names = set()
+        live_names: set[str] = set()
+        live_keys: set[str] = set()
         for a in server:
+            key = f"{name}:{a.endpoint}"
+            live_keys.add(key)
             loc = local.get(a.endpoint)
             by_ep = open_by_ep.get(a.endpoint)
-            sname = loc["name"] if loc else (by_ep["session"] if by_ep else (a.name if a.name != "?" else None))
-            stop_target = sname if loc else a.endpoint  # without a local record, stop by endpoint
+            sname = (
+                by_ep["session"] if by_ep
+                else (loc["name"] if loc else (a.name if a.name != "?" else None))
+            )
+            stop_target = loc["name"] if loc else a.endpoint  # without a local record, stop directly by endpoint
+            stop_file = loc["file"] if loc else None
+            rt = (open_rt.get(sname) if sname else None) or by_ep
             if sname:
                 live_names.add(sname)
-            rt = open_rt.get(sname) if sname else None
-            if not loc and not rt:
-                key = f"{name}:{a.endpoint}"
+            if rt and rt["session"]:
+                live_names.add(rt["session"])
+            if loc and loc.get("name"):
+                live_names.add(loc["name"])
+
+            # Resolve owning job via ledger runtime, active job session/endpoint index, or `rcx-` job id.
+            job = ledger.get_job(rt["job_id"]) if rt and rt["job_id"] else None
+            if job is None and a.endpoint in active_by_endpoint:
+                job = active_by_endpoint[a.endpoint]
+            if job is None and sname and sname in active_by_session:
+                job = active_by_session[sname]
+            if job is None and sname and sname.startswith("rcx-"):
+                job = ledger.get_job(f"j-{sname[4:]}")
+
+            if not loc and not rt and job is None:
                 if key not in seen["orphans"]:
                     seen["orphans"][key] = time.time()
                     util.notify("rcx: unmanaged Colab runtime",
@@ -137,47 +211,102 @@ def _reap_locked(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
                                 "Not touched.")
                 actions.append(f"{name}: ORPHAN {a.hardware} runtime {a.endpoint} - reported only, not stopped")
                 continue
-            job = ledger.get_job(rt["job_id"]) if rt and rt["job_id"] else None
+
             if job and job["state"] in jobs.ACTIVE:
-                continue  # its engine owns it
+                seen["first_seen"].pop(key, None)
+                continue  # its engine owns it — NEVER kill an active job's runtime
+
             if job and job["state"] in jobs.TERMINAL and not (job.get("spec") or {}).get("keep_runtime"):
-                actions.append(f"{name}: stop {sname} (job {job['id']} is {job['state']})")
+                # Never race with an Engine still finishing final release/archival under engine.lock.
+                if jobs.engine_lock_held(job["id"]):
+                    continue
+                actions.append(f"{name}: stop {sname or a.endpoint} (job {job['id']} is {job['state']})")
                 if not dry_run:
-                    rel = colabcli.release_verified(name, stop_target, a.endpoint)
+                    jres = job.get("result") or {}
+                    rel_kw: dict = {}
+                    if jres.get("runtime_name"):
+                        rel_kw["runtime_name"] = jres["runtime_name"]
+                    if stop_file is not None and stop_file != paths.sessions_file(name):
+                        rel_kw["session_file"] = stop_file
+                    rel = colabcli.release_verified(name, stop_target, a.endpoint, **rel_kw)
                     if rel["verified"]:
-                        ledger.runtime_stopped(name, sname)
+                        if rt and rt["session"]:
+                            ledger.runtime_stopped(name, rt["session"])
+                        elif sname:
+                            ledger.runtime_stopped(name, sname)
                         queue_mgr.release_reservation(job["id"], state="released")
+                        seen["first_seen"].pop(key, None)
                     else:
-                        actions.append(f"{name}: release of {sname} NOT verified ({rel.get('detail')})")
+                        actions.append(f"{name}: release of {sname or a.endpoint} NOT verified ({rel.get('detail')})")
                 continue
+
             if loc and loc.get("running"):
+                seen["first_seen"].pop(key, None)
                 continue
-            since = rt["created"] if rt else None
-            if job and (job.get("result") or {}).get("ended"):
-                since = max(since or 0, job["result"]["ended"])  # kept runtime: idle since its job ended
-            idle_for = time.time() - _last_activity(loc or {}, since)
+
+            since = float(rt["created"]) if (rt and rt["created"]) else None
+            if job:
+                jres = job.get("result") or {}
+                for cand_ts in (jres.get("ended"), jres.get("provisioned_at"), job.get("updated")):
+                    if cand_ts and float(cand_ts) > 0:
+                        since = max(since or 0.0, float(cand_ts))
+            last_act = _last_activity(loc or {}, since)
+            now = time.time()
+            if last_act <= 0.0:
+                # Hard safety invariant: NEVER compute idle time from epoch 0 (57 years).
+                # Record first observation and wait a full `idle_limit` from now.
+                first_seen = float(seen["first_seen"].get(key) or 0.0)
+                if first_seen <= 0.0:
+                    seen["first_seen"][key] = now
+                    first_seen = now
+                last_act = first_seen
+            idle_for = max(0.0, now - last_act)
             if idle_for > idle_limit:
-                actions.append(f"{name}: stop idle runtime {sname} ({a.hardware}, idle {util.dur(idle_for)})")
+                actions.append(f"{name}: stop idle runtime {sname or a.endpoint} ({a.hardware}, idle {util.dur(idle_for)})")
                 if not dry_run:
-                    rel = colabcli.release_verified(name, stop_target, a.endpoint)
+                    jres = (job.get("result") or {}) if job else {}
+                    rel_kw = {}
+                    if jres.get("runtime_name"):
+                        rel_kw["runtime_name"] = jres["runtime_name"]
+                    if stop_file is not None and stop_file != paths.sessions_file(name):
+                        rel_kw["session_file"] = stop_file
+                    rel = colabcli.release_verified(name, stop_target, a.endpoint, **rel_kw)
                     if rel["verified"]:
-                        ledger.runtime_stopped(name, sname)
+                        if rt and rt["session"]:
+                            ledger.runtime_stopped(name, rt["session"])
+                        elif sname:
+                            ledger.runtime_stopped(name, sname)
                         if rt and rt["job_id"]:
                             queue_mgr.release_reservation(rt["job_id"], state="released")
+                        seen["first_seen"].pop(key, None)
                         try:
                             u_after = colabcli.usage(name)
                             ledger.record_usage(name, u_after.balance, u_after.rate_hourly, u_after.assignments)
                         except colabcli.ColabError:
                             pass
-                    ledger.event("reaper", f"stopped idle runtime {sname} (verified={rel['verified']})",
+                    ledger.event("reaper", f"stopped idle runtime {sname or a.endpoint} (verified={rel['verified']})",
                                  account=name)
-                    util.notify("rcx: idle runtime stopped", f"{name}/{sname} idle {util.dur(idle_for)}")
+                    util.notify("rcx: idle runtime stopped", f"{name}/{sname or a.endpoint} idle {util.dur(idle_for)}")
+
+        # Prune stale first_seen / orphan keys for this account that are no longer on the server.
+        prefix = f"{name}:"
+        for k in [k for k in seen["first_seen"] if k.startswith(prefix) and k not in live_keys]:
+            seen["first_seen"].pop(k, None)
+        for k in [k for k in seen["orphans"] if k.startswith(prefix) and k not in live_keys]:
+            seen["orphans"].pop(k, None)
+
         for sname, rt in open_rt.items():
             if sname not in live_names:
+                job = ledger.get_job(rt["job_id"]) if rt["job_id"] else None
                 actions.append(f"{name}: ledger closes {sname} (no longer on the server)")
                 if not dry_run:
                     ledger.runtime_stopped(name, sname)
-                    if rt["job_id"]:
+                    # Do not steal an active live engine's slot reservation while it is still monitoring/reconciling.
+                    active_live = bool(
+                        job and job["state"] in jobs.ACTIVE
+                        and (_pid_alive(job.get("pid")) or jobs.engine_lock_held(job["id"]))
+                    )
+                    if rt["job_id"] and not active_live:
                         queue_mgr.release_reservation(rt["job_id"], state="released")
 
     # 3. Dispatch eligible queued jobs now that stale runtimes/reservations have been cleaned up.

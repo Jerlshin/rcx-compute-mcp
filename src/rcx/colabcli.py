@@ -134,12 +134,13 @@ def base_cmd(account: str, config_path: Path | None = None) -> list[str]:
 
 def run(account: str, args: Sequence[str], *, timeout: float | None = 300, capture: bool = True,
         check: bool = False, interactive: bool = False,
-        env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        env_extra: dict[str, str] | None = None,
+        config_path: Path | None = None) -> subprocess.CompletedProcess:
     """Run `colab <args>` for an account. Non-interactive calls get stdin=/dev/null,
     so a missing login fails fast instead of waiting for an auth code."""
     if not interactive and args and args[0] not in NO_AUTH_COMMANDS:
         _require_signed_in(account)
-    cmd = base_cmd(account) + list(args)
+    cmd = base_cmd(account, config_path=config_path) + list(args)
     try:
         res = subprocess.run(
             cmd, env={**colab_env(account), **(env_extra or {})}, text=True, timeout=timeout,
@@ -179,15 +180,14 @@ def _http():
 
 def _session_record(account: str, name: str, *, refresh: bool = False) -> dict | None:
     """Return session dict from sessions.json when it points to a real HTTP(S) runtime proxy."""
+    from rcx import util
+
     if refresh:
         try:
             sessions(account)
         except ColabError:
             return None
-    try:
-        data = json.loads(paths.sessions_file(account).read_text() or "{}")
-    except (OSError, json.JSONDecodeError):
-        return None
+    data = util.read_session_json(paths.sessions_file(account))
     s = data.get(name)
     if not isinstance(s, dict):
         return None
@@ -499,10 +499,9 @@ def whoami(account: str) -> Identity:
 
 def session_endpoint(account: str, name: str, session_file: Path | None = None) -> str | None:
     """Server endpoint id of a named session, from the account's session file."""
-    try:
-        data = json.loads((session_file or paths.sessions_file(account)).read_text() or "{}")
-    except (OSError, json.JSONDecodeError):
-        return None
+    from rcx import util
+
+    data = util.read_session_json(session_file or paths.sessions_file(account))
     s = data.get(name)
     return s.get("endpoint") if isinstance(s, dict) else None
 
@@ -515,12 +514,35 @@ def endpoint_alive(account: str, endpoint: str) -> bool | None:
         return None
 
 
+_PUBLIC_RUNTIME_ID_RE = re.compile(r"^(?:runtimes/)?r-[0-9a-f-]+$", re.I)
+
+
+def _is_public_api_runtime_id(endpoint: str | None) -> bool:
+    return bool(endpoint and _PUBLIC_RUNTIME_ID_RE.match(endpoint.strip()))
+
+
+def _public_runtime_alive(account: str, quota_project: str, runtime_name: str) -> bool | None:
+    """Check whether `runtime_name` is still listed by `GET /v1beta/runtimes` (None = could not query)."""
+    target = runtime_name if runtime_name.startswith("runtimes/") else f"runtimes/{runtime_name}"
+    try:
+        pr = public_probe(account, quota_project=quota_project)
+    except ColabError:
+        return None
+    if not pr.get("ok"):
+        return None
+    rts = pr.get("active_runtimes") or []
+    return any(str(rt.get("name") or "") == target for rt in rts)
+
+
 def release_verified(account: str, name: str, endpoint: str | None, attempts: int = 3,
-                     wait_s: float | None = None) -> dict:
+                     wait_s: float | None = None, *, runtime_name: str | None = None,
+                     session_file: Path | None = None) -> dict:
     """Stop a runtime and confirm on the provider side that it is gone.
 
     `colab stop -s NAME` removes the local record even if the server call fails, so the check
-    uses the server endpoint id, and later attempts stop by endpoint.
+    uses the server endpoint id, and later attempts stop by endpoint. For runtimes created via
+    the Colab Public API, also performs `DELETE /v1beta/{runtime_name}` and verifies absence via
+    Public API when the endpoint is a `r-...` Public API runtime id.
     """
     wait_s = float(os.environ.get("RCX_RELEASE_WAIT_S", 8.0)) if wait_s is None else wait_s
     log = []
@@ -533,32 +555,52 @@ def release_verified(account: str, name: str, endpoint: str | None, attempts: in
                     break
         except ColabError:
             pass
+    rname = runtime_name or _lookup_public_runtime_name(account, name, endpoint)
+    qproj = public_api_quota_project(account)
+    is_pub_id = _is_public_api_runtime_id(endpoint)
+    if not rname and is_pub_id and endpoint:
+        rname = endpoint if endpoint.startswith("runtimes/") else f"runtimes/{endpoint}"
+
+    def _still_alive() -> bool | None:
+        if is_pub_id and qproj and rname:
+            return _public_runtime_alive(account, qproj, rname)
+        if endpoint is None:
+            return None
+        alive_tun = endpoint_alive(account, endpoint)
+        if alive_tun is True:
+            return True
+        return alive_tun
+
     target = name
     for i in range(attempts):
-        res = run(account, ["stop", "-s", target], timeout=300)
+        cfg_for_stop = session_file if (i == 0 and session_file is not None) else None
+        res = run(account, ["stop", "-s", target], timeout=300, config_path=cfg_for_stop)
         log.append(f"stop -s {target}: exit {res.returncode}")
-        if endpoint is None:
+        if endpoint is None and not rname:
             return {"verified": None, "log": log, "detail": "endpoint unknown; release not verifiable"}
-        alive = endpoint_alive(account, endpoint)
+        # If this runtime is tracked via Public API and either has a `r-...` id or Tunnel still lists it,
+        # invoke DELETE /v1beta/{runtime_name}?allowMissing=true as belt-and-suspenders.
+        alive = None if is_pub_id else _still_alive()
         if alive is False:
-            _forget_public_runtime(account, name, endpoint)
+            _forget_public_runtime(account, name, endpoint or "", rname or "")
             return {"verified": True, "log": log}
-        # Belt-and-suspenders: if the runtime was created via Colab Public API, also try DELETE /v1beta/{runtime_name}.
-        qproj = public_api_quota_project(account)
-        if qproj:
+        if qproj and (rname or endpoint):
             try:
-                dres = public_delete_runtime(account, quota_project=qproj, session=name, endpoint=endpoint)
+                dres = public_delete_runtime(
+                    account, quota_project=qproj, runtime_name=rname, session=name, endpoint=endpoint,
+                )
                 log.append(f"public-api delete: ok={dres.get('ok')} deleted={dres.get('deleted') or dres.get('reason')}")
-                alive2 = endpoint_alive(account, endpoint)
+                alive2 = _still_alive()
                 if alive2 is False:
+                    _forget_public_runtime(account, name, endpoint or "", rname or "")
                     return {"verified": True, "log": log}
             except ColabError as e:
                 log.append(f"public-api delete error: {str(e)[:120]}")
-        target = endpoint
+        target = endpoint or name
         time.sleep(wait_s * (i + 1))
-    alive = endpoint_alive(account, endpoint)
+    alive = _still_alive()
     if alive is False:
-        _forget_public_runtime(account, name, endpoint)
+        _forget_public_runtime(account, name, endpoint or "", rname or "")
     return {"verified": alive is False, "log": log,
             "detail": "runtime still listed by the provider" if alive else "provider could not be queried"}
 
@@ -677,28 +719,54 @@ def _run_public_api(account: str, args: Sequence[str], *, timeout: float = 260.0
         raise ColabError(f"public-api returned invalid JSON for {account}: {_tail(res.stdout or res.stderr, 2)}") from e
 
 
+def _lookup_public_runtime_name(account: str, session: str | None, endpoint: str | None) -> str | None:
+    from rcx import util
+
+    p = paths.profile_dir(account) / "public_runtimes.json"
+    if not p.exists():
+        return None
+    data = util.read_session_json(p)
+    for key in (session, endpoint):
+        if key and isinstance(data.get(key), dict) and data[key].get("runtime_name"):
+            return str(data[key]["runtime_name"])
+    for rec in data.values():
+        if not isinstance(rec, dict) or not rec.get("runtime_name"):
+            continue
+        if (session and rec.get("session") == session) or (endpoint and rec.get("endpoint") == endpoint):
+            return str(rec["runtime_name"])
+    return None
+
+
 def _forget_public_runtime(account: str, *keys: str) -> None:
+    from rcx import util
+
     p = paths.profile_dir(account) / "public_runtimes.json"
     if not p.exists():
         return
-    try:
-        data = json.loads(p.read_text())
-    except (OSError, json.JSONDecodeError):
-        return
-    if not isinstance(data, dict):
-        return
     key_set = {k for k in keys if k}
-    changed = False
-    for k in list(data.keys()):
-        rec = data.get(k)
-        if k in key_set or (isinstance(rec, dict) and (rec.get("endpoint") in key_set or rec.get("session") in key_set)):
-            data.pop(k, None)
-            changed = True
-    if changed:
+    if not key_set:
+        return
+    with util.file_lock(p.with_name(f"{p.name}.lock")):
         try:
-            p.write_text(json.dumps(data, indent=2))
-        except OSError:
-            pass
+            data = json.loads(p.read_text())
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(data, dict):
+            return
+        changed = False
+        for k in list(data.keys()):
+            rec = data.get(k)
+            if k in key_set or (
+                isinstance(rec, dict)
+                and (rec.get("endpoint") in key_set or rec.get("session") in key_set or rec.get("runtime_name") in key_set)
+            ):
+                data.pop(k, None)
+                changed = True
+        if changed:
+            try:
+                util.write_json(p, data, mode=0o600)
+            except OSError:
+                pass
 
 
 def public_create_runtime(

@@ -137,6 +137,40 @@ def read_json(path: Path, default: Any = None) -> Any:
         return default
 
 
+def read_session_json(path: Path) -> dict[str, Any]:
+    """Read a Colab CLI sessions JSON file safely while coordinating with `StateStore`'s lock.
+
+    `google-colab-cli`'s `StateStore._write_data()` truncates and rewrites `sessions.json`
+    in place while holding `<path>.lock`. Acquiring a shared `LOCK_SH` on `<path>.lock` (with
+    brief retries for unlocked external writers) guarantees readers never observe a half-written
+    or empty session file.
+    """
+    if not path.exists():
+        return {}
+    lock_path = Path(f"{path}.lock")
+    for attempt in range(4):
+        try:
+            if lock_path.parent.exists():
+                with open(lock_path, "a") as lf:
+                    fcntl.flock(lf, fcntl.LOCK_SH)
+                    try:
+                        raw = path.read_text()
+                    finally:
+                        fcntl.flock(lf, fcntl.LOCK_UN)
+            else:
+                raw = path.read_text()
+            if not raw or raw.isspace():
+                return {}
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, json.JSONDecodeError):
+            if attempt < 3:
+                time.sleep(0.02 * (2 ** attempt))
+    return {}
+
+
 def log(message: str, *, level: str = "info", component: str = "rcx") -> None:
     paths.LOGS.mkdir(parents=True, exist_ok=True)
     log_file = paths.LOGS / "rcx.log"
