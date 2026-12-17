@@ -245,19 +245,34 @@ def _contents_req(account: str, session_name: str, method: str, remote_path: str
     return None
 
 
+_EXEC_TIMEOUT_RE = re.compile(r"timeout|timed out", re.I)
+_EXEC_RETRY_RE = re.compile(r"timeout|timed out|connection|502|503|504|429", re.I)
+_EXEC_KILL_GRACE_S = 30.0
+
+
 def exec_code(account: str, session: str, code: str, *, timeout: float = 180,
-              retries: int = 3, restart_on_timeout: bool = False) -> str:
-    """Run short Python code on the runtime via `colab exec`, retrying hung cold-kernel startups."""
+              retries: int = 3, restart_on_timeout: bool = False, retry_on_timeout: bool = True) -> str:
+    """Run Python code on the runtime via `colab exec`, retrying hung cold-kernel startups.
+
+    `colab exec --timeout N` is an idle limit (fail after N seconds without any kernel output), so the
+    caller's full `timeout` is passed through unchanged: code that prints nothing until it finishes gets
+    the whole budget. A timed-out `colab exec` does not stop the kernel cell, which keeps running on the
+    runtime; callers running code that must not run twice pass `retry_on_timeout=False` so a timeout is
+    raised at once instead of re-submitting the code next to the still-running first execution.
+    """
     last_err = ""
+    idle_s = max(15, int(timeout))
     for attempt in range(max(1, retries)):
         _require_signed_in(account)
-        cmd = base_cmd(account) + ["exec", "-s", session, "--timeout", str(max(15, min(int(timeout), 90)))]
+        cmd = base_cmd(account) + ["exec", "-s", session, "--timeout", str(idle_s)]
         try:
+            # A little grace beyond the CLI's own idle limit lets it fail cleanly (and clear its session
+            # state) before the subprocess is killed.
             res = subprocess.run(cmd, input=code, text=True, capture_output=True,
-                                 env=colab_env(account), timeout=timeout)
+                                 env=colab_env(account), timeout=idle_s + _EXEC_KILL_GRACE_S)
         except subprocess.TimeoutExpired:
-            last_err = f"`colab exec` did not answer within {timeout:g} s"
-            if attempt < retries - 1:
+            last_err = f"`colab exec` did not answer within {idle_s + _EXEC_KILL_GRACE_S:g} s"
+            if retry_on_timeout and attempt < retries - 1:
                 if restart_on_timeout:
                     try:
                         run(account, ["restart-kernel", "-s", session], timeout=60)
@@ -269,7 +284,8 @@ def exec_code(account: str, session: str, code: str, *, timeout: float = 180,
         if res.returncode == 0:
             return res.stdout or ""
         last_err = _tail(res.stderr or res.stdout)
-        if attempt < retries - 1 and re.search(r"timeout|timed out|connection|502|503|504|429", last_err, re.I):
+        if attempt < retries - 1 and _EXEC_RETRY_RE.search(last_err) \
+                and (retry_on_timeout or not _EXEC_TIMEOUT_RE.search(last_err)):
             time.sleep(min(2 ** attempt, 5))
             continue
         raise ColabError(last_err, res)
@@ -543,6 +559,10 @@ def release_verified(account: str, name: str, endpoint: str | None, attempts: in
     uses the server endpoint id, and later attempts stop by endpoint. For runtimes created via
     the Colab Public API, also performs `DELETE /v1beta/{runtime_name}` and verifies absence via
     Public API when the endpoint is a `r-...` Public API runtime id.
+
+    CLI, provider and Keychain errors never escape (callers release from `finally` blocks): they are
+    retried within `attempts` and, if the runtime cannot be confirmed gone, reported as
+    `verified=False` with a `detail` naming the last error.
     """
     wait_s = float(os.environ.get("RCX_RELEASE_WAIT_S", 8.0)) if wait_s is None else wait_s
     log = []
@@ -553,7 +573,7 @@ def release_verified(account: str, name: str, endpoint: str | None, attempts: in
                 if a.name == name:
                     endpoint = a.endpoint
                     break
-        except ColabError:
+        except (ColabError, OSError):
             pass
     rname = runtime_name or _lookup_public_runtime_name(account, name, endpoint)
     qproj = public_api_quota_project(account)
@@ -562,22 +582,34 @@ def release_verified(account: str, name: str, endpoint: str | None, attempts: in
         rname = endpoint if endpoint.startswith("runtimes/") else f"runtimes/{endpoint}"
 
     def _still_alive() -> bool | None:
-        if is_pub_id and qproj and rname:
-            return _public_runtime_alive(account, qproj, rname)
-        if endpoint is None:
+        try:
+            if is_pub_id and qproj and rname:
+                return _public_runtime_alive(account, qproj, rname)
+            if endpoint is None:
+                return None
+            return endpoint_alive(account, endpoint)
+        except (ColabError, OSError):
             return None
-        alive_tun = endpoint_alive(account, endpoint)
-        if alive_tun is True:
-            return True
-        return alive_tun
 
     target = name
+    stop_err: str | None = None
     for i in range(attempts):
         cfg_for_stop = session_file if (i == 0 and session_file is not None) else None
-        res = run(account, ["stop", "-s", target], timeout=300, config_path=cfg_for_stop)
-        log.append(f"stop -s {target}: exit {res.returncode}")
+        try:
+            res = run(account, ["stop", "-s", target], timeout=300, config_path=cfg_for_stop)
+            log.append(f"stop -s {target}: exit {res.returncode}")
+            stop_err = None
+        except (ColabError, OSError) as e:
+            # Keychain locked, CLI timeout or a CLI that cannot start: never escape the caller's cleanup path.
+            stop_err = f"`colab stop -s {target}` failed: {str(e)[:200] or type(e).__name__}"
+            log.append(stop_err)
         if endpoint is None and not rname:
-            return {"verified": None, "log": log, "detail": "endpoint unknown; release not verifiable"}
+            if not stop_err:
+                return {"verified": None, "log": log, "detail": "endpoint unknown; release not verifiable"}
+            if i + 1 >= attempts:
+                return {"verified": False, "log": log, "detail": f"{stop_err}; endpoint unknown"}
+            time.sleep(wait_s * (i + 1))
+            continue
         # If this runtime is tracked via Public API and either has a `r-...` id or Tunnel still lists it,
         # invoke DELETE /v1beta/{runtime_name}?allowMissing=true as belt-and-suspenders.
         alive = None if is_pub_id else _still_alive()
@@ -601,8 +633,11 @@ def release_verified(account: str, name: str, endpoint: str | None, attempts: in
     alive = _still_alive()
     if alive is False:
         _forget_public_runtime(account, name, endpoint or "", rname or "")
-    return {"verified": alive is False, "log": log,
-            "detail": "runtime still listed by the provider" if alive else "provider could not be queried"}
+        return {"verified": True, "log": log}
+    detail = "runtime still listed by the provider" if alive else "provider could not be queried"
+    if stop_err:
+        detail = f"{detail}; last stop error: {stop_err}"
+    return {"verified": False, "log": log, "detail": detail}
 
 
 def _probe_cmd() -> list[str]:

@@ -1,8 +1,10 @@
 """Failure classification, exponential backoff with jitter, persistent circuit breakers,
 per-(account, accelerator) cooldowns, and TTL availability caching.
 
-Crucial Colab invariant: never assume every HTTP 503 represents unrestricted transient
-capacity scarcity, and never allow cross-account failover on Google Colab runtimes.
+Crucial Colab invariant: never assume every HTTP 503 (or HTTP 412) represents unrestricted
+transient capacity scarcity. Whether a classified failure may fail over to another enabled
+account is decided by the caller (`provider_allows_failover`, from `config.allow_account_failover()`);
+permanent local configuration errors never fail over.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ class ClassifiedFailure:
     kind: FailureKind
     retryable: bool
     allow_same_account_fallback: bool
-    allow_provider_failover: bool          # ALWAYS False for provider == "colab"
+    allow_provider_failover: bool          # cross-account failover allowed (caller policy; never for config errors)
     reconcile_required: bool               # True when timeout may have left a live server runtime
     http_status: int | None
     cooldown_seconds: float
@@ -249,25 +251,18 @@ def classify(
             raw_detail=raw,
         )
 
-    # 7. Concurrency limit (HTTP 412 with active runtimes or explicit concurrency error)
-    if _CONCURRENCY_RE.search(raw):
-        return ClassifiedFailure(
-            kind=FailureKind.CONCURRENCY_LIMIT,
-            retryable=True,
-            allow_same_account_fallback=False,
-            allow_provider_failover=can_failover,
-            reconcile_required=False,
-            http_status=status,
-            cooldown_seconds=0.0,
-            summary=f"concurrency limit reached on {acct_label!r}",
-            action_hint="Failing over to another enabled account if available, waiting for a slot, or queueing.",
-            raw_detail=raw,
-        )
-
+    # 7. HTTP 412 precondition failed. Checked BEFORE the generic concurrency text: the Colab CLI's 412
+    #    message ("Allocation refused (precondition failed). This can mean too many active sessions, or a
+    #    temporary usage or capacity limit ...") always mentions active sessions, so only the account's
+    #    observed active assignments can tell a real concurrency limit from capacity/usage pressure.
     if status == 412 or "precondition failed" in raw.lower():
-        # Disambiguate HTTP 412: if account has active assignments at/above limit -> CONCURRENCY_LIMIT;
-        # if explicit "not available" -> TRANSIENT_CAPACITY; otherwise AMBIGUOUS_PROVIDER.
-        if active_assignments is not None and max_concurrent is not None and active_assignments >= max_concurrent:
+        at_limit = (active_assignments is not None and max_concurrent is not None
+                    and active_assignments >= max_concurrent)
+        below_limit = active_assignments is not None and (
+            active_assignments <= 0 or (max_concurrent is not None and active_assignments < max_concurrent))
+        if at_limit or (not below_limit and _CONCURRENCY_RE.search(raw)):
+            counts = (f"{active_assignments}/{max_concurrent} active on {acct_label!r}" if at_limit
+                      else f"active runtimes on {acct_label!r} unknown")
             return ClassifiedFailure(
                 kind=FailureKind.CONCURRENCY_LIMIT,
                 retryable=True,
@@ -276,7 +271,7 @@ def classify(
                 reconcile_required=False,
                 http_status=412,
                 cooldown_seconds=0.0,
-                summary=f"HTTP 412 concurrency limit ({active_assignments}/{max_concurrent} active on {acct_label!r})",
+                summary=f"HTTP 412 concurrency limit ({counts})",
                 action_hint="Failing over to another enabled account if available, or waiting for a session to end.",
                 raw_detail=raw,
             )
@@ -293,6 +288,25 @@ def classify(
                 action_hint="Failing over to another enabled account or same-account fallback (`--gpu auto`).",
                 raw_detail=raw,
             )
+        if has_prior_success is True:
+            # An account that has allocated before is past Terms-of-Service / entitlement setup, so a 412
+            # below its concurrency limit is temporary capacity/usage pressure, not an ambiguous refusal
+            # (and must not use up the bounded ambiguous-retry budget).
+            active_note = f", {active_assignments} active" if active_assignments is not None else ""
+            return ClassifiedFailure(
+                kind=FailureKind.TRANSIENT_CAPACITY,
+                retryable=True,
+                allow_same_account_fallback=True,
+                allow_provider_failover=can_failover,
+                reconcile_required=False,
+                http_status=412,
+                cooldown_seconds=transient_cb_cool,
+                summary=(f"{acc_label} temporarily refused on {acct_label!r} (HTTP 412 precondition failed "
+                         f"below the concurrency limit{active_note})"),
+                action_hint=("Waiting with bounded backoff, trying same-account fallback accelerators "
+                             "(`--gpu auto` / `--fallback-gpu`) or another enabled account."),
+                raw_detail=raw,
+            )
         return ClassifiedFailure(
             kind=FailureKind.AMBIGUOUS_PROVIDER,
             retryable=True,
@@ -301,8 +315,25 @@ def classify(
             reconcile_required=False,
             http_status=412,
             cooldown_seconds=cb_cool / 2,
-            summary=f"ambiguous HTTP 412 precondition failed for {acc_label} on {acct_label!r}",
-            action_hint="Check active sessions (`rcx status`, `colab sessions`) and account usage limits.",
+            summary=(f"ambiguous HTTP 412 precondition failed for {acc_label} on {acct_label!r}"
+                     + (" (no prior confirmed allocation)" if has_prior_success is False else "")),
+            action_hint=("Check active sessions (`rcx status`, `colab sessions`) and account usage limits; an "
+                         "account that never allocated may first need https://colab.research.google.com/ opened once."),
+            raw_detail=raw,
+        )
+
+    # 7b. Explicit concurrency limit text (no HTTP 412)
+    if _CONCURRENCY_RE.search(raw):
+        return ClassifiedFailure(
+            kind=FailureKind.CONCURRENCY_LIMIT,
+            retryable=True,
+            allow_same_account_fallback=False,
+            allow_provider_failover=can_failover,
+            reconcile_required=False,
+            http_status=status,
+            cooldown_seconds=0.0,
+            summary=f"concurrency limit reached on {acct_label!r}",
+            action_hint="Failing over to another enabled account if available, waiting for a slot, or queueing.",
             raw_detail=raw,
         )
 
