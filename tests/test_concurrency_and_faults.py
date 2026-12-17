@@ -286,19 +286,34 @@ def test_concurrent_dataset_registry_mutations_and_drive_ids_locking(multi_env, 
         assert ids[f"acct_{i}"]["root"] == f"fid_{i}"
 
 
-def test_secondary_cannot_receive_drive_token_and_primary_runner_scrubs_token(repo, multi_env, monkeypatch, tmp_path):
+def test_shared_primary_storage_token_policy_and_runner_scrubs_token(repo, multi_env, monkeypatch, tmp_path):
     import importlib.util
     from fake_drive_http import FakeDrive
-    from rcx import approval, gdrive, jobs, ledger
+    from rcx import approval, colabcli, config, gdrive, jobs, ledger
 
-    # 1. Defense in depth: _push_token refuses non-primary account directly
     approval.authorize_repo(str(repo), "research")
     monkeypatch.setattr(jobs, "spawn_engine", lambda jid: 0)
     jid_sec = jobs.submit([jobs.JobSpec(runs=[{"id": "r0", "command": "true"}], repo=str(repo),
                                         accelerator="T4", max_hours=1, account="compute_02")])[0]
     eng_sec = jobs.Engine(jid_sec)
-    with pytest.raises(PermissionError, match="non-primary"):
+    # 1a. Shared primary storage (default): a compute_02 runtime gets the PRIMARY's short-lived token (storage
+    #     is the primary Drive whichever account computes); never a token minted for compute_02 itself.
+    minted, pushed = [], []
+    monkeypatch.setattr(gdrive, "access_token",
+                        lambda acct, min_valid_s=0: minted.append(acct) or {"access_token": "ya29.x" * 4,
+                                                                            "expiry": time.time() + 3600})
+    monkeypatch.setattr(colabcli, "upload_file", lambda acct, sess, src, dst, **kw: pushed.append((acct, dst)))
+    eng_sec._push_token()
+    assert minted == ["primary"]
+    assert pushed and pushed[0][0] == "compute_02" and pushed[0][1].endswith("/drive_token.json")
+    assert not (eng_sec.dir / ".drive_token.json").exists()   # the laptop copy never lingers
+    # 1b. Legacy isolation ([autonomy] drive_api_all_accounts = false): refused before any token is minted.
+    multi_env.write_text(multi_env.read_text() + "\n[autonomy]\ndrive_api_all_accounts = false\n")
+    config.reload()
+    minted.clear()
+    with pytest.raises(PermissionError, match="drive_api_all_accounts"):
         eng_sec._push_token()
+    assert minted == []
     ledger.update_job(jid_sec, state="stopped")
 
     # 2. Runner scrubs drive_token.json value on exit while preserving schema & 0600 permissions

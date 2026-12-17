@@ -57,6 +57,15 @@ def drive(monkeypatch, tmp_path):
     storage.init("primary")
 
 
+@pytest.fixture
+def legacy_isolation(monkeypatch):
+    """[autonomy] drive_api_all_accounts = false: the least-privilege model from before shared primary storage
+    (secondary runtimes mount their own Drive and read per-version read-only shares; no primary token)."""
+    from rcx import config
+
+    monkeypatch.setitem(config.load()["autonomy"], "drive_api_all_accounts", False)
+
+
 def _dataset(tmp_path, drive, name="tiny", content=b"A" * 4096, sync=True, classification="research"):
     """Register a dataset and let 'Drive for desktop' upload it (mirror + runtime copy)."""
     from rcx import storage
@@ -132,7 +141,7 @@ def test_foreign_folder_with_the_shared_name_is_never_reused_or_touched(drive, t
     assert not drive.files[mine]["trashed"]
 
 
-def test_secondary_job_end_to_end_shares_stages_verifies_and_archives_to_primary(drive, repo, inline, tmp_path):
+def test_secondary_job_end_to_end_shares_stages_verifies_and_archives_to_primary(drive, legacy_isolation, repo, inline, tmp_path):
     from rcx import approval, jobs, ledger, paths, storage
 
     reg = _dataset(tmp_path, drive)
@@ -162,7 +171,7 @@ def test_secondary_job_end_to_end_shares_stages_verifies_and_archives_to_primary
                 assert TOKEN_MARK.encode() not in f.read_bytes(), f
 
 
-def test_approval_dialog_lists_the_share(drive, repo, inline, tmp_path, no_keychain_no_dialog):
+def test_approval_dialog_lists_the_share(drive, legacy_isolation, repo, inline, tmp_path, no_keychain_no_dialog):
     from rcx import approval, jobs
 
     _dataset(tmp_path, drive)
@@ -185,7 +194,7 @@ def test_dataset_not_yet_on_google_drive_is_refused_before_any_runtime(drive, re
     assert not colabcli.sessions("primary")
 
 
-def test_corrupted_cloud_copy_is_refused_before_any_runtime(drive, repo, inline, tmp_path):
+def test_corrupted_cloud_copy_is_refused_before_any_runtime(drive, legacy_isolation, repo, inline, tmp_path):
     from rcx import approval, jobs, ledger, storage
 
     _dataset(tmp_path, drive)
@@ -297,6 +306,7 @@ class _AboutSession:
 
 
 def test_without_drive_api_access_the_secondary_falls_back_to_a_manual_share_or_refuses(repo, inline, tmp_path,
+                                                                                      legacy_isolation,
                                                                                       monkeypatch):
     from rcx import approval, jobs, storage
 
@@ -378,7 +388,7 @@ def test_existing_write_access_is_never_reported_as_read_only_and_extra_files_fa
     assert not st["ok"] and st["extra"] == ["planted.bin"]
 
 
-def test_share_approved_through_the_api_is_refused_if_api_access_is_gone_at_run_time(drive, repo, inline,
+def test_share_approved_through_the_api_is_refused_if_api_access_is_gone_at_run_time(drive, legacy_isolation, repo, inline,
                                                                                       tmp_path, monkeypatch):
     from rcx import approval, gdrive, jobs, ledger
 

@@ -174,10 +174,15 @@ reservation_ttl_seconds = 1800     # stale un-provisioned reservation expiry for
 # checkpoint_sync_minutes (sha256-verified) into the primary storage ("laptop relay").
 unattended_drive = "relay"     # "relay" (above) or "wait" (require Drive and wait for the consent click)
 drive_consent_wait_minutes = 0 # optional wait for a consent click before falling back to the relay
-# Primary-account runtimes without a mount upload straight to the primary's Drive through the Drive API
-# (needs `rcx drive login <primary>`): Google-internal bandwidth, the laptop only refreshes a 1-hour access
-# token (refresh token and client secret never leave Keychain). Secondary runtimes never get primary tokens.
+# Runtimes without a mount upload straight to the primary's Drive through the Drive API (needs
+# `rcx drive login <primary>`): Google-internal bandwidth, the laptop only refreshes a 1-hour access token
+# (refresh token and client secret never leave Keychain).
 drive_api_upload = true
+# One storage, many compute accounts: runtimes of EVERY enabled account (not only the primary's) get the
+# primary's short-lived Drive token, so checkpoints, outputs, datasets, resume and the HF cache all live in
+# the primary Drive whichever account's GPU ran the job. Non-primary runtimes never mount their own Drive.
+# false = legacy isolation: non-primary runtimes get no primary token and fall back to the laptop relay.
+drive_api_all_accounts = true
 # Mode "ask" only: when no grant covers an agent's request, false = deny at once (exit 77) and notify you;
 # true = show the approval dialog and let the agent wait for it.
 agent_dialogs = false
@@ -467,6 +472,19 @@ def effective_budget(account_name: str) -> dict[str, Any]:
 
 def scheduling() -> dict[str, Any]:
     return dict(load().get("scheduling") or {})
+
+
+def storage_account() -> str:
+    """The one account whose Google Drive holds every durable byte (datasets, checkpoints, outputs, HF cache),
+    whichever account's runtime does the compute: the primary."""
+    return primary_account()
+
+
+def shared_primary_storage() -> bool:
+    """True when runtimes of non-primary accounts may write straight to the primary Drive (Drive API with the
+    primary's short-lived access token) instead of falling back to the slow laptop relay."""
+    a = load().get("autonomy") or {}
+    return bool(a.get("drive_api_upload", True)) and bool(a.get("drive_api_all_accounts", True))
 
 
 def allow_account_failover() -> bool:

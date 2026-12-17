@@ -241,6 +241,8 @@ def test_secondary_dataset_job_refused_before_approval_when_datasets_are_not_sha
     (src / "x.bin").write_bytes(b"x")
     storage.dataset_add(str(src), "tiny")
     approval.authorize_repo(str(repo), "research")
+    from rcx import config
+    monkeypatch.setitem(config.load()["autonomy"], "drive_api_all_accounts", False)   # legacy isolation only
     monkeypatch.setattr(storage, "datasets_shared", lambda: (False, "ResearchCompute/datasets is not shared"))
     before = len(no_keychain_no_dialog["human_calls"])
     with pytest.raises(SystemExit, match="not shared.*Nothing was provisioned"):
@@ -490,7 +492,8 @@ def test_folder_tree_authorisation_covers_new_repos_but_not_employer_paths(tmp_p
 def test_auto_mode_runs_everything_without_any_human_step(repo, inline, monkeypatch, tmp_path, no_keychain_no_dialog):
     """Default approval mode "auto": nobody is asked anything. An unauthorised repo is authorised on first use, a
     secondary-account job with a dataset runs without the Drive API or a share, Google's Drive consent is never
-    requested in a browser, and checkpoints still reach the primary storage, sha256-verified."""
+    requested in a browser, and checkpoints still reach the primary storage (laptop relay: no Drive API access is
+    configured in this test), sha256-verified."""
     from rcx import approval, config, jobs, ledger, storage
 
     monkeypatch.setitem(config.load()["approval"], "mode", "auto")
@@ -510,11 +513,13 @@ def test_auto_mode_runs_everything_without_any_human_step(repo, inline, monkeypa
     jid = jobs.submit([_spec(repo, cmd, datasets=["autods"], account="secondary")])[0]
     j = ledger.get_job(jid)
     assert j["state"] == "succeeded", j["result"]
-    assert j["approval"]["method"] == "auto" and j["spec"]["dataset_share"] == {"autods": "relay"}
+    assert j["approval"]["method"] == "auto" and j["spec"]["dataset_share"] == {"autods": "primary-drive"}
     assert approval.repo_status(str(repo))["classification"] == "research"
     assert no_keychain_no_dialog["human_calls"] == []
-    browsers = consent.with_suffix(".asked").read_text().split()
-    assert browsers and "default-browser" not in browsers          # never opened a consent page
+    asked = consent.with_suffix(".asked")
+    # a secondary runtime never mounts (its own Drive is not the storage), so no consent is ever involved
+    assert not asked.exists() or "default-browser" not in asked.read_text().split()
+    assert not any(c["argv"][:1] == ["drivemount"] and j["session"] in c["argv"] for c in _calls())
     archive = storage.local_root("primary") / "runs" / "myrepo" / "default" / jid
     assert (archive / "r0" / "checkpoints" / "c.bin").read_bytes() == b"y" * 1000
     assert j["result"]["persistence"]["verified"] is True
@@ -615,7 +620,8 @@ def test_primary_runtime_uploads_straight_to_drive_without_the_laptop(repo, inli
     """No Drive mount (consent never given): a PRIMARY runtime uploads checkpoints and outputs straight to the
     primary's Google Drive through the Drive API with a short-lived access token from the laptop. Nothing goes
     through the laptop relay, Google's sha256 matches, and the runtime never sees a refresh token. A SECONDARY
-    runtime never gets primary credentials: it uses the relay."""
+    runtime does exactly the same into the SAME primary Drive (one storage, many compute accounts); only with
+    [autonomy] drive_api_all_accounts = false does it fall back to the relay."""
     import requests
 
     from rcx import approval, config, gdrive, jobs, ledger
@@ -632,8 +638,9 @@ def test_primary_runtime_uploads_straight_to_drive_without_the_laptop(repo, inli
         monkeypatch.setattr(gdrive, "API", f"{drive.url}/drive/v3")
         monkeypatch.setattr(gdrive, "ready", lambda a: True)
         monkeypatch.setattr(gdrive, "session", lambda a: sess)
-        monkeypatch.setattr(gdrive, "access_token", lambda a, min_valid_s=0: {"access_token": "runtime-tok",
-                                                                              "expiry": time.time() + 3600})
+        minted = []
+        monkeypatch.setattr(gdrive, "access_token", lambda a, min_valid_s=0: minted.append(a) or {
+            "access_token": "runtime-tok", "expiry": time.time() + 3600})
         cmd = ("python -c \"import os;p=os.environ['RCX_CKPT_DIR'];os.makedirs(p,exist_ok=True);"
                "open(p+'/c.bin','wb').write(os.urandom(150000));"
                "open(os.environ['RCX_OUTPUT_DIR']+'/m.txt','w').write('ok')\"")
@@ -655,12 +662,39 @@ def test_primary_runtime_uploads_straight_to_drive_without_the_laptop(repo, inli
         token = json.loads((vm / "drive_token.json").read_text())
         assert set(token) == {"access_token", "expiry"}      # no refresh token, no client secret
 
-        # the secondary never receives primary credentials
-        jid2 = jobs.submit([_spec(repo, cmd, account="secondary")])[0]
+        # a SECONDARY runtime writes straight into the SAME primary Drive with the primary's short-lived token
+        # (its dataset comes from the laptop when the primary's cloud copy is not verifiable, sha256-checked)
+        from rcx import storage
+        storage.init("primary")
+        dsrc = tmp_path / "sec-ds"
+        dsrc.mkdir()
+        (dsrc / "d.bin").write_bytes(b"d" * 777)
+        storage.dataset_add(str(dsrc), "secds")
+        minted.clear()
+        cmd2 = cmd[:-1] + ";open(os.environ['RCX_OUTPUT_DIR']+'/n.txt','w').write(str(len(open(os.environ['RCX_DATA_DIR']+'/secds/d.bin','rb').read())))\""
+        jid2 = jobs.submit([_spec(repo, cmd2, account="secondary", datasets=["secds"])])[0]
         j2 = ledger.get_job(jid2)
-        assert j2["state"] == "succeeded" and not j2["result"].get("drive_api"), j2["result"]
-        assert not (Path(os.environ["RCX_VM_CONTENT"]) / "rcx" / jid2 / "drive_token.json").exists()
-        assert j2["result"]["persistence"]["verified"] is True        # through the relay
-        assert (Path(os.environ["RCX_VM_CONTENT"]) / "rcx" / jid2 / "relay" / "ack").read_text().strip() != ""
+        r2 = j2["result"]
+        assert j2["state"] == "succeeded" and r2.get("drive_api") is True, r2
+        assert r2["drive_api_account"] == "primary" and set(minted) == {"primary"}
+        assert "relay" not in r2 and r2.get("primary_copy") is None
+        assert not any(c["argv"][:1] == ["drivemount"] and j2["session"] in c["argv"] for c in _calls())
+        base2 = f"ResearchCompute/runs/myrepo/default/{jid2}"
+        assert drive.files()[f"{base2}/r0/outputs/m.txt"] == b"ok"
+        assert drive.files()[f"{base2}/r0/outputs/n.txt"] == b"777"
+        assert j2["spec"]["dataset_share"] == {"secds": "primary-drive"}
+        assert not storage.dataset_resolve("secds")["info"].get("shared_with")   # nothing shared with secondary
+        assert len(drive.files()[f"{base2}/r0/checkpoints/c.bin"]) == 150000
+        assert r2["persistence"]["verified"] is True
+        assert not any(k.startswith("ResearchCompute-secondary") for k in drive.files())
+
+        # legacy isolation: the secondary never receives primary credentials and uses the relay
+        monkeypatch.setitem(config.load()["autonomy"], "drive_api_all_accounts", False)
+        jid3 = jobs.submit([_spec(repo, cmd, account="secondary")])[0]
+        j3 = ledger.get_job(jid3)
+        assert j3["state"] == "succeeded" and not j3["result"].get("drive_api"), j3["result"]
+        assert not (Path(os.environ["RCX_VM_CONTENT"]) / "rcx" / jid3 / "drive_token.json").exists()
+        assert j3["result"]["persistence"]["verified"] is True        # through the relay
+        assert (Path(os.environ["RCX_VM_CONTENT"]) / "rcx" / jid3 / "relay" / "ack").read_text().strip() != ""
     finally:
         drive.close()
