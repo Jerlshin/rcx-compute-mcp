@@ -7,6 +7,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-17
+
 ### Changed
 - **One storage, many compute accounts (ADR-007).** Runtimes of every enabled account write checkpoints and
   outputs straight into the primary Drive through the Drive API, using the primary's short-lived token.
@@ -22,6 +24,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Migration carries the value over, and `rcx config validate` / `rcx doctor` warn when the two keys disagree.
 
 ### Fixed
+- **Late allocations no longer leak billed runtimes.** A Public API `CreateRuntime` operation that finishes
+  after rcx stopped waiting (deadline, network error, helper killed) used to create a GPU runtime no job
+  tracked; the reaper only reported it.
+  - Each operation is now recorded before the call.
+  - The reaper (`rcx reaper`) polls the operations whose outcome rcx never received, and deletes their runtime
+    unless a ledger runtime or an active job owns it.
+- **`rcx doctor` and docs** no longer ask for Drive API setup on non-primary accounts under shared primary
+  storage. INSTALL/RUNBOOK describe the Drive API as the default durability path for every account. The
+  colab-operator skill points agents to `rcx run` for pooled compute.
 - **Checkpoints lost after a failed final Drive sync.** The VM fallback package now includes every file not
   confirmed on Drive, checkpoints included.
 - **Inconclusive Drive verification.** A Drive API job whose verification was inconclusive ended with no local

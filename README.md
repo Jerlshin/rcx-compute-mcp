@@ -61,7 +61,7 @@ Whether driven directly by researchers and ML engineers in a terminal, automated
 #### Option A — Verified Release Tarball *(Recommended)*
 
 ```bash
-VERSION=v1.1.1
+VERSION=v1.2.0
 curl -fsSLO "https://github.com/Jerlshin/rcx-compute-mcp/releases/download/${VERSION}/rcx-${VERSION}.tar.gz"
 curl -fsSLO "https://github.com/Jerlshin/rcx-compute-mcp/releases/download/${VERSION}/SHA256SUMS.txt"
 shasum -a 256 -c SHA256SUMS.txt
@@ -338,7 +338,7 @@ gitleaks detect --no-git --source . --redact
 - **Sub-unit CU reporting:** Colab reports account CU balances as integers; sub-unit costs are calculated from observed provider burn rate × wall time.
 - **Declared monthly quotas:** Google does not expose monthly CU grants or renewal dates via API; configure them manually if desired.
 - **Drive API token refresh:** Direct Drive uploads (from any account's runtime) refresh a 1-hour access token from the laptop; while the laptop sleeps the runtime keeps files locally and catches up after reconnecting. The laptop relay (~2.4 MB/s) is only used without primary Drive API access.
-- **Personal-mode Drive OAuth expiry:** Google deletes unused Personal-mode OAuth clients after 6 months of inactivity; re-create via [docs/RUNBOOK.md §5](docs/RUNBOOK.md#5-secondary-account-dataset-access-automatic-least-privilege).
+- **Personal-mode Drive OAuth expiry:** Google deletes unused Personal-mode OAuth clients after 6 months of inactivity; re-create via [docs/RUNBOOK.md §5](docs/RUNBOOK.md#5-drive-api-setup-and-legacy-secondary-dataset-access).
 
 ---
 

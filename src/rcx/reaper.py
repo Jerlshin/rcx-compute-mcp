@@ -96,6 +96,95 @@ def _last_activity(local: dict, created: float | None) -> float:
     return ts
 
 
+PENDING_OP_GRACE_S = 5 * 60          # the engine's own reconcile + ledger write happen well within this
+PENDING_OP_MAX_AGE_S = 6 * 3600      # Colab gives up on a CreateRuntime LRO long before this
+
+
+def reconcile_pending_public_ops(active_jobs: list[dict] | None = None, *, dry_run: bool = False) -> list[str]:
+    """Resolve Public API CreateRuntime operations whose result the engine never received.
+
+    A runtime that such an operation created is identified by the operation itself (no guessing from
+    hardware or timing). It is deleted unless a ledger runtime or an active job owns its endpoint or
+    runtime name. If its endpoint can't be resolved while the requesting job is still active, it is left
+    for the next pass, because that job may have adopted it through session reconciliation.
+    """
+    pdir = colabcli.pending_public_ops_dir()
+    if not pdir.is_dir():
+        return []
+    actions: list[str] = []
+    if active_jobs is None:
+        active_jobs = ledger.list_jobs(states=jobs.ACTIVE, limit=500)
+    owned_eps: set[str] = {str(r["endpoint"]) for r in ledger.open_runtimes() if r["endpoint"]}
+    owned_names: set[str] = set()
+    active_sessions: set[str] = set()
+    for aj in active_jobs:
+        res = aj.get("result") or {}
+        for k in ("endpoint", "adopted_endpoint"):
+            if res.get(k):
+                owned_eps.add(str(res[k]))
+        if res.get("runtime_name"):
+            owned_names.add(str(res["runtime_name"]))
+        if aj.get("session"):
+            active_sessions.add(str(aj["session"]))
+    now = time.time()
+    for f in sorted(pdir.glob("*.json")):
+        rec = util.read_json(f, {}) or {}
+        acct, proj, op = rec.get("account"), rec.get("project"), rec.get("operation")
+        age = now - float(rec.get("created") or f.stat().st_mtime)
+        if age < PENDING_OP_GRACE_S:
+            continue
+        if not acct or not proj or not op:
+            if age > PENDING_OP_MAX_AGE_S or not acct or not proj:
+                actions.append(f"dropped pending allocation record {f.name} (operation never started)")
+                if not dry_run:
+                    f.unlink(missing_ok=True)
+            continue
+        try:
+            st = colabcli.public_operation(acct, quota_project=proj, name=op)
+        except colabcli.ColabError as e:
+            actions.append(f"{acct}: cannot check late allocation {op} ({str(e)[:120]}); retrying next pass")
+            continue
+        if not st.get("ok"):
+            if age > PENDING_OP_MAX_AGE_S:
+                actions.append(f"{acct}: gave up on late allocation {op} ({st.get('reason')})")
+                if not dry_run:
+                    f.unlink(missing_ok=True)
+            continue
+        if not st.get("done"):
+            if age > PENDING_OP_MAX_AGE_S:
+                actions.append(f"{acct}: late allocation {op} still pending after {age / 3600:.0f} h; no longer tracked")
+                if not dry_run:
+                    f.unlink(missing_ok=True)
+            continue
+        rname, ep = st.get("runtime_name"), st.get("endpoint")
+        if st.get("gone") or st.get("failed") or not rname:
+            if not dry_run:
+                f.unlink(missing_ok=True)
+            continue
+        if (ep and ep in owned_eps) or rname in owned_names:
+            if not dry_run:
+                f.unlink(missing_ok=True)     # a job adopted it
+            continue
+        if not ep and rec.get("session") in active_sessions:
+            continue                          # can't prove it unowned while its job is still running
+        actions.append(f"{acct}: delete late-allocated {rec.get('accelerator') or ''} runtime {rname} "
+                       f"(its allocation timed out; no job owns it)")
+        if dry_run:
+            continue
+        try:
+            d = colabcli.public_delete_runtime(acct, quota_project=proj, runtime_name=rname)
+        except colabcli.ColabError as e:
+            actions.append(f"{acct}: delete of {rname} failed ({str(e)[:120]}); retrying next pass")
+            continue
+        if d.get("ok"):
+            f.unlink(missing_ok=True)
+            ledger.event("reaper", f"deleted late-allocated runtime {rname}", account=acct,
+                         data={"operation": op, "endpoint": ep, "session": rec.get("session")})
+        else:
+            actions.append(f"{acct}: delete of {rname} not confirmed ({d.get('reason') or d.get('message')})")
+    return actions
+
+
 def reap(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
     paths.ensure_dirs()
     with util.try_file_lock(paths.STATE / "reaper.lock") as got_lock:
@@ -150,6 +239,9 @@ def _reap_locked(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
         for ep_key in ("endpoint", "adopted_endpoint"):
             if ares.get(ep_key):
                 active_by_endpoint[str(ares[ep_key])] = aj
+
+    # 1b. CreateRuntime operations that finished after their engine stopped waiting: delete what nobody owns.
+    actions += reconcile_pending_public_ops(active_jobs, dry_run=dry_run)
 
     # 2. Check every configured account (including disabled ones that still have open ledger runtimes
     #    so disabling an account can never orphan an active VM).

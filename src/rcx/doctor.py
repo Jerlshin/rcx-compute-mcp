@@ -104,6 +104,10 @@ def check(*, live: bool = False) -> dict[str, Any]:
     for r in gdrive.status(live=live):
         if not r.get("enabled", True):
             continue
+        if r["account"] != prim and config.shared_primary_storage() and not (r["client"] and r["token"]):
+            items.append(_item(True, f"Drive API access {r['account']}",
+                               "not needed: its runtimes store in the primary Drive with the primary's token (ADR-007)"))
+            continue
         if not r["client"]:
             items.append(_item(None, f"Drive API access {r['account']}",
                                f"not set up -> rcx drive setup {r['account']} --client-json FILE (docs/RUNBOOK.md section 5)"))

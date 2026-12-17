@@ -124,7 +124,7 @@ been done, the runtime (of whichever account computes it, ADR-007) uploads check
 `My Drive/ResearchCompute/runs/<repo>/<experiment>/<job>/`. It uses the Drive API inside Google's
 network (resumable 64 MiB chunks), and Google's sha256 of every upload is checked against the
 runtime's. The laptop carries none of the data. It creates the job folder and gives the runtime
-only a 1-hour access token, refreshed every 30 minutes; the refresh token and client secret stay
+only a 1-hour access token, refreshed about every 20 minutes until the run ends; the refresh token and client secret stay
 in the Keychain. That token can reach the whole primary Drive, which is the same access Colab's
 own Drive mount gives a runtime. Non-primary runtimes never mount their own Drive. Keep the token off
 non-primary runtimes with `[autonomy] drive_api_all_accounts = false`, or off every runtime with
@@ -148,9 +148,14 @@ If the runtime is lost, everything up to the last relay cycle is safe and `rcx r
 from it. The relay needs the laptop awake (the engine runs under `caffeinate`). Set
 `[autonomy] unattended_drive = "wait"` to make unattended jobs require Drive like attended ones.
 
-## 5. Secondary account dataset access (automatic, least privilege)
+## 5. Drive API setup and legacy secondary dataset access
 
-rcx shares datasets with the secondary itself, through the official Google Drive API. The
+> **Default since 1.2.0 (ADR-007):** only the **primary** needs the one-time setup below. Every account's runtime
+> then reads datasets and writes run files straight to the primary Drive with the primary's short-lived token;
+> nothing is shared with other accounts. The secondary's own setup and the dataset sharing described here apply
+> only in legacy isolation mode (`[autonomy] drive_api_all_accounts = false`).
+
+In legacy mode rcx shares datasets with the secondary itself, through the official Google Drive API. The
 secondary never gets the primary's credentials or its whole Drive. It gets **read-only access to
 exactly the dataset versions a job uses**, and only after you approve that job (the dialog names
 each share).
@@ -177,8 +182,8 @@ For each account (primary first), signed in as that account:
    rm ~/Downloads/client_secret_….json                                     # the Keychain has it now
    rcx drive login primary          # browser consent as the primary (scope: drive)
    ```
-   Then the same for `secondary` (scopes `drive.file` + `drive.metadata.readonly`).
-5. `rcx drive status` shows both accounts `verified`.
+   Legacy isolation mode only: then the same for `secondary` (scopes `drive.file` + `drive.metadata.readonly`).
+5. `rcx drive status` shows the primary (and, in legacy mode, the secondary) `verified`.
 
 rcx refuses to reuse one account's client for the other, and refuses to store a token for the
 wrong account or for a consent with unticked boxes. To rotate a client secret, use **Add secret**
@@ -197,7 +202,7 @@ Scopes, and why:
 
 ### What happens on a secondary job with `--data`
 
-Before any GPU is allocated, and after your approval:
+Legacy isolation mode only. Before any GPU is allocated, and after your approval:
 1. The primary's cloud copy is verified file by file: sha256 as Google reports it. A dataset that
    is still uploading is waited for (up to `[storage] dataset_sync_wait_minutes`, default 30); a
    mismatch refuses the job.

@@ -85,10 +85,13 @@ rcx public-api status
 If an account does not have `quota_project` configured (or `colaboratory.googleapis.com` returns
 `SERVICE_DISABLED` / `401` / `403`), `rcx` falls back transparently to legacy `colab new`.
 
-## 5. Google Drive API (automatic dataset sharing; optional)
+## 5. Google Drive API (recommended)
 
-Only needed for secondary-account jobs that read datasets from the primary Drive, and for API-based
-SHA-256 verification of cloud copies. For each account, signed in **as that account**:
+With it, the runtime of **every** account (ADR-007) uploads checkpoints and outputs straight into the primary
+Drive inside Google's network, and reads datasets, resume checkpoints and the HF cache from there. Without it,
+durability comes from the laptop relay (~2.4 MB/s, laptop must stay awake). Only the **primary** needs this
+setup; the secondary needs it only in legacy isolation mode (`[autonomy] drive_api_all_accounts = false`).
+Signed in **as the primary**:
 
 1. Open `https://console.cloud.google.com/auth/overview/personal?authuser=EMAIL` and choose
    **Create a new project**.
@@ -105,8 +108,8 @@ SHA-256 verification of cloud copies. For each account, signed in **as that acco
 "Personal mode" apps can only be authorised by the account that created them. They need no
 branding, verification or publishing, and their tokens do not expire after 7 days. rcx stores each
 account's client and token in the Keychain and refuses to reuse one account's client for the other.
-`rcx drive status` must show both accounts `verified`. Background:
-[RUNBOOK §5](RUNBOOK.md#5-secondary-account-dataset-access-automatic-least-privilege).
+`rcx drive status` must show the primary `verified` (and the secondary too in legacy mode). Background:
+[RUNBOOK §5](RUNBOOK.md#5-drive-api-setup-and-legacy-secondary-dataset-access).
 
 ## 6. Agent skills
 
