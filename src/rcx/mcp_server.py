@@ -54,6 +54,8 @@ def _spec_from_args(args: dict[str, Any]):
         authorized_accounts=list(args.get("authorized_accounts") or []),
         priority=int(args.get("priority", 50)),
         queue_if_busy=bool(args.get("queue", False)),
+        adopt_existing=bool(args.get("adopt_existing", False) or args.get("adopt_endpoint")),
+        adopt_endpoint=args.get("adopt_endpoint"),
     )
 
 
@@ -219,6 +221,7 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[dict[str, Any]], Any]]] = 
             "experiment": {"type": "string"}, "fallback_accelerators": {"type": "array", "items": {"type": "string"}},
             "schedule_mode": {"type": "string"}, "authorized_accounts": {"type": "array", "items": {"type": "string"}},
             "priority": {"type": "integer"}, "queue": {"type": "boolean"}, "dry_run": {"type": "boolean"},
+            "adopt_existing": {"type": "boolean"}, "adopt_endpoint": {"type": "string"},
         }},
         _tool_run,
     ),

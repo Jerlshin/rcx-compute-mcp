@@ -265,12 +265,20 @@ def fleet_summary(*, live: bool = False, account_names: list[str] | None = None,
     avail_slots = sum(x.available_slots for x in enabled)
     glob_cap = int(config.scheduling().get("global_max_concurrent", 0) or 0)
     per_accel: dict[str, list[str]] = {}
+    cooldown_accel: dict[str, list[str]] = {}
     for acc in config.accelerator_catalog():
-        per_accel[acc] = [
-            x.account for x in enabled
-            if x.auth_verified and x.health in ("healthy", "degraded") and acc in x.effective_accelerators
-            and x.accelerator_status.get(acc, {}).get("breaker", {}).get("state") != "open"
-        ]
+        per_accel[acc] = []
+        cooldown_accel[acc] = []
+        for x in enabled:
+            if not (x.auth_verified and x.health in ("healthy", "degraded") and acc in x.effective_accelerators):
+                continue
+            brk = x.accelerator_status.get(acc, {}).get("breaker", {})
+            if brk.get("state") == "open":
+                if brk.get("last_failure_kind") == failures.FailureKind.TRANSIENT_CAPACITY.value:
+                    per_accel[acc].append(x.account)
+                    cooldown_accel[acc].append(x.account)
+            else:
+                per_accel[acc].append(x.account)
     q_items = queue_mgr.list_queue()
     return {
         "generated_at": time.time(),
@@ -293,6 +301,7 @@ def fleet_summary(*, live: bool = False, account_names: list[str] | None = None,
             "total_available_slots": avail_slots,
             "global_max_concurrent": glob_cap or sum(int(x.constraints.get("max_concurrent") or 0) for x in enabled),
             "healthy_accounts_by_accelerator": per_accel,
+            "cooldown_accounts_by_accelerator": cooldown_accel,
         },
         "local": local_inventory(),
         "queue": {

@@ -387,3 +387,164 @@ def test_end_to_end_http_503_and_usage_limit_failover_selects_first_available_ac
     j_pin = ledger.get_job(jid_pin)
     assert j_pin["state"] == "unavailable" and j_pin["account"] == "lab_main"
     assert "account_failover" not in j_pin["result"]
+
+
+def test_http_503_reconciles_unnamed_orphan_and_uses_configurable_assign_retries(repo, isolated_4acct, monkeypatch):
+    """When `POST /tun/m/assign` returns a ~30s HTTP 503 after the backend actually committed the
+    runtime, `colab new` never writes `sessions.json` so the server shows `[?] ep-...`. RCX must
+    detect the newly appeared unnamed endpoint, adopt it without duplicating VMs, and pass tuned
+    `COLAB_CLI_ASSIGN_RETRIES` / `COLAB_CLI_RETRY_BACKOFF` / `COLAB_CLI_REQUEST_TIMEOUT`."""
+    from rcx import accounts, approval, jobs, ledger
+
+    monkeypatch.setattr(accounts, "require_verified", lambda a, live=True: None)
+    monkeypatch.setattr(jobs, "spawn_engine", lambda job_id: jobs.Engine(job_id).run() or 0)
+    approval.authorize_repo(str(repo), "research")
+    monkeypatch.setenv("FAKE_503_ORPHAN_AFTER_CREATE", "lab_main")
+
+    spec = jobs.JobSpec(runs=[{"id": "r0", "command": "python src/train.py"}], repo=str(repo),
+                        accelerator="A100", max_hours=1, account="lab_main")
+    jid = jobs.submit([spec])[0]
+    j = ledger.get_job(jid)
+    assert j["state"] == "succeeded", j["result"]
+    assert j["result"]["endpoint"].startswith("ep-orphan-")
+    assert not ledger.open_runtimes("lab_main")
+
+    calls = [json.loads(ln) for ln in (Path(os.environ["FAKE_COLAB_STATE"]) / "calls.log").read_text().splitlines()]
+    new_calls = [c for c in calls if c["argv"][:1] == ["new"] and j["session"] in c["argv"]]
+    assert len(new_calls) == 1
+    assert new_calls[0]["env"]["COLAB_CLI_ASSIGN_RETRIES"] == "2"
+    assert new_calls[0]["env"]["COLAB_CLI_RETRY_BACKOFF"] == "5"
+    assert new_calls[0]["env"]["COLAB_CLI_REQUEST_TIMEOUT"] == "120"
+
+    # When fallback accelerators exist, keep in-process CLI retries at 1 so fallbacks aren't starved.
+    monkeypatch.delenv("FAKE_503_ORPHAN_AFTER_CREATE")
+    spec_fb = jobs.JobSpec(runs=[{"id": "r0", "command": "python src/train.py"}], repo=str(repo),
+                           accelerator="A100", fallback_accelerators=["L4"], max_hours=1, account="lab_main")
+    jid_fb = jobs.submit([spec_fb])[0]
+    j_fb = ledger.get_job(jid_fb)
+    assert j_fb["state"] == "succeeded"
+    calls2 = [json.loads(ln) for ln in (Path(os.environ["FAKE_COLAB_STATE"]) / "calls.log").read_text().splitlines()]
+    fb_new = [c for c in calls2 if c["argv"][:1] == ["new"] and j_fb["session"] in c["argv"]]
+    assert fb_new and fb_new[0]["env"]["COLAB_CLI_ASSIGN_RETRIES"] == "1"
+
+
+def test_transient_capacity_breaker_does_not_deadlock_explicit_gpu_and_keychain_lock_retries(
+    repo, isolated_4acct, monkeypatch
+):
+    """Open transient-capacity (HTTP 503) breakers penalize affected accounts without refusing
+    explicit GPU submissions; hard accelerator-ineligible breakers still refuse. Transient macOS
+    Keychain locks classify as retryable network_failure rather than permanent auth_failure."""
+    from rcx import config, failures, inventory, router, scheduler
+
+    monkeypatch.setitem(config.load()["scheduling"], "allow_multi_account", True)
+    monkeypatch.setitem(config.load()["scheduling"], "allow_account_failover", True)
+
+    # Trip transient_capacity breaker on ALL accounts for A100.
+    for acct in ("lab_main", "compute_02", "compute_03", "compute_04"):
+        cf503 = failures.classify("HTTP 503 capacity unavailable", account=acct, accelerator="A100",
+                                  has_prior_success=True, provider_allows_failover=True)
+        assert cf503.reconcile_required is True
+        failures.record_breaker_failure(acct, "A100", cf503)
+        failures.record_breaker_failure(acct, "A100", cf503)
+        assert failures.breaker_status(acct, "A100")["state"] == "open"
+
+    w = router.Workload("python train.py", repo=str(repo), accelerator="A100", hours=1.0)
+    dec = scheduler.schedule(scheduler.ScheduleRequest(
+        workload=w, mode="earliest_available", authorized_accounts=["lab_main", "compute_02"], live_probe=True,
+    ))
+    # Must NOT refuse! Allows explicit A100 jobs to enter Engine.provision() wait loop.
+    assert dec.ok is True and dec.selected_account in ("lab_main", "compute_02")
+    assert any("circuit breaker open" in wn for wn in dec.warnings)
+
+    # Inventory still reports accounts in transient cooldown as eligible (plus lists them in cooldown map).
+    fleet = inventory.fleet_summary(live=False, account_names=["lab_main", "compute_02"])
+    assert "lab_main" in fleet["aggregate"]["healthy_accounts_by_accelerator"]["A100"]
+    assert "lab_main" in fleet["aggregate"]["cooldown_accounts_by_accelerator"]["A100"]
+
+    # If compute_02's breaker is closed while lab_main is open, scheduler picks compute_02 first!
+    failures.reset_breaker("compute_02", "A100")
+    dec2 = scheduler.schedule(scheduler.ScheduleRequest(
+        workload=w, mode="earliest_available", authorized_accounts=["lab_main", "compute_02"], live_probe=True,
+    ))
+    assert dec2.ok is True and dec2.selected_account == "compute_02"
+
+    # Hard accelerator_ineligible breaker MUST still hard-reject single-accelerator placement.
+    cf_inel = failures.classify("HTTP 400: Backend rejected accelerator 'A100'", account="compute_02",
+                                accelerator="A100", provider_allows_failover=True)
+    failures.record_breaker_failure("compute_02", "A100", cf_inel)
+    dec_hard = scheduler.schedule(scheduler.ScheduleRequest(
+        workload=w, explicit_account="compute_02", live_probe=True,
+    ))
+    assert dec_hard.ok is False
+
+    # Transient Keychain lock classifies as retryable network_failure (not permanent auth_failure).
+    cf_kc = failures.classify("macOS Keychain temporarily unavailable for 'lab_main': keychain locked",
+                              account="lab_main", accelerator="A100", provider_allows_failover=True)
+    assert cf_kc.kind == failures.FailureKind.NETWORK_FAILURE
+    assert cf_kc.retryable is True
+
+    # Default bounded capacity backoff caps at 180s (not 600-900s).
+    d_late = failures.compute_backoff(10, jitter=0.0, retry_minutes=10.0)
+    assert d_late == 180.0
+
+
+def test_adopt_browser_runtime_via_flag_and_rcx_adopt_command(repo, isolated_4acct, monkeypatch, capsys):
+    """Explicit opt-in adoption (`--adopt` / `--endpoint` and `rcx adopt JOB`) attaches a live
+    unmanaged server runtime (e.g. created in Colab Web UI) without calling `colab new`, runs
+    the job end-to-end, and never touches unmanaged runtimes without opt-in."""
+    from rcx import accounts, approval, cli, config, jobs, ledger
+
+    monkeypatch.setitem(config.load()["scheduling"], "allow_multi_account", True)
+    monkeypatch.setitem(config.load()["scheduling"], "allow_account_failover", True)
+    monkeypatch.setattr(accounts, "require_verified", lambda a, live=True: None)
+    monkeypatch.setattr(jobs, "spawn_engine", lambda job_id: jobs.Engine(job_id).run() or 0)
+    approval.authorize_repo(str(repo), "research")
+
+    # Seed an unmanaged browser-allocated A100 runtime on lab_main's fake server (absent from sessions.json).
+    srv_dir = Path(os.environ["FAKE_COLAB_STATE"]) / "lab_main"
+    srv_dir.mkdir(parents=True, exist_ok=True)
+    srv_file = srv_dir / "server.json"
+    srv_file.write_text(json.dumps({
+        "balance": 300.0,
+        "sessions": {"webui-1": {"acc": "A100", "endpoint": "gpu-a100-s-webui-001"}},
+    }))
+
+    # 1. WITHOUT --adopt, HTTP 503 fails without touching the user's browser runtime!
+    monkeypatch.setenv("FAKE_503", "LAB_MAIN:A100=99")
+    spec_no = jobs.JobSpec(runs=[{"id": "r0", "command": "python src/train.py"}], repo=str(repo),
+                           accelerator="A100", max_hours=1, account="lab_main", capacity_wait_minutes=0.0)
+    jid_no = jobs.submit([spec_no])[0]
+    assert ledger.get_job(jid_no)["state"] == "unavailable"
+    assert "webui-1" in json.loads(srv_file.read_text())["sessions"]
+
+    # 2. WITH --adopt, rcx immediately adopts the browser A100 without calling `colab new`!
+    spec_adopt = jobs.JobSpec(runs=[{"id": "r0", "command": "python src/train.py"}], repo=str(repo),
+                              accelerator="A100", max_hours=1, account="lab_main", adopt_existing=True)
+    jid_ad = jobs.submit([spec_adopt])[0]
+    j_ad = ledger.get_job(jid_ad)
+    assert j_ad["state"] == "succeeded", j_ad["result"]
+    assert j_ad["result"]["endpoint"] == "gpu-a100-s-webui-001"
+    assert j_ad["result"]["adopted_endpoint"] == "gpu-a100-s-webui-001"
+    # Released cleanly after job completion (keep_runtime=False).
+    assert not json.loads(srv_file.read_text())["sessions"]
+
+    # 3. `rcx adopt JOB` mid-wait attaches a newly connected Web UI runtime to a waiting job.
+    srv_file.write_text(json.dumps({
+        "balance": 300.0,
+        "sessions": {"webui-2": {"acc": "A100", "endpoint": "gpu-a100-s-webui-002"}},
+    }))
+    # Create a waiting job without running its engine yet.
+    monkeypatch.setattr(jobs, "spawn_engine", lambda job_id: 0)
+    spec_wait = jobs.JobSpec(runs=[{"id": "r0", "command": "python src/train.py"}], repo=str(repo),
+                             accelerator="A100", max_hours=1, account="lab_main")
+    jid_w = jobs.submit([spec_wait])[0]
+    ledger.update_job(jid_w, state="waiting", pid=None)
+    # Now call `rcx adopt JOB --json`; spawn_engine runs the engine inline and adopts webui-2!
+    capsys.readouterr()
+    monkeypatch.setattr(jobs, "spawn_engine", lambda job_id: jobs.Engine(job_id).run() or 0)
+    assert cli.main(["adopt", jid_w, "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["endpoint"] == "gpu-a100-s-webui-002" and out["status"] == "adopt_requested"
+    j_w = ledger.get_job(jid_w)
+    assert j_w["state"] == "succeeded", j_w["result"]
+    assert j_w["result"]["endpoint"] == "gpu-a100-s-webui-002"

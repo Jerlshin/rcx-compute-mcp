@@ -81,6 +81,8 @@ class JobSpec:
     failover_accounts: list[str] = field(default_factory=list)
     priority: int = 50
     queue_if_busy: bool = False
+    adopt_existing: bool = False
+    adopt_endpoint: str | None = None
 
 
 # ------------------------------------------------------------- planning ----
@@ -129,6 +131,7 @@ def _schedule_request(spec: JobSpec, *, live_probe: bool = False, allow_queue: b
         allow_queue=allow_queue or spec.queue_if_busy,
         job_id=job_id,
         jobs_in_batch=jobs_in_batch,
+        adopting_existing=bool(spec.adopt_existing or spec.adopt_endpoint),
     )
 
 
@@ -720,6 +723,7 @@ class Engine:
         self.result = job.get("result") or {}
         self.spec = job["spec"]
         self.rate = None
+        self._verified_accts: dict[str, float] = {}
 
     def log(self, msg: str, level: str = "info") -> None:
         safe = util.redact_secrets(msg)
@@ -945,16 +949,26 @@ class Engine:
                     failover_notes.append(f"{cand_acct}: {acct_brk['last_failure_kind']}")
                     continue
 
-                # Verify failover account credentials before attempting allocation on a different account.
-                if cand_acct != self.acct:
+                # Verify failover account credentials before attempting allocation on a different account
+                # (cached per-engine for 15 min so long capacity waits don't spawn `colab whoami` every round).
+                if cand_acct != self.acct and (time.time() - self._verified_accts.get(cand_acct, 0.0) > 900.0):
                     v = accounts.verify(cand_acct, live=True)
                     if not v["ok"]:
+                        cf_v = failures.classify(
+                            v["reason"] or "account verification failed",
+                            provider=prov.capabilities().name, account=cand_acct, accelerator=acc,
+                            provider_allows_failover=prov.capabilities().supports_cross_account_failover,
+                        )
                         why = f"{cand_acct} not usable: {v['reason']}"
                         self._round_reasons.append(why)
-                        self.log(f"skipping failover account {cand_acct}: {v['reason']}", "warn")
-                        hard_refusals += 1
+                        self.log(f"skipping failover account {cand_acct} [{cf_v.kind.value}]: {v['reason']}", "warn")
+                        if cf_v.retryable:
+                            retryable = True
+                        else:
+                            hard_refusals += 1
                         skipped_accts.add(cand_acct)
                         continue
+                    self._verified_accts[cand_acct] = time.time()
 
                 with util.provision_lock(cand_acct):
                     try:
@@ -1027,13 +1041,15 @@ class Engine:
 
                     attempted = True
                     self.log(f"provisioning {acc} on {cand_acct} ...")
-                    alloc = prov.allocate(
-                        cand_acct, self.session, acc,
-                        high_mem=bool(self.spec.get("high_mem")),
-                        timeout=900,
-                        active_assignments=before.assignments,
-                        max_concurrent=acct_max_conc,
-                    )
+                    alloc_kw: dict[str, Any] = {
+                        "high_mem": bool(self.spec.get("high_mem")),
+                        "timeout": 900,
+                        "active_assignments": before.assignments,
+                        "max_concurrent": acct_max_conc,
+                    }
+                    if isinstance(prov, provider.ColabProvider):
+                        alloc_kw["has_fallbacks"] = len(tries) > 1
+                    alloc = prov.allocate(cand_acct, self.session, acc, **alloc_kw)
                     if alloc.ok:
                         if cand_acct != self.acct:
                             why_sw = ("; ".join(failover_notes[-3:]) if failover_notes
@@ -1100,8 +1116,11 @@ class Engine:
 
                     if not cf.allow_same_account_fallback:
                         skipped_accts.add(cand_acct)
-                    if multi_acct and cf.allow_provider_failover:
-                        self.log(f"{acc} failed on {cand_acct} [{cf.kind.value}]; trying next enabled account ...")
+                    idx_acct = acct_pool.index(cand_acct)
+                    remaining_accts = [a for a in acct_pool[idx_acct + 1:] if a not in skipped_accts]
+                    if remaining_accts and cf.allow_provider_failover:
+                        self.log(f"{acc} failed on {cand_acct} [{cf.kind.value}]; trying next enabled account "
+                                 f"({remaining_accts[0]}) ...")
 
         if retryable:
             return "busy", None, None, None
@@ -1112,13 +1131,148 @@ class Engine:
             return "refused", None, None, None
         return "none", None, None, None
 
+    def _try_adopt_runtime(self, tries: list[str], hours: float):
+        """Adopt an explicitly requested existing live server runtime (e.g. connected in Colab Web UI).
+
+        Only runs when the user opted in via `--adopt` / `--endpoint` or `rcx adopt JOB`.
+        Never touches runtimes owned by another RCX session or ledger entry.
+        """
+        fresh = ledger.get_job(self.id) or {}
+        fresh_res = fresh.get("result") or {}
+        adopt_req = fresh_res.get("adopt_request")
+        spec_ep = self.spec.get("adopt_endpoint")
+        spec_adopt = bool(self.spec.get("adopt_existing") or spec_ep)
+        if not adopt_req and not spec_adopt:
+            return None
+
+        if adopt_req:
+            cand_accts = [str(adopt_req["account"])] if adopt_req.get("account") else self._candidate_accounts()
+            target_ep = adopt_req.get("endpoint")
+            want_accs = [str(adopt_req["accelerator"]).upper()] if adopt_req.get("accelerator") else list(tries)
+            # Consume one-shot request so a missing endpoint doesn't spin-loop.
+            self.result.pop("adopt_request", None)
+            ledger.update_job(self.id, result=self.result)
+        else:
+            cand_accts = self._candidate_accounts()
+            target_ep = spec_ep
+            want_accs = list(tries)
+
+        high_mem = bool(self.spec.get("high_mem"))
+        for cand_acct in cand_accts:
+            acct_cfg = config.account(cand_acct)
+            if not acct_cfg.enabled:
+                continue
+            with util.provision_lock(cand_acct):
+                owned_eps = {
+                    r["endpoint"] for r in ledger.open_runtimes(cand_acct)
+                    if r["endpoint"] and r["job_id"] != self.id
+                }
+                # Probe candidate assignments before budget check.
+                try:
+                    live_sessions = colabcli.sessions(cand_acct)
+                except colabcli.ColabError as e:
+                    self.log(f"adopt probe failed on {cand_acct}: {e}", "warn")
+                    continue
+                chosen = None
+                chosen_acc = None
+                for a in live_sessions:
+                    if a.endpoint in owned_eps:
+                        continue
+                    acc_a = colabcli.hardware_to_accelerator(a.hardware)
+                    if target_ep:
+                        if a.endpoint != target_ep:
+                            continue
+                        if want_accs and acc_a not in [x.upper() for x in want_accs]:
+                            self.log(f"cannot adopt {a.endpoint} on {cand_acct}: hardware {acc_a} not in {want_accs}", "warn")
+                            continue
+                        chosen, chosen_acc = a, acc_a
+                        break
+                    if a.name != "?":
+                        continue
+                    if acc_a not in [x.upper() for x in want_accs]:
+                        continue
+                    if high_mem and acc_a in ("CPU", "T4", "A100") and "HIGH" not in (a.shape or "").upper():
+                        continue
+                    chosen, chosen_acc = a, acc_a
+                    break
+                if chosen is None or chosen_acc is None:
+                    continue
+
+                try:
+                    before = budget.balance(cand_acct, max_age_s=0)
+                except colabcli.ColabError as e:
+                    self.log(f"adopt balance probe failed on {cand_acct}: {e}", "warn")
+                    continue
+                eff = config.effective_budget(cand_acct)
+                chk, est_cu, _ = budget.check_job(
+                    cand_acct, chosen_acc, hours, budget_cu=float(self.job["budget_cu"]),
+                    usage=before, exclude_job_id=self.id, adopting_existing=True,
+                )
+                if not chk.ok:
+                    self.log(f"cannot adopt {chosen.endpoint} ({chosen_acc}) on {cand_acct}: "
+                             f"{'; '.join(chk.violations)}", "warn")
+                    continue
+                ok_res, _res_row, res_err = queue_mgr.acquire_reservation(
+                    self.id, cand_acct, chosen_acc, est_cu,
+                    provider_balance=before.balance,
+                    provider_assignments=max(0, before.assignments - 1),
+                    max_concurrent=int(eff["max_concurrent_per_account"]),
+                    reserve_cu=float(eff["reserve_cu"]),
+                    monthly_cap=float(eff.get("account_monthly_cap") or 0.0),
+                    month_est_cu=ledger.estimated_month_cu(cand_acct),
+                )
+                if not ok_res:
+                    self.log(f"adopt reservation refused on {cand_acct}: {res_err}", "warn")
+                    continue
+                try:
+                    adopted = colabcli.adopt_assignment(
+                        cand_acct, self.session, endpoint=chosen.endpoint,
+                        accelerator=chosen_acc, high_mem=high_mem, exclude_endpoints=owned_eps,
+                    )
+                except colabcli.ColabError as e:
+                    queue_mgr.release_reservation(self.id, state="released")
+                    self.log(f"adopting {chosen.endpoint} on {cand_acct} failed: {e}", "warn")
+                    continue
+                if not adopted.get("adopted"):
+                    queue_mgr.release_reservation(self.id, state="released")
+                    self.log(f"adopting {chosen.endpoint} on {cand_acct} declined: {adopted.get('reason')}", "warn")
+                    continue
+
+                if cand_acct != self.acct:
+                    self._switch_account(cand_acct, reason=f"adopted existing live runtime {chosen.endpoint}")
+                self.result["adopted_endpoint"] = str(adopted["endpoint"])
+                self.result.pop("failure_classification", None)
+                ledger.record_availability(self.acct, chosen_acc, True, f"adopted:{chosen.endpoint}")
+                failures.record_breaker_success(self.acct, chosen_acc)
+                failures.cache_availability(self.acct, chosen_acc, status="available", detail="adopted")
+                if chosen_acc != self.job["accelerator"]:
+                    self.log(f"using adopted {chosen_acc} runtime {chosen.endpoint} instead of "
+                             f"{self.job['accelerator']} on {self.acct}")
+                    ledger.update_job(self.id, accelerator=chosen_acc)
+                    self.job["accelerator"] = chosen_acc
+                self.log(f"adopted live {chosen_acc} runtime {chosen.endpoint} on {self.acct} as session {self.session}")
+                return "ok", chosen_acc, before, before
+        return None
+
     def _sleep_unless_stopped(self, seconds: float) -> bool:
+        return self._wait_or_wake(seconds) != "stopped"
+
+    def _wait_or_wake(self, seconds: float) -> str:
+        """Sleep up to `seconds`, waking early on stop/cancel or an explicit `rcx adopt JOB` request."""
         end = time.time() + seconds
         while time.time() < end:
-            if (ledger.get_job(self.id) or {}).get("state") in ("stopped", "cancelled"):
-                return False
+            j = ledger.get_job(self.id) or {}
+            if j.get("state") in ("stopped", "cancelled"):
+                return "stopped"
+            if (j.get("result") or {}).get("adopt_request"):
+                return "adopt"
             time.sleep(min(1.0, max(end - time.time(), 0.05)))
-        return (ledger.get_job(self.id) or {}).get("state") not in ("stopped", "cancelled")
+        j = ledger.get_job(self.id) or {}
+        if j.get("state") in ("stopped", "cancelled"):
+            return "stopped"
+        if (j.get("result") or {}).get("adopt_request"):
+            return "adopt"
+        return "elapsed"
 
     def provision(self) -> bool:
         # Crash recovery: if a prior engine died right after `colab new` before saving phase="provisioned",
@@ -1150,8 +1304,12 @@ class Engine:
         attempt = int(self.result.get("capacity_attempts") or 0)
         ambig_attempts = int(self.result.get("ambiguous_attempts") or 0)
         while True:
-            attempt += 1
             tries = self._accelerator_order()
+            adopted = self._try_adopt_runtime(tries, hours)
+            if adopted is not None:
+                outcome, got, before, after = adopted
+                break
+            attempt += 1
             outcome, got, before, after = self._allocate_round(tries, hours)
             if outcome == "ok":
                 break
@@ -1181,12 +1339,17 @@ class Engine:
                            waiting_for=tries, retry_status=retry_status)
                 self.log(f"could not allocate {', '.join(tries)} on {self.acct} (round {attempt} [{last_kind}]: "
                          f"{'; '.join(dict.fromkeys(self._round_reasons))}); backing off {delay_s:.1f}s "
-                         f"(deadline {util.iso(deadline)}). No runtime is allocated; `rcx stop {self.id}` cancels")
-                if not self._sleep_unless_stopped(delay_s):
+                         f"(deadline {util.iso(deadline)}). No runtime is allocated; `rcx stop {self.id}` cancels"
+                         + (f" or connect in Colab Web UI and run `rcx adopt {self.id}`"
+                            if last_kind in ("transient_capacity", "ambiguous_provider") else ""))
+                wake = self._wait_or_wake(delay_s)
+                if wake == "stopped":
                     self.log("stopped while waiting for capacity; nothing was allocated")
                     queue_mgr.release_reservation(self.id, state="cancelled")
                     self.phase("stopped", "stopped")
                     return False
+                if wake == "adopt":
+                    self.log("waking early to adopt requested live runtime")
                 self.phase("provisioning", "provisioning")
                 continue
             last = "; ".join(dict.fromkeys(self._round_reasons)) or "budget"
@@ -1205,9 +1368,9 @@ class Engine:
             return False
         self.result.pop("next_try", None)
         self.result.pop("retry_status", None)
-        self.endpoint = colabcli.session_endpoint(self.acct, self.session)
+        self.endpoint = self.result.get("adopted_endpoint") or colabcli.session_endpoint(self.acct, self.session)
         delta = after.rate_hourly - before.rate_hourly
-        if after.assignments == before.assignments + 1 and delta > 0:
+        if not self.result.get("adopted_endpoint") and after.assignments == before.assignments + 1 and delta > 0:
             self.rate, src = delta, "observed (provider burn-rate delta)"
             ledger.record_rate(self.acct, self.job["accelerator"], "high" if self.spec.get("high_mem") else "std",
                                delta, "provider burn-rate delta")
@@ -1216,7 +1379,8 @@ class Engine:
             self.rate, src = r.cu_per_hour, r.source
         projected = self.rate * hours
         queue_mgr.activate_reservation(self.id, accelerator=self.job["accelerator"], actual_cu=projected)
-        ledger.runtime_started(self.acct, self.session, self.job["accelerator"], self.id, "rcx-job",
+        rt_source = "rcx-adopted" if self.result.get("adopted_endpoint") else "rcx-job"
+        ledger.runtime_started(self.acct, self.session, self.job["accelerator"], self.id, rt_source,
                                rate=self.rate, rate_source=src, endpoint=self.endpoint)
         self.phase("provisioned", "uploading", rate=self.rate, rate_source=src, provisioned_at=time.time(),
                    endpoint=self.endpoint, balance_before=before.balance)
@@ -2312,3 +2476,121 @@ def wait_for(job_id: str, timeout: float | None) -> str:
             print(f"(still {job['state']} after {timeout:.0f}s; call `rcx wait {job['id']}` again)")
             return job["state"]
         time.sleep(15)
+
+
+def adopt(job_id: str, *, account: str | None = None, endpoint: str | None = None) -> dict:
+    """Attach an existing unmanaged live Colab runtime (e.g. connected in Colab Web UI) to a waiting job.
+
+    Validates that the runtime exists on the server, matches the job's requested accelerator(s)
+    (and high-RAM requirement if applicable), and is not owned by another RCX session. Records
+    an explicit `adopt_request` on the job so its waiting engine wakes up within ~1 second and
+    adopts the runtime into `sessions.json` without allocating a duplicate VM.
+    """
+    job = ledger.get_job(job_id)
+    if not job:
+        raise SystemExit(f"rcx: unknown job {job_id}")
+    if job["target"] != "colab":
+        raise SystemExit(f"rcx: job {job['id']} is a local job ({job['target']}), not a Colab job")
+    if job["state"] not in ("queued", "approved", "waiting", "provisioning"):
+        raise SystemExit(f"rcx: job {job['id']} is in state '{job['state']}' (can only adopt while waiting/provisioning)")
+
+    eng = Engine(job["id"])
+    cand_accts = eng._candidate_accounts()
+    if account:
+        config.account(account, require_enabled=True)
+        if eng.spec.get("account") and account != eng.spec["account"]:
+            raise SystemExit(f"rcx: job {job['id']} is pinned to account '{eng.spec['account']}', cannot adopt on '{account}'")
+        if account not in cand_accts:
+            raise SystemExit(f"rcx: account '{account}' is not in job {job['id']}'s authorized pool ({', '.join(cand_accts)})")
+        cand_accts = [account]
+
+    tries = [a.upper() for a in eng._accelerator_order()]
+    high_mem = bool(eng.spec.get("high_mem"))
+    seen_unmanaged: list[str] = []
+    chosen: tuple[str, colabcli.Assignment, str] | None = None
+
+    for cand in cand_accts:
+        owned_eps = {
+            r["endpoint"] for r in ledger.open_runtimes(cand)
+            if r["endpoint"] and r["job_id"] != job["id"]
+        }
+        try:
+            live = colabcli.sessions(cand)
+        except colabcli.ColabError as e:
+            raise SystemExit(f"rcx: could not list sessions on '{cand}': {e}") from None
+        for a in live:
+            acc_a = colabcli.hardware_to_accelerator(a.hardware)
+            if a.name == "?" and a.endpoint not in owned_eps:
+                seen_unmanaged.append(f"{cand}: {a.endpoint} ({acc_a}, {a.shape or 'Standard'})")
+            if a.endpoint in owned_eps:
+                continue
+            if endpoint:
+                if a.endpoint != endpoint:
+                    continue
+                if a.name != "?" and a.name != job["session"]:
+                    raise SystemExit(f"rcx: endpoint {endpoint} on '{cand}' is already managed as session '{a.name}'")
+                if acc_a not in tries:
+                    raise SystemExit(
+                        f"rcx: endpoint {endpoint} on '{cand}' is {acc_a}, but job {job['id']} requires {', '.join(tries)}"
+                    )
+                chosen = (cand, a, acc_a)
+                break
+            if a.name != "?":
+                continue
+            if acc_a not in tries:
+                continue
+            if high_mem and acc_a in ("CPU", "T4", "A100") and "HIGH" not in (a.shape or "").upper():
+                continue
+            chosen = (cand, a, acc_a)
+            break
+        if chosen:
+            break
+
+    if not chosen:
+        extra = (f"\n  unmanaged runtimes seen: {'; '.join(seen_unmanaged)}"
+                 if seen_unmanaged else "\n  no unmanaged runtimes found on " + ", ".join(cand_accts))
+        raise SystemExit(
+            f"rcx: no matching unmanaged live runtime ({', '.join(tries)}"
+            + (", High-RAM" if high_mem else "")
+            + f") found for job {job['id']}.{extra}\n"
+            "  Connect a runtime in https://colab.research.google.com/ and run `rcx adopt` again."
+        )
+
+    win_acct, win_a, win_acc = chosen
+    res = dict(job.get("result") or {})
+    req_rec = {
+        "account": win_acct,
+        "endpoint": win_a.endpoint,
+        "accelerator": win_acc,
+        "requested_at": time.time(),
+    }
+    res["adopt_request"] = req_rec
+    ledger.update_job(job["id"], result=res)
+    ledger.event("adopt", f"requested adoption of {win_acct}/{win_a.endpoint} ({win_acc}) for {job['id']}",
+                 job_id=job["id"], account=win_acct, data=req_rec)
+
+    # If the job was queued, transition it out of the queue and launch its engine immediately.
+    if job["state"] == "queued":
+        queue_mgr.complete_queue_item(job["id"], state="dispatched")
+        ledger.update_job(job["id"], state="approved")
+        spawn_engine(job["id"])
+    else:
+        pid = job.get("pid")
+        alive = False
+        if pid:
+            try:
+                os.kill(int(pid), 0)
+                alive = True
+            except OSError:
+                alive = False
+        if not alive:
+            spawn_engine(job["id"])
+
+    return {
+        "job_id": job["id"],
+        "account": win_acct,
+        "endpoint": win_a.endpoint,
+        "accelerator": win_acc,
+        "shape": win_a.shape,
+        "status": "adopt_requested",
+    }

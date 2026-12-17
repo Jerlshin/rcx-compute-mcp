@@ -60,6 +60,7 @@ def check_job(
     jobs: int = 1,
     usage: colabcli.Usage | None = None,
     exclude_job_id: str | None = None,
+    adopting_existing: bool = False,
 ) -> tuple[Check, float, Rate]:
     """Validate a planned cloud job against per-account and global policy.
 
@@ -131,7 +132,8 @@ def check_job(
             )
 
     max_conc = int(b["max_concurrent_per_account"])
-    eff_assignments = usage.assignments + pending_slots
+    existing_slots = max(0, usage.assignments - 1) if adopting_existing else usage.assignments
+    eff_assignments = existing_slots + pending_slots
     if eff_assignments + jobs > max_conc:
         c.violations.append(
             f"{eff_assignments} runtime(s) already active on {account}; limit is {max_conc} "

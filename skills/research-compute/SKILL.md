@@ -57,6 +57,8 @@ rcx capacity --json                          # fleet + per-account + local Apple
 rcx plan --json [opts] -- python train.py    # route + scheduling rationale + worst-case CU; zero side effects
 rcx snapshot --show                          # exact file list & exclusions before upload
 rcx run --json [opts] -- python train.py     # local or cloud -> returns job_id, account, accel, rationale
+rcx run --gpu A100 --adopt -- python train.py  # adopt an existing unmanaged live runtime (e.g. Web UI)
+rcx adopt JOB [--account ALIAS] [--endpoint EP] # attach a browser-allocated runtime to a waiting job
 rcx run --queue --priority 80 ...            # enqueue in persistent priority queue (dispatches up to limits)
 rcx queue --json                             # inspect queued jobs (`rcx queue dispatch` triggers dispatch)
 rcx jobs --json | rcx status JOB --json      # job state, failure_classification, retry_status, artifacts
@@ -76,9 +78,14 @@ rcx runs prune                               # dry-run cleanup of old local runs
     `allow_account_failover = true` (default), `rcx` immediately releases the failed account's
     reservation and tries the next enabled account, picking the first account that grants access.
   - If **all** enabled accounts fail in a round with retryable capacity/usage/concurrency errors,
-    `rcx` backs off with exponential jitter up to `--capacity-wait MIN` (default 180 min) and
-    retries across all enabled accounts. Timeouts reconcile existing sessions before retrying to
-    prevent duplicate allocations.
+    `rcx` backs off with bounded exponential jitter (30s–180s) up to `--capacity-wait MIN` (default
+    180 min) and retries across all enabled accounts. Both timeouts and HTTP 503 reconcile newly
+    created server sessions (including unnamed `[?]` assignments) before retrying so timed-out
+    allocations are captured instead of leaked.
+  - Because Colab's legacy CLI `/tun/m/assign` endpoint enforces a ~30s HTTP 503 deadline while the
+    Colab Web UI waits up to ~180s, you can connect a runtime in https://colab.research.google.com/
+    and hand it off to `rcx` via `rcx adopt JOB` (for an already-waiting job) or `rcx run --adopt`
+    / `--endpoint EP`. `rcx` never touches unmanaged browser runtimes unless explicitly requested.
   - `ambiguous_provider` (e.g. HTTP 503 on a brand-new account with no prior confirmed allocation):
     fails over to other enabled accounts immediately; if all accounts are ambiguous, caps retries
     (`ambiguous_503_max_retries`) with an actionable ToS/verification hint.

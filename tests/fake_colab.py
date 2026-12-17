@@ -56,10 +56,33 @@ if argv and argv[0] == "--config":
     cfg = Path(argv[1])
     argv = argv[2:]
 with open(calls_file, "a") as f:
-    f.write(json.dumps({"profile": os.environ.get("RCX_COLAB_PROFILE"), "argv": argv}) + "\n")
+    f.write(json.dumps({
+        "profile": os.environ.get("RCX_COLAB_PROFILE"),
+        "argv": argv,
+        "env": {
+            k: os.environ[k]
+            for k in ("COLAB_CLI_ASSIGN_RETRIES", "COLAB_CLI_RETRY_BACKOFF", "COLAB_CLI_REQUEST_TIMEOUT")
+            if k in os.environ
+        },
+    }) + "\n")
 sub, rest = (argv[0], argv[1:]) if argv else ("", [])
 s = load()
 local = json.loads(cfg.read_text()) if cfg and cfg.exists() else {}
+
+
+def _resolve_server_key(name):
+    if name in s["sessions"]:
+        return name
+    rec = local.get(name) if isinstance(local, dict) else None
+    ep = rec.get("endpoint") if isinstance(rec, dict) else None
+    if ep:
+        for k, v in s["sessions"].items():
+            if v.get("endpoint") == ep:
+                return k
+    for k, v in s["sessions"].items():
+        if v.get("endpoint") == name:
+            return k
+    return None
 
 if sub == "version":
     print("Version: 0.0-fake")
@@ -93,6 +116,15 @@ elif sub == "new":
         print(f"[colab] Backend returned HTTP 503 while allocating {acc}. If this is a newly entitled or "
               "first-time Colab account, open https://colab.research.google.com/ once in a browser to accept "
               "the Colab Terms of Service.", file=sys.stderr)
+        sys.exit(1)
+    if prof in filter(None, os.environ.get("FAKE_503_ORPHAN_AFTER_CREATE", "").split(",")):
+        ep = f"ep-orphan-{name}"
+        # Simulates real google-colab-cli: server created the VM after the 30s frontend 503 cutoff,
+        # so sessions.json was NEVER written (shows up as [?] in `colab sessions`).
+        s["sessions"][f"server-{ep}"] = {"acc": acc, "endpoint": ep}
+        save(s)
+        print(f"[colab] Backend returned HTTP 503 while allocating {acc}. Otherwise, capacity for this "
+              "runtime may be temporarily unavailable; wait and retry.", file=sys.stderr)
         sys.exit(1)
     if prof in filter(None, os.environ.get("FAKE_TIMEOUT_AFTER_CREATE", "").split(",")):
         ep = f"ep-{name}"
@@ -136,9 +168,7 @@ elif sub == "sessions":
         print(f"[{names.get(v['endpoint'], '?')}] {v['endpoint']} | Hardware: {hw} | Shape: Standard | Variant: GPU")
 elif sub == "stop":
     target = opt(rest, "-s")
-    name = target
-    if target not in s["sessions"]:  # stop by endpoint
-        name = next((n for n, v in s["sessions"].items() if v["endpoint"] == target), target)
+    name = _resolve_server_key(target) or target
     leak = os.environ.get("FAKE_STOP_LEAK_ONCE")
     if leak and not Path(leak).exists() and target == name:
         Path(leak).write_text("leaked")  # server keeps the runtime, local record is dropped anyway
@@ -146,13 +176,14 @@ elif sub == "stop":
     else:
         s["sessions"].pop(name, None)
         save(s)
+    local.pop(target, None)
     local.pop(name, None)
     if cfg:
         cfg.write_text(json.dumps(local))
     print(f"[colab] Stopping session '{target}'...")
 elif sub in ("exec",):
     name = opt(rest, "-s")
-    if name not in s["sessions"]:
+    if _resolve_server_key(name) is None:
         print("[colab] session not found", file=sys.stderr)
         sys.exit(1)
     f = opt(rest, "-f")
@@ -161,14 +192,14 @@ elif sub in ("exec",):
 elif sub == "upload":
     name = opt(rest, "-s")
     pos = [a for a in rest if a not in ("-s", name)]
-    if name not in s["sessions"]:
+    if _resolve_server_key(name) is None:
         sys.exit(1)
     Path(pos[1]).parent.mkdir(parents=True, exist_ok=True)
     shutil.copy(pos[0], pos[1])
 elif sub == "download":
     name = opt(rest, "-s")
     pos = [a for a in rest if a not in ("-s", name)]
-    if name not in s["sessions"] or not Path(pos[0]).exists():
+    if _resolve_server_key(name) is None or not Path(pos[0]).exists():
         print("not found", file=sys.stderr)
         sys.exit(1)
     shutil.copy(pos[0], pos[1])

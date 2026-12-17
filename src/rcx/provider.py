@@ -276,6 +276,9 @@ class ColabProvider(ComputeProvider):
         timeout: float = 900.0,
         active_assignments: int | None = None,
         max_concurrent: int | None = None,
+        assign_retries: int | None = None,
+        assign_retry_backoff_s: float | None = None,
+        has_fallbacks: bool = False,
     ) -> AllocationResult:
         acc = (accelerator or "CPU").upper()
         args = ["new", "-s", session]
@@ -285,8 +288,41 @@ class ColabProvider(ComputeProvider):
             args += ["--gpu", acc]
         if high_mem:
             args.append("--high-mem")
+
+        # Snapshot existing endpoints before provisioning so post-503 / post-timeout reconciliation
+        # can detect a newly created unnamed server assignment (`?`) and adopt it cleanly instead of
+        # leaking a billing runtime.
+        pre_endpoints: set[str] | None = None
+        if active_assignments == 0:
+            pre_endpoints = set()
+        else:
+            try:
+                pre_endpoints = {a.endpoint for a in colabcli.sessions(account)}
+            except colabcli.ColabError:
+                pre_endpoints = None
+
+        rcfg = config.resilience()
+        if assign_retries is not None:
+            eff_retries = max(0, int(assign_retries))
+        elif has_fallbacks:
+            # Keep one CLI retry when same-account fallback accelerators exist so fallbacks aren't starved.
+            eff_retries = 1
+        else:
+            eff_retries = max(0, int(rcfg.get("assign_retries", 2)))
+        eff_backoff = (
+            max(0.0, float(assign_retry_backoff_s))
+            if assign_retry_backoff_s is not None
+            else max(0.0, float(rcfg.get("assign_retry_backoff_seconds", 5.0)))
+        )
+        req_timeout = max(30.0, float(rcfg.get("assign_request_timeout_seconds", 120.0)))
+        env_extra = {
+            "COLAB_CLI_ASSIGN_RETRIES": str(eff_retries),
+            "COLAB_CLI_RETRY_BACKOFF": f"{eff_backoff:g}",
+            "COLAB_CLI_REQUEST_TIMEOUT": f"{req_timeout:g}",
+        }
+
         try:
-            res = colabcli.run(account, args, timeout=timeout, env_extra={"COLAB_CLI_ASSIGN_RETRIES": "1"})
+            res = colabcli.run(account, args, timeout=timeout, env_extra=env_extra)
         except colabcli.ColabError as e:
             detail = str(e)
             fail = failures.classify(
@@ -296,7 +332,9 @@ class ColabProvider(ComputeProvider):
                 provider_allows_failover=self.capabilities().supports_cross_account_failover,
             )
             if fail.reconcile_required:
-                ep = self._reconcile_session(account, session)
+                ep = self._reconcile_session(
+                    account, session, expected_accelerator=acc, high_mem=high_mem, pre_endpoints=pre_endpoints,
+                )
                 if ep:
                     return AllocationResult(ok=True, account=account, accelerator=acc, session=session,
                                             endpoint=ep, raw_output=detail, reconciled=True)
@@ -316,24 +354,57 @@ class ColabProvider(ComputeProvider):
             provider_allows_failover=self.capabilities().supports_cross_account_failover,
         )
         if fail.reconcile_required:
-            ep = self._reconcile_session(account, session)
+            ep = self._reconcile_session(
+                account, session, expected_accelerator=acc, high_mem=high_mem, pre_endpoints=pre_endpoints,
+            )
             if ep:
                 return AllocationResult(ok=True, account=account, accelerator=acc, session=session,
                                         endpoint=ep, raw_output=detail, reconciled=True)
         return AllocationResult(ok=False, account=account, accelerator=acc, session=session,
                                 failure=fail, raw_output=detail)
 
-    def _reconcile_session(self, account: str, session: str) -> str | None:
-        """Check whether a timed-out allocation actually succeeded on the server."""
+    def _reconcile_session(
+        self,
+        account: str,
+        session: str,
+        *,
+        expected_accelerator: str | None = None,
+        high_mem: bool = False,
+        pre_endpoints: set[str] | None = None,
+    ) -> str | None:
+        """Check whether a timed-out or HTTP 503 allocation actually succeeded on the server.
+
+        Handles both locally recorded sessions and newly created unnamed (`?`) server assignments
+        that landed after `colab new` exited before writing `sessions.json`.
+        """
         ep = colabcli.session_endpoint(account, session)
         if ep and colabcli.endpoint_alive(account, ep):
             return ep
         try:
-            for a in colabcli.sessions(account):
-                if a.name == session:
-                    return a.endpoint
+            live = colabcli.sessions(account)
         except colabcli.ColabError:
-            pass
+            return None
+        for a in live:
+            if a.name == session:
+                return a.endpoint
+        if pre_endpoints is not None:
+            want = (expected_accelerator or "").upper()
+            if want == "NONE":
+                want = "CPU"
+            for a in live:
+                if a.name != "?" or a.endpoint in pre_endpoints:
+                    continue
+                if want and colabcli.hardware_to_accelerator(a.hardware) != want:
+                    continue
+                try:
+                    adopted = colabcli.adopt_assignment(
+                        account, session, endpoint=a.endpoint,
+                        accelerator=want or None, high_mem=high_mem,
+                    )
+                    if adopted.get("adopted"):
+                        return str(adopted["endpoint"])
+                except colabcli.ColabError:
+                    continue
         return None
 
     def release_verified(self, account: str, session: str, endpoint: str | None) -> dict[str, Any]:

@@ -43,6 +43,7 @@ class ScheduleRequest:
     allow_queue: bool = False
     job_id: str | None = None
     jobs_in_batch: int = 1
+    adopting_existing: bool = False
 
 
 @dataclass
@@ -208,6 +209,14 @@ def _resolve_pool(req: ScheduleRequest) -> tuple[SchedulingMode, list[str], list
     return mode, pool, policy_checks, errors
 
 
+_HARD_ACCEL_BREAKER_KINDS = frozenset({
+    failures.FailureKind.ACCELERATOR_INELIGIBLE.value,
+    failures.FailureKind.ACCOUNT_RESTRICTED.value,
+    failures.FailureKind.AUTH_FAILURE.value,
+    failures.FailureKind.PERMANENT_CONFIG.value,
+})
+
+
 def _evaluate_candidate(
     acct_name: str,
     req: ScheduleRequest,
@@ -302,6 +311,7 @@ def _evaluate_candidate(
         acct_name, selected_acc, hours,
         budget_cu=req.budget_cu, jobs=req.jobs_in_batch, usage=usage_obj,
         exclude_job_id=req.job_id,
+        adopting_existing=req.adopting_existing,
     )
 
     res = queue_mgr.reserved_summary(acct_name, exclude_job_id=req.job_id)
@@ -323,7 +333,15 @@ def _evaluate_candidate(
         ev.warnings.append(
             f"{selected_acc} circuit breaker open on {acct_name} ({acc_brk['cooldown_remaining_s']:.0f}s remaining)"
         )
-        if not auto_mode and len(order) == 1:
+        # Only hard-reject single-accelerator requests when the breaker tripped on a non-retryable
+        # failure (e.g. accelerator ineligibility). Transient capacity scarcity (HTTP 503) stays
+        # penalized (-40 score) so healthy accounts are chosen first while still allowing explicit
+        # GPU requests to enter Engine.provision()'s capacity-wait loop instead of deadlocking.
+        if (
+            not auto_mode
+            and len(order) == 1
+            and acc_brk.get("last_failure_kind") in _HARD_ACCEL_BREAKER_KINDS
+        ):
             ev.rejection_reasons.append(
                 f"{selected_acc} circuit breaker open on {acct_name} ({acc_brk['cooldown_remaining_s']:.0f}s remaining)"
             )
@@ -545,13 +563,27 @@ def select_first_available_authorized(
                     "failover or multi-account allocation attempts (fail closed)"
                 )
 
+    # Try accounts with closed/half-open breakers first, then accounts in transient-capacity
+    # cooldown; skip accounts whose breaker opened on a hard/non-retryable error.
+    primary_try: list[str] = []
+    cooldown_try: list[str] = []
     for acct in accounts_pool:
-        ac = config.account(acct, require_enabled=True)
-        prov = provider.get_provider(ac.provider)
+        acct_brk = failures.breaker_status(acct, None)
+        if acct_brk["state"] == "open":
+            trace.append({"account": acct, "skipped": True, "reason": "account_circuit_breaker_open"})
+            continue
         brk = failures.breaker_status(acct, accelerator)
         if brk["state"] == "open":
-            trace.append({"account": acct, "skipped": True, "reason": "circuit_breaker_open"})
-            continue
+            if brk.get("last_failure_kind") in _HARD_ACCEL_BREAKER_KINDS:
+                trace.append({"account": acct, "skipped": True, "reason": "circuit_breaker_open"})
+                continue
+            cooldown_try.append(acct)
+        else:
+            primary_try.append(acct)
+
+    for acct in primary_try + cooldown_try:
+        ac = config.account(acct, require_enabled=True)
+        prov = provider.get_provider(ac.provider)
         sess = f"{session_prefix}-{util.new_id('')}"
         res = prov.allocate(acct, sess, accelerator, high_mem=high_mem)
         trace.append({"account": acct, "ok": res.ok, "failure": res.failure.to_dict() if res.failure else None})

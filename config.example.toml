@@ -106,14 +106,18 @@ retry_minutes = 10
 deprioritise_after_failures = 2
 
 [resilience]
-base_backoff_seconds = 60          # initial backoff on transient failure (bounded by retry_minutes)
-max_backoff_seconds = 900          # cap on exponential backoff delay
+base_backoff_seconds = 30          # initial backoff on transient failure (bounded by retry_minutes)
+max_backoff_seconds = 180          # cap on exponential backoff delay between capacity rounds
 jitter_fraction = 0.25             # +/- random jitter fraction on retry sleep
 circuit_breaker_threshold = 3      # consecutive failures before opening per-(account, accelerator) breaker
 circuit_breaker_cooldown_seconds = 1800
+transient_circuit_breaker_cooldown_seconds = 300  # shorter cooldown for transient HTTP 503 capacity scarcity
 rate_limit_cooldown_seconds = 600  # cooldown after HTTP 429 rate-limit response
 availability_cache_ttl_seconds = 300
 ambiguous_503_max_retries = 3      # cap retries on ambiguous HTTP 503 when account has never succeeded
+assign_retries = 2                 # in-process COLAB_CLI_ASSIGN_RETRIES on same notebook hash (when no fallbacks)
+assign_retry_backoff_seconds = 5   # COLAB_CLI_RETRY_BACKOFF between same-nbh retries
+assign_request_timeout_seconds = 120  # COLAB_CLI_REQUEST_TIMEOUT for slow /tun/m/assign responses
 probe_max_workers = 4              # bounded parallelism for non-allocating account health probes
 probe_timeout_seconds = 30
 reservation_ttl_seconds = 1800     # stale un-provisioned reservation expiry for crash recovery

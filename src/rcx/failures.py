@@ -57,8 +57,9 @@ _RESTRICTED_RE = re.compile(
 _AUTH_RE = re.compile(
     r"to authorize colab-cli|not signed in|invalid_grant|token.{0,20}(?:expired|revoked|invalid)|"
     r"identity mismatch|signed in as .+, expected|unauthenticated|authentication failed|"
-    r"public api access denied|tunnel api access denied|oauth|credentials.{0,20}(?:missing|expired|invalid)|"
-    r"keychain.{0,20}(?:locked|failed)", re.I)
+    r"public api access denied|tunnel api access denied|oauth|credentials.{0,20}(?:missing|expired|invalid)", re.I)
+_KEYCHAIN_TRANSIENT_RE = re.compile(
+    r"keychain.{0,30}(?:locked|failed|temporarily unavailable|unavailable|interaction is not allowed)", re.I)
 _CU_RE = re.compile(
     r"no compute units|insufficient compute units|balance.{0,30}below.{0,20}reserve|"
     r"balance\s*(?:is|=|:)?\s*0(?:\.0+)?\s*(?:cu|compute units)|"
@@ -116,6 +117,7 @@ def classify(
     status = extract_http_status(raw)
     rcfg = config.resilience()
     cb_cool = float(rcfg.get("circuit_breaker_cooldown_seconds", 1800))
+    transient_cb_cool = float(rcfg.get("transient_circuit_breaker_cooldown_seconds", min(cb_cool, 300.0)))
     rl_cool = float(rcfg.get("rate_limit_cooldown_seconds", 600))
     can_failover = bool(provider_allows_failover)
     acct_label = account or "account"
@@ -149,6 +151,21 @@ def classify(
             summary=f"account {acct_label!r} appears restricted by provider: {raw[:160]}",
             action_hint=(f"Check {acct_label}'s status in Google Colab directly; disable the account if "
                          f"restricted (`rcx accounts disable {acct_label}`)."),
+            raw_detail=raw,
+        )
+
+    # 2b. Transient local Keychain lock (e.g. macOS screen lock/wake during unattended waits)
+    if _KEYCHAIN_TRANSIENT_RE.search(raw):
+        return ClassifiedFailure(
+            kind=FailureKind.NETWORK_FAILURE,
+            retryable=True,
+            allow_same_account_fallback=False,
+            allow_provider_failover=can_failover,
+            reconcile_required=False,
+            http_status=status,
+            cooldown_seconds=0.0,
+            summary=f"macOS Keychain temporarily unavailable for {acct_label!r}",
+            action_hint="Unlock the macOS login keychain if needed; RCX will retry automatically.",
             raw_detail=raw,
         )
 
@@ -284,7 +301,7 @@ def classify(
             raw_detail=raw,
         )
 
-    # 9. HTTP 503 / 502 / 504
+    # 9. HTTP 503 / 502 / 504 (all can be ~30s frontend timeouts where the backend still lands an assignment)
     if status in (502, 503, 504):
         explicit_cap = bool(_CAPACITY_EXPLICIT_RE.search(raw))
         tos_caveat = bool(_TOS_AMBIGUOUS_RE.search(raw))
@@ -294,14 +311,15 @@ def classify(
                 retryable=True,
                 allow_same_account_fallback=True,
                 allow_provider_failover=can_failover,
-                reconcile_required=status in (502, 504),
+                reconcile_required=True,
                 http_status=status,
-                cooldown_seconds=cb_cool,
+                cooldown_seconds=transient_cb_cool,
                 summary=f"ambiguous HTTP {status} allocating {acc_label} on {acct_label!r} (no prior confirmed allocation)",
                 action_hint=(
                     f"HTTP {status} on an account without prior confirmed allocations may mean Colab Terms of "
-                    f"Service are unaccepted or capacity is scarce. Open https://colab.research.google.com/ "
-                    f"as {acct_label} once; RCX will try other enabled accounts if configured."
+                    f"Service are unaccepted or /tun/m/assign hit its ~30s timeout under capacity scarcity. Open "
+                    f"https://colab.research.google.com/ as {acct_label} once (or connect there and run "
+                    f"`rcx adopt JOB`); RCX will try other enabled accounts if configured."
                 ),
                 raw_detail=raw,
             )
@@ -311,11 +329,15 @@ def classify(
                 retryable=True,
                 allow_same_account_fallback=True,
                 allow_provider_failover=can_failover,
-                reconcile_required=False,
+                reconcile_required=True,
                 http_status=503,
-                cooldown_seconds=cb_cool,
-                summary=f"Colab returned HTTP 503 (transient capacity scarcity for {acc_label} on {acct_label!r})",
-                action_hint="Waiting with exponential backoff; use `--gpu auto --vram-gb N` or `--fallback-gpu` for same-account alternatives.",
+                cooldown_seconds=transient_cb_cool,
+                summary=f"Colab returned HTTP 503 (transient capacity scarcity / ~30s assign timeout for {acc_label} on {acct_label!r})",
+                action_hint=(
+                    "Waiting with bounded backoff (Colab's CLI /tun/m/assign has a ~30s timeout vs ~180s in the "
+                    "Web UI). You can connect a runtime in https://colab.research.google.com/ and attach it via "
+                    "`rcx adopt JOB` (or `--adopt`), or use `--gpu auto` / `--fallback-gpu`."
+                ),
                 raw_detail=raw,
             )
         return ClassifiedFailure(
@@ -323,9 +345,9 @@ def classify(
             retryable=True,
             allow_same_account_fallback=True,
             allow_provider_failover=can_failover,
-            reconcile_required=status in (502, 504),
+            reconcile_required=True,
             http_status=status,
-            cooldown_seconds=cb_cool / 2,
+            cooldown_seconds=transient_cb_cool,
             summary=f"provider returned HTTP {status} allocating {acc_label} on {acct_label!r}",
             action_hint="Failing over to another enabled account if available; bounded retry with backoff.",
             raw_detail=raw,
@@ -340,7 +362,7 @@ def classify(
             allow_provider_failover=can_failover,
             reconcile_required=False,
             http_status=status,
-            cooldown_seconds=cb_cool,
+            cooldown_seconds=transient_cb_cool,
             summary=f"{acc_label} capacity temporarily unavailable on {acct_label!r}",
             action_hint="Waiting with exponential backoff or trying same-account fallback accelerators.",
             raw_detail=raw,
@@ -381,8 +403,8 @@ def compute_backoff(
     rcfg = config.resilience()
     cap = config.load().get("capacity") or {}
     retry_cap_s = max(float(cap.get("retry_minutes", 10) if retry_minutes is None else retry_minutes) * 60.0, 0.01)
-    base = float(rcfg.get("base_backoff_seconds", 60.0) if base_s is None else base_s)
-    cap_max = float(rcfg.get("max_backoff_seconds", 900.0) if max_s is None else max_s)
+    base = float(rcfg.get("base_backoff_seconds", 30.0) if base_s is None else base_s)
+    cap_max = float(rcfg.get("max_backoff_seconds", 180.0) if max_s is None else max_s)
     jit = float(rcfg.get("jitter_fraction", 0.25) if jitter is None else jitter)
 
     eff_base = min(base, retry_cap_s)

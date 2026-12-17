@@ -35,16 +35,18 @@ def clear_signed_in_cache(account: str | None = None) -> None:
             _SIGNED_IN_CACHE.pop(k, None)
 
 
-def signed_in(account: str) -> bool:
-    """True when `account` has a Colab token in the login Keychain.
+def _signed_in_state(account: str) -> tuple[bool, str | None]:
+    """Return `(signed_in, transient_error)`.
 
     Retries transient Keychain failures (e.g. while the Mac is locked or waking)
     and caches positive lookups briefly to avoid spawning /usr/bin/security on
-    every poll/upload inside one process.
+    every poll/upload inside one process. Distinguishes a genuinely absent token
+    `(False, None)` from a transient OS/Keychain lock `(False, err_str)`.
     """
     key = (account, str(paths.ROOT))
     if time.monotonic() < _SIGNED_IN_CACHE.get(key, 0.0):
-        return True
+        return True, None
+    last_err: str | None = None
     for attempt in range(4):
         try:
             import rcx_keyring
@@ -52,17 +54,53 @@ def signed_in(account: str) -> bool:
             ok = rcx_keyring.token_present(account)
             if ok:
                 _SIGNED_IN_CACHE[key] = time.monotonic() + _SIGNED_IN_TTL_S
-            return ok
-        except Exception:
+            return ok, None
+        except Exception as e:
+            last_err = str(e) or type(e).__name__
             if attempt < 3:
                 time.sleep(min(2 ** attempt, 4))
-    return False
+    return False, last_err
+
+
+def signed_in(account: str) -> bool:
+    """True when `account` has a Colab token in the login Keychain.
+
+    Retries transient Keychain failures (e.g. while the Mac is locked or waking)
+    and caches positive lookups briefly to avoid spawning /usr/bin/security on
+    every poll/upload inside one process.
+    """
+    ok, _ = _signed_in_state(account)
+    return ok
+
+
+def _require_signed_in(account: str) -> None:
+    if signed_in is not _REAL_SIGNED_IN:
+        if signed_in(account):
+            return
+        raise ColabError(f"account '{account}' is not signed in; run `rcx auth login {account}` "
+                         "in your own terminal")
+    ok, err = _signed_in_state(account)
+    if ok:
+        return
+    if err:
+        raise KeychainUnavailableError(
+            f"macOS Keychain temporarily unavailable for '{account}': {err}"
+        )
+    raise ColabError(f"account '{account}' is not signed in; run `rcx auth login {account}` "
+                     "in your own terminal")
+
+
+_REAL_SIGNED_IN = signed_in
 
 
 class ColabError(RuntimeError):
     def __init__(self, message: str, result: subprocess.CompletedProcess | None = None):
         super().__init__(message)
         self.result = result
+
+
+class KeychainUnavailableError(ColabError):
+    """Raised when the OS Keychain is transiently locked or unreachable."""
 
 
 LEGACY_TOKEN = paths.REAL_HOME / ".config" / "colab-cli" / "token.json"
@@ -99,9 +137,8 @@ def run(account: str, args: Sequence[str], *, timeout: float | None = 300, captu
         env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     """Run `colab <args>` for an account. Non-interactive calls get stdin=/dev/null,
     so a missing login fails fast instead of waiting for an auth code."""
-    if not interactive and args and args[0] not in NO_AUTH_COMMANDS and not signed_in(account):
-        raise ColabError(f"account '{account}' is not signed in; run `rcx auth login {account}` "
-                         "in your own terminal")
+    if not interactive and args and args[0] not in NO_AUTH_COMMANDS:
+        _require_signed_in(account)
     cmd = base_cmd(account) + list(args)
     try:
         res = subprocess.run(
@@ -213,9 +250,7 @@ def exec_code(account: str, session: str, code: str, *, timeout: float = 180,
     """Run short Python code on the runtime via `colab exec`, retrying hung cold-kernel startups."""
     last_err = ""
     for attempt in range(max(1, retries)):
-        if not signed_in(account):
-            raise ColabError(f"account '{account}' is not signed in; run `rcx auth login {account}` "
-                             "in your own terminal")
+        _require_signed_in(account)
         cmd = base_cmd(account) + ["exec", "-s", session, "--timeout", str(max(15, min(int(timeout), 90)))]
         try:
             res = subprocess.run(cmd, input=code, text=True, capture_output=True,
@@ -524,8 +559,7 @@ def _probe_cmd() -> list[str]:
 def ccu_info(account: str, timeout: float = 90) -> dict:
     """Raw provider record: currentBalance, consumptionRateHourly, assignmentsCount,
     eligibleGpus, ineligibleGpus, eligibleTpus (provider-reported)."""
-    if not signed_in(account):
-        raise ColabError(f"account '{account}' is not signed in")
+    _require_signed_in(account)
     try:
         res = subprocess.run(_probe_cmd(), env=colab_env(account), capture_output=True, text=True,
                              stdin=subprocess.DEVNULL, timeout=timeout)
@@ -573,3 +607,139 @@ def accelerator_eligible(info: dict | None, accelerator: str) -> bool | None:
     if acc in {x.upper() for x in info.get("ineligibleGpus", []) + info.get("ineligibleTpus", [])}:
         return False
     return acc in {x.upper() for x in info.get("eligibleGpus", []) + info.get("eligibleTpus", [])}
+
+
+def _adopt_cmd() -> list[str] | None:
+    override = os.environ.get("RCX_ADOPT_HELPER")
+    if override:
+        return shlex.split(override)
+    # Test suites override RCX_COLAB_BIN with fake_colab.py; fall back to local sessions.json adoption there.
+    if os.environ.get("RCX_COLAB_BIN"):
+        return None
+    py = paths.VENV / "bin" / "python"
+    if not py.exists():
+        return None
+    return [str(py), "-I", "-m", "rcx.adopt_session"]
+
+
+def unmanaged_assignments(
+    account: str,
+    *,
+    accelerator: str | None = None,
+    high_mem: bool = False,
+    exclude_endpoints: set[str] | None = None,
+) -> list[Assignment]:
+    """Return live server-side assignments not registered in local sessions.json (name == '?')."""
+    want = accelerator.upper() if accelerator else None
+    if want == "NONE":
+        want = "CPU"
+    excl = exclude_endpoints or set()
+    out: list[Assignment] = []
+    for a in sessions(account):
+        if a.name != "?" or a.endpoint in excl:
+            continue
+        acc = hardware_to_accelerator(a.hardware)
+        if want and acc != want:
+            continue
+        if high_mem and acc in ("CPU", "T4", "A100") and "HIGH" not in (a.shape or "").upper():
+            continue
+        out.append(a)
+    return out
+
+
+def adopt_assignment(
+    account: str,
+    session_name: str,
+    *,
+    endpoint: str | None = None,
+    accelerator: str | None = None,
+    high_mem: bool = False,
+    exclude_endpoints: set[str] | None = None,
+    timeout: float = 60.0,
+) -> dict:
+    """Adopt a live server-side assignment into this account's sessions.json under `session_name`.
+
+    Uses the private venv helper (official `colab_cli` client + `StateStore`) on real installations
+    so runtime proxy tokens never appear on stdout or in logs. Falls back to `colab sessions` +
+    local `sessions.json` when running against the fake test CLI.
+    """
+    _require_signed_in(account)
+    cfg = paths.sessions_file(account)
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cmd = _adopt_cmd()
+    if cmd is not None:
+        full_cmd = [*cmd, "--config", str(cfg), "--session", session_name]
+        if endpoint:
+            full_cmd += ["--endpoint", endpoint]
+        if accelerator:
+            full_cmd += ["--accelerator", accelerator]
+        if high_mem:
+            full_cmd.append("--high-mem")
+        for ep in sorted(exclude_endpoints or ()):
+            full_cmd += ["--exclude-endpoint", ep]
+        try:
+            res = subprocess.run(
+                full_cmd, env=colab_env(account), capture_output=True, text=True,
+                stdin=subprocess.DEVNULL, timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise ColabError(f"adopt-session timed out for {account}") from e
+        except OSError as e:
+            raise ColabError(f"adopt-session could not run: {e}") from e
+        if res.returncode != 0:
+            raise ColabError(f"adopt-session failed for {account}: {_tail(res.stderr or res.stdout, 3)}")
+        try:
+            return json.loads(res.stdout.strip().splitlines()[-1])
+        except (json.JSONDecodeError, IndexError) as e:
+            raise ColabError(f"adopt-session returned invalid JSON for {account}") from e
+
+    # Fallback path (test harness with fake_colab.py): match via `colab sessions` and update sessions.json.
+    excl = set(exclude_endpoints or ())
+    want = accelerator.upper() if accelerator else None
+    if want == "NONE":
+        want = "CPU"
+    try:
+        local = json.loads(cfg.read_text() or "{}") if cfg.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        local = {}
+    stored_eps = {v.get("endpoint") for v in local.values() if isinstance(v, dict) and v.get("endpoint")}
+    chosen: Assignment | None = None
+    for a in sessions(account):
+        acc = hardware_to_accelerator(a.hardware)
+        if endpoint:
+            if a.endpoint != endpoint:
+                continue
+            if a.endpoint in excl:
+                return {"adopted": False, "reason": f"endpoint {endpoint} is excluded"}
+            if want and acc != want:
+                return {"adopted": False, "reason": f"endpoint {endpoint} is {acc}, expected {want}"}
+            chosen = a
+            break
+        if a.endpoint in excl or a.endpoint in stored_eps or a.name != "?":
+            continue
+        if want and acc != want:
+            continue
+        if high_mem and acc in ("CPU", "T4", "A100") and "HIGH" not in (a.shape or "").upper():
+            continue
+        chosen = a
+        break
+    if chosen is None:
+        return {"adopted": False, "reason": "no matching unmanaged server assignment found"}
+    acc_val = hardware_to_accelerator(chosen.hardware)
+    local[session_name] = {
+        "name": session_name,
+        "token": "adopted",
+        "url": "adopted",
+        "endpoint": chosen.endpoint,
+        "variant": chosen.variant or ("GPU" if acc_val != "CPU" else "DEFAULT"),
+        "accelerator": "NONE" if acc_val == "CPU" else acc_val,
+        "machine_shape": "HIGH_RAM" if "HIGH" in (chosen.shape or "").upper() else "STANDARD",
+    }
+    cfg.write_text(json.dumps(local, indent=2))
+    return {
+        "adopted": True,
+        "endpoint": chosen.endpoint,
+        "accelerator": acc_val,
+        "variant": local[session_name]["variant"],
+        "machine_shape": local[session_name]["machine_shape"],
+    }

@@ -39,6 +39,11 @@ def _job_args(p: argparse.ArgumentParser, sweep: bool = False) -> None:
     g.add_argument("--capacity-wait", type=float, default=None, metavar="MIN",
                    help="retry transient Colab allocation failures for up to MIN minutes "
                         "(default [capacity] wait_minutes; 0 = one pass over the allowed accelerators)")
+    g.add_argument("--adopt", dest="adopt_existing", action="store_true",
+                   help="adopt an existing unmanaged live Colab runtime (e.g. connected in Colab Web UI) "
+                        "matching the requested accelerator instead of waiting on /tun/m/assign")
+    g.add_argument("--endpoint", dest="adopt_endpoint", default=None,
+                   help="adopt a specific live Colab runtime endpoint id (implies --adopt)")
     g.add_argument("--account", default=None,
                    help="account alias (default: configured default/primary); non-primary requires explicit selection")
     g.add_argument("--accounts", default=None,
@@ -124,6 +129,8 @@ def _spec_from(args, runs: list[dict]):
         ram_gb=args.ram_gb, needs_cuda=args.needs_cuda, stop_on_failure=not args.continue_on_failure,
         schedule_mode=getattr(args, "schedule_mode", None), authorized_accounts=auth_accts,
         priority=int(getattr(args, "priority", 50)), queue_if_busy=bool(getattr(args, "enqueue", False)),
+        adopt_existing=bool(getattr(args, "adopt_existing", False) or getattr(args, "adopt_endpoint", None)),
+        adopt_endpoint=getattr(args, "adopt_endpoint", None),
     )
 
 
@@ -758,6 +765,16 @@ def cmd_wait(args) -> int:
     return 0 if state == "succeeded" else (0 if state not in jobs.TERMINAL else 1)
 
 
+def cmd_adopt(args) -> int:
+    from rcx import jobs
+
+    res = jobs.adopt(args.job, account=args.account, endpoint=args.endpoint)
+    if not _json(args, res):
+        print(f"rcx: requested adoption of {res['account']}/{res['endpoint']} ({res['accelerator']}) "
+              f"for job {res['job_id']}; engine will attach within seconds")
+    return 0
+
+
 def cmd_stop(args) -> int:
     from rcx import jobs, ledger
 
@@ -1196,6 +1213,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("job")
     s.add_argument("--timeout", type=float, default=540)
     s.set_defaults(func=cmd_wait)
+    s = sub.add_parser("adopt", help="attach an existing unmanaged Colab runtime (e.g. Web UI) to a waiting job")
+    s.add_argument("job", help="waiting or provisioning job id")
+    s.add_argument("--account", default=None, help="account alias holding the live runtime")
+    s.add_argument("--endpoint", default=None, help="specific Colab endpoint id to adopt")
+    s.set_defaults(func=cmd_adopt)
     s = sub.add_parser("stop", help="graceful stop (or --now)")
     s.add_argument("job")
     s.add_argument("--now", action="store_true")
@@ -1308,7 +1330,7 @@ def build_parser() -> argparse.ArgumentParser:
 JSON_COMMANDS = (
     "doctor", "accounts", "capacity", "queue", "config", "mcp",
     "auth", "usage", "budget", "gpus", "plan", "run", "sweep", "jobs", "status", "wait",
-    "stop", "resume", "pull", "runs", "grants", "repo", "snapshot", "storage", "data", "drive", "reap",
+    "adopt", "stop", "resume", "pull", "runs", "grants", "repo", "snapshot", "storage", "data", "drive", "reap",
 )
 
 
