@@ -1,5 +1,6 @@
 """A small in-memory Google Drive v3 HTTP server for tests: folder/file metadata, list queries, resumable uploads
-(create and replace) and Google-computed sha256. Only bearer tokens in `tokens` are accepted."""
+(create and replace), trashing and Google-computed sha256. Only bearer tokens in `tokens` are accepted.
+`fail()` injects error answers (rate limits, 5xx, 308 without Range, errors after the request took effect)."""
 from __future__ import annotations
 
 import hashlib
@@ -21,6 +22,7 @@ class FakeDrive:
         self.sessions: dict[str, dict] = {}
         self.ids = itertools.count(1)
         self.lock = threading.Lock()
+        self.faults: list[dict] = []
         fake = self
 
         class H(BaseHTTPRequestHandler):
@@ -28,6 +30,9 @@ class FakeDrive:
                 pass
 
             def _send(self, code, body=None, headers=None):
+                f, self._apply = getattr(self, "_apply", None), None
+                if f is not None:   # the request took effect, but the client sees the injected error
+                    code, body, headers = f["code"], f["body"], f["headers"]
                 data = json.dumps(body).encode() if body is not None else b""
                 self.send_response(code)
                 for k, v in (headers or {}).items():
@@ -45,7 +50,14 @@ class FakeDrive:
                 if tok not in fake.tokens:
                     self._send(401, {"error": {"message": "bad token"}})
                     return False
-                return True
+                with fake.lock:
+                    f = fake._fault(self.command, self.path)
+                if f is None or f["apply"]:
+                    self._apply = f
+                    return True
+                self._body()
+                self._send(f["code"], f["body"], f["headers"])
+                return False
 
             def do_GET(self):
                 if not self._auth():
@@ -89,11 +101,16 @@ class FakeDrive:
                 if not self._auth():
                     return
                 u = urlparse(self.path)
-                self._body()
+                body = self._body()
                 m = re.fullmatch(r"/upload/drive/v3/files/([^/]+)", u.path)
+                meta_m = re.fullmatch(r"/drive/v3/files/([^/]+)", u.path)
                 with fake.lock:
                     if m and m.group(1) in fake.items:
                         return self._session(m.group(1), {})
+                    if meta_m and meta_m.group(1) in fake.items:
+                        meta = json.loads(body) if body else {}
+                        fake.items[meta_m.group(1)].update({k: meta[k] for k in ("name", "trashed") if k in meta})
+                        return self._send(200, {"id": meta_m.group(1)})
                 self._send(404, {"error": {"message": "unknown"}})
 
             def _session(self, fid, meta):
@@ -116,8 +133,8 @@ class FakeDrive:
                     m = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", rng)
                     if m and int(m.group(1)) == len(s["data"]):
                         s["data"] += data
-                    if len(s["data"]) < s["total"]:
-                        return self._send(308, None, {"Range": f"bytes=0-{len(s['data']) - 1}"})
+                    if len(s["data"]) < s["total"]:   # like Google: no Range header while nothing is held
+                        return self._send(308, None, {"Range": f"bytes=0-{len(s['data']) - 1}"} if s["data"] else {})
                     fid = s["fid"] or fake.new(s["meta"])
                     fake.blobs[fid] = s["data"]
                     it = fake.items[fid]
@@ -129,6 +146,30 @@ class FakeDrive:
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def fail(self, method: str, path: str, code: int, body: dict | None = None, headers: dict | None = None, *,
+             times: int = 1, skip: int = 0, apply: bool = False) -> None:
+        """Answer the next `times` `method` requests whose path matches regex `path` (after letting `skip` of them
+        through) with `code`. apply=True processes the request first: the error reaches the client only."""
+        with self.lock:
+            self.faults.append({"method": method, "path": re.compile(path), "code": code, "body": body,
+                                "headers": headers or {}, "times": times, "skip": skip, "apply": apply})
+
+    def _fault(self, method: str, path: str) -> dict | None:
+        for f in self.faults:
+            if f["method"] == method and f["path"].search(path):
+                if f["skip"]:
+                    f["skip"] -= 1
+                    return None
+                f["times"] -= 1
+                if f["times"] <= 0:
+                    self.faults.remove(f)
+                return f
+        return None
+
+    def named(self, name: str) -> list[dict]:
+        """Every non-trashed item called `name`."""
+        return [it for it in self.items.values() if it.get("name") == name and not it.get("trashed")]
 
     def new(self, meta: dict) -> str:
         fid = f"f{next(self.ids)}"
@@ -162,7 +203,7 @@ class FakeDrive:
         return "/".join(reversed(parts))
 
     def files(self) -> dict[str, bytes]:
-        return {self.path_of(fid): data for fid, data in self.blobs.items()}
+        return {self.path_of(fid): data for fid, data in self.blobs.items() if not self.items[fid].get("trashed")}
 
     def close(self):
         self.server.shutdown()
