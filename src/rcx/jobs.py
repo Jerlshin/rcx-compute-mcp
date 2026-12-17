@@ -568,7 +568,12 @@ def _plan_datasets(spec: JobSpec, acct: str, *, dry_run: bool = False) -> tuple[
                 raise SystemExit(f"rcx: dataset {e['ref']} is '{e['classification']}'; rcx never shares it with "
                                  "another account")
             email = config.account(acct).email
-            if _relay_planned():
+            if config.shared_primary_storage():
+                e["share"] = "primary-drive"
+                lines.append(f"   read by the {acct} runtime straight from the primary Drive (primary's short-lived "
+                             "token) or uploaded from this laptop, sha256-verified; nothing is shared with "
+                             f"{email}")
+            elif _relay_planned():
                 e["share"] = "relay"
                 lines.append(f"   uploaded from this laptop straight to the {acct} runtime (sha256-verified); "
                              f"nothing in the primary Drive is shared with {email}")
@@ -609,15 +614,37 @@ def _unattended_drive() -> str:
     return str((config.load().get("autonomy") or {}).get("unattended_drive", "relay"))
 
 
+def run_folder_names(repo: str, experiment: str | None, job_id: str) -> list[str]:
+    """A job's run folder in the ONE durable storage (the primary's My Drive), whichever account computed it:
+    <primary drive_root>/runs/<repo>/<experiment>/<job id>."""
+    return [config.account(config.storage_account()).drive_root, "runs", storage.slug(Path(repo).name),
+            storage.slug(experiment or "default"), job_id]
+
+
+def primary_vm_run_dir(repo: str, experiment: str | None, job_id: str) -> str:
+    """The run folder as a primary runtime with a Drive mount sees it (the canonical durable location)."""
+    return f"{paths.VM_DRIVE}/MyDrive/" + "/".join(run_folder_names(repo, experiment, job_id))
+
+
+def _drive_run_dir(account: str, repo: str, experiment: str | None, job_id: str, use_drive: bool) -> str | None:
+    """Where a runtime of `account` writes through a Drive MOUNT (which is always that account's OWN My Drive).
+    With shared primary storage only primary runtimes mount Drive: a non-primary mount would put checkpoints
+    into another account's (small) Drive instead of the primary's. Those runtimes use the Drive API with the
+    primary's token instead (laptop relay as the last resort)."""
+    acct = config.account(account)
+    if not use_drive or not acct.drive_root:
+        return None
+    if account != config.storage_account() and config.shared_primary_storage():
+        return None
+    return (f"{paths.VM_DRIVE}/MyDrive/{acct.drive_root}/runs/{storage.slug(Path(repo).name)}/"
+            f"{storage.slug(experiment or 'default')}/{job_id}")
+
+
 def _write_remote_job(j: dict, requirements: str | None) -> None:
     spec: JobSpec = j["spec"]
-    acct = config.account(j["account"])
     remote_dir = f"{REMOTE_ROOT}/{j['id']}"
-    repo_slug = storage.slug(Path(snapshot.repo_root(spec.repo)).name)
-    drive_run_dir = None
-    if spec.use_drive and acct.drive_root:
-        drive_run_dir = (f"{paths.VM_DRIVE}/MyDrive/{acct.drive_root}/runs/{repo_slug}/"
-                         f"{storage.slug(spec.experiment)}/{j['id']}")
+    drive_run_dir = _drive_run_dir(j["account"], str(snapshot.repo_root(spec.repo)), spec.experiment, j["id"],
+                                   spec.use_drive)
     datasets = []
     for name in spec.datasets:
         ds = storage.dataset_for_job(name, j["account"])
@@ -786,8 +813,11 @@ class Engine:
         wait_s = float((config.load().get("storage") or {}).get("dataset_sync_wait_minutes", 30)) * 60
         deadline = time.time() + wait_s
         out = {}
+        shared = self.acct != primary and config.shared_primary_storage()
         for ref in refs:
-            if self._relay():
+            if self._relay() or shared:
+                # No Drive mount on this runtime: it pulls the primary's verified cloud copy through the Drive API
+                # when that copy is complete, otherwise the laptop uploads the registered files.
                 d = storage.dataset_resolve(ref)
                 base = d["root"] / d["info"].get("path", f"datasets/{d['name']}/{d['version']}")
                 missing = [f["path"] for f in d["files"] or [] if not (base / f["path"]).is_file()]
@@ -869,7 +899,19 @@ class Engine:
             allowed_accts = approval.grant_accounts(appr.get("grant"))
             if allowed_accts is not None:
                 pool = [a for a in pool if a in allowed_accts]
+        primary = config.primary_account()
+        if any(a != primary for a in pool) and self._has_unshareable_data():
+            pool = [a for a in pool if a == primary]   # such data never goes to another account's runtime
         return pool or [self.acct]
+
+    def _has_unshareable_data(self) -> bool:
+        for ref in self.spec.get("datasets") or []:
+            try:
+                if storage.dataset_resolve(ref)["classification"] not in storage.SHAREABLE:
+                    return True
+            except (SystemExit, Exception):
+                return True     # unknown classification: be conservative
+        return False
 
     def _switch_account(self, new_acct: str, *, reason: str) -> None:
         """Seamlessly switch this job to a failover account that granted allocation, updating
@@ -890,18 +932,16 @@ class Engine:
         self.log(f"switched account {old_acct} -> {new_acct} ({reason})")
 
         # Rewrite remote job config with the winning account's Drive/dataset paths before upload.
-        acct_cfg = config.account(new_acct)
-        repo_slug = storage.slug(Path(self.job["repo"]).name)
         use_drive = bool(self.spec.get("use_drive", True))
-        drive_run_dir = (
-            f"{paths.VM_DRIVE}/MyDrive/{acct_cfg.drive_root}/runs/{repo_slug}/"
-            f"{storage.slug(self.spec.get('experiment', 'default'))}/{self.id}"
-            if use_drive and acct_cfg.drive_root else None
-        )
+        drive_run_dir = _drive_run_dir(new_acct, self.job["repo"], self.spec.get("experiment"), self.id, use_drive)
         datasets = [storage.dataset_for_job(name, new_acct) for name in (self.spec.get("datasets") or [])]
         primary = config.primary_account()
         force_relay = False
-        if datasets and new_acct != primary and not self._relay():
+        if new_acct != primary and config.shared_primary_storage():
+            # Shared primary storage: no mount on this runtime, so durability comes from the Drive API with the
+            # primary's token (or the laptop relay if that is unavailable), never from a required mount.
+            force_relay = True
+        elif datasets and new_acct != primary and not self._relay():
             from rcx import gdrive
             if gdrive.ready(primary) and gdrive.ready(new_acct):
                 if not self.prepare_datasets():
@@ -1786,7 +1826,7 @@ class Engine:
         expected = util.read_json(files_path, {}) or {}
         out = self.dir / "outputs"
         res = gdrive.download_folder(
-            self.acct, fid, out,
+            self.result.get("drive_api_account") or self._storage_acct(), fid, out,
             include_checkpoints=bool(self.spec.get("fetch_checkpoints")),
             max_mb=float(max_mb or 0),
             expected_files=expected,
@@ -1808,8 +1848,8 @@ class Engine:
         """Atomically & idempotently archive fetched outputs into the primary account's Drive."""
         drive_mounted = self.result.get("drive_mounted")
         primary = config.primary_account()
-        if self.acct == primary and (drive_mounted or self.result.get("drive_api")):
-            return None  # runner already put them on the primary Drive (mount or Drive API)
+        if self.result.get("drive_api") or (self.acct == primary and drive_mounted):
+            return None  # runner already put them on the primary Drive (Drive API from any account, or mount)
         root = storage.local_root(primary)
         if not root:
             return None
@@ -1844,22 +1884,33 @@ class Engine:
         return str(dst)
 
     # --------------------------------------------- runtimes without a Drive mount ----
+    def _storage_acct(self) -> str:
+        return config.storage_account()
+
+    def _may_use_primary_drive(self) -> bool:
+        """May this job's runtime write straight to the primary Drive through the Drive API? Always for a primary
+        runtime (when drive_api_upload is on); for any other account when shared primary storage is on."""
+        if not (config.load().get("autonomy") or {}).get("drive_api_upload", True):
+            return False
+        return self.acct == self._storage_acct() or config.shared_primary_storage()
+
     def setup_drive_api(self) -> bool:
-        """No Drive mount: let a PRIMARY-account runtime upload straight to the primary's Google Drive through
-        the Drive API (Google-internal bandwidth, no laptop in the data path). The runtime gets only a
-        short-lived access token, refreshed by this engine; never the refresh token or the client secret.
-        A secondary-account runtime NEVER gets primary credentials: it uses the relay."""
+        """No Drive mount: let the runtime (of ANY enabled account under shared primary storage) upload straight
+        to the primary's Google Drive through the Drive API (Google-internal bandwidth, no laptop in the data
+        path). The runtime gets only a short-lived access token for the primary, refreshed by this engine; never
+        the refresh token or the client secret. Compute account and storage account are independent."""
         from rcx import gdrive
 
-        acct_cfg = config.account(self.acct)
-        if self.acct != config.primary_account() or not acct_cfg.is_primary or not self.spec.get("use_drive", True):
+        store = self._storage_acct()
+        if not self.spec.get("use_drive", True) or not self._may_use_primary_drive():
             return False
-        if not (config.load().get("autonomy") or {}).get("drive_api_upload", True) or not gdrive.ready(self.acct):
+        if not gdrive.ready(store):
+            if self.acct != store:
+                self.log(f"Drive API access for the primary ({store}) is not set up (`rcx drive login {store}`); "
+                         "checkpoints use the laptop relay", "warn")
             return False
         try:
-            names = [config.account(self.acct).drive_root, "runs", storage.slug(Path(self.job["repo"]).name),
-                     storage.slug(self.spec.get("experiment", "default")), self.id]
-            fid = gdrive.run_folder(self.acct, names)
+            fid = gdrive.run_folder(store, run_folder_names(self.job["repo"], self.spec.get("experiment"), self.id))
             self._push_token()
             cfg = self.dir / "drive_api.json"
             cfg.write_text(json.dumps({"folder_id": fid, "base": gdrive.API.rsplit("/drive/v3", 1)[0]}))
@@ -1868,9 +1919,10 @@ class Engine:
         except Exception as e:
             self.log(f"Drive API upload not available ({e}); using the laptop relay", "warn")
             return False
-        self.phase("drive", drive_mounted=False, drive_api=True, drive_api_folder=fid)
+        self.phase("drive", drive_mounted=False, drive_api=True, drive_api_folder=fid, drive_api_account=store)
+        where = "" if self.acct == store else f" (compute on {self.acct}, storage in the primary Drive of {store})"
         self.log("runtime syncs directly with Google Drive (Drive API, short-lived token refreshed by this laptop); "
-                 "no laptop relay needed")
+                 f"no laptop relay needed{where}")
         return True
 
     def _prepare_drive_api_inputs(self) -> tuple[set[str], bool]:
@@ -1881,7 +1933,8 @@ class Engine:
 
         ds_on_drive: set[str] = set()
         resume_on_drive = False
-        if not self.result.get("drive_api") or not gdrive.ready(self.acct):
+        store = self._storage_acct()
+        if not self.result.get("drive_api") or not gdrive.ready(store):
             return ds_on_drive, resume_on_drive
         rj_path = self.dir / "remote_job.json"
         remote_job = json.loads(rj_path.read_text())
@@ -1902,11 +1955,9 @@ class Engine:
             old = ledger.get_job(old_id)
             old_fid = (old.get("result") or {}).get("drive_api_folder") if old else None
             try:
-                s = gdrive.session(self.acct)
+                s = gdrive.session(store)
                 if not old_fid and old:
-                    acct = config.account(self.acct)
-                    names = [acct.drive_root, "runs", storage.slug(Path(old["repo"]).name),
-                             storage.slug((old.get("spec") or {}).get("experiment", "default")), old["id"]]
+                    names = run_folder_names(old["repo"], (old.get("spec") or {}).get("experiment"), old["id"])
                     old_fid = gdrive.find_path(s, gdrive._get(s, "root", "id")["id"], names)
                 if old_fid:
                     found = gdrive.walk(s, old_fid)
@@ -1919,7 +1970,7 @@ class Engine:
                 self.log(f"resume Drive lookup fell back to laptop upload ({e})", "warn")
         if self.spec.get("stage_hf_cache") or self.spec.get("persist_hf_cache"):
             try:
-                hf_fid = gdrive.run_folder(self.acct, [config.account(self.acct).drive_root, "hf-cache", "hub"])
+                hf_fid = gdrive.run_folder(store, [config.account(store).drive_root, "hf-cache", "hub"])
                 remote_job["hf_cache_drive_folder_id"] = hf_fid
                 changed = True
             except Exception as e:
@@ -1935,10 +1986,12 @@ class Engine:
     def _push_token(self) -> None:
         from rcx import gdrive
 
-        # Defense in depth: secondary accounts must NEVER receive primary Drive API tokens.
-        if self.acct != config.primary_account() or not config.account(self.acct).is_primary:
-            raise PermissionError(f"refusing to push Drive API token to non-primary account {self.acct!r}")
-        tok = gdrive.access_token(self.acct, min_valid_s=2700)
+        # Defense in depth: with shared primary storage off (legacy isolation), non-primary runtimes never
+        # receive the primary's Drive token.
+        if not self._may_use_primary_drive():
+            raise PermissionError(f"refusing to push the primary's Drive API token to account {self.acct!r} "
+                                  "([autonomy] drive_api_all_accounts = false or drive_api_upload = false)")
+        tok = gdrive.access_token(self._storage_acct(), min_valid_s=2700)
         tmp = self.dir / ".drive_token.json"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
@@ -2188,13 +2241,22 @@ class Engine:
             out["verified"] = bool(files) and rb["missing"] == 0 and rb["mismatched"] == 0 \
                 and (rb.get("verified") or 0) >= len(files)
             out["method"] = "runtime read-back through the Drive mount"
-        if not files or not gdrive.ready(self.acct):
-            if self.result.get("drive_api"):
-                self.log("DURABLE COPY NOT VERIFIED: files.json or Drive API access unavailable", "error")
+        # Drive API uploads always go to the primary Drive; a mount writes to the runtime account's OWN Drive
+        # (only possible for non-primary runtimes in legacy isolation mode).
+        store = (self.result.get("drive_api_account") or self._storage_acct()) if self.result.get("drive_api") \
+            else self.acct
+        if not files or not gdrive.ready(store):
+            if have_files and not files:
+                out.update(verified=None, method="no run files were produced; nothing to persist")
+                self.result["persistence"] = out
+                self.log("no run files were produced; nothing to verify on Google Drive")
+            elif self.result.get("drive_api"):
+                why = "files.json missing on the runtime" if not have_files else \
+                    f"Drive API access for {store} unavailable (`rcx drive status`)"
+                self.log(f"DURABLE COPY NOT VERIFIED: {why}", "error")
             return
-        acct = config.account(self.acct)
-        names = [acct.drive_root, "runs", storage.slug(Path(self.job["repo"]).name),
-                 storage.slug(self.spec.get("experiment", "default")), self.id]
+        names = [config.account(store).drive_root,
+                 *run_folder_names(self.job["repo"], self.spec.get("experiment"), self.id)[1:]]
         manifest = [{"path": k, "size": m["bytes"], "sha256": m["sha256"]} for k, m in files.items()]
         rate = self.rate or self.result.get("rate") or budget.rate_for(self.job["accelerator"]).cu_per_hour
         spent = rate * (time.time() - (self.result.get("provisioned_at") or time.time())) / 3600
@@ -2205,7 +2267,7 @@ class Engine:
         done = False
         while True:
             try:
-                s = gdrive.session(self.acct)
+                s = gdrive.session(store)
                 fid = self.result.get("drive_api_folder")
                 if not fid:
                     fid = gdrive._get(s, "root", "id")["id"]
@@ -2311,7 +2373,7 @@ class Engine:
                 self.upload()
                 phase = "uploaded"
             if phase in ("uploaded", "drive"):
-                prefer_api = self._relay()
+                prefer_api = self._relay() or self.acct != self._storage_acct()
                 if prefer_api and not (self.result.get("drive_mounted") or self.result.get("drive_api")):
                     self.setup_drive_api()
                 if not self.result.get("drive_api"):
@@ -2441,15 +2503,17 @@ def pull_artifacts(job_id: str, *, checkpoints: bool = False, path_filter: str |
     acct = job.get("account") or config.primary_account()
     res = job.get("result") or {}
     expected = util.read_json(jd / "files.json", None) or util.read_json(out / "_rcx" / "files.json", {}) or {}
-    # 1. Prefer Google Drive API (works even if Drive for desktop is lagging or not synced).
-    drive_acct = acct if gdrive.ready(acct) else (config.primary_account() if gdrive.ready(config.primary_account()) else None)
+    # 1. Prefer Google Drive API (works even if Drive for desktop is lagging or not synced). Every job's durable
+    #    copy lives in the primary Drive, whichever account computed it (Drive API upload, relay or archive).
+    primary = config.storage_account()
+    api_acct = res.get("drive_api_account") or (primary if res.get("drive_api") else None)
+    drive_acct = primary if gdrive.ready(primary) else (acct if gdrive.ready(acct) else None)
     if drive_acct:
-        fid = res.get("drive_api_folder") if drive_acct == acct else None
+        fid = res.get("drive_api_folder") if api_acct and drive_acct == api_acct else None
         s = gdrive.session(drive_acct)
         if not fid and job.get("repo"):
-            acfg = config.account(drive_acct)
-            names = [acfg.drive_root, "runs", storage.slug(Path(job["repo"]).name),
-                     storage.slug((job.get("spec") or {}).get("experiment", "default")), job["id"]]
+            names = [config.account(drive_acct).drive_root,
+                     *run_folder_names(job["repo"], (job.get("spec") or {}).get("experiment"), job["id"])[1:]]
             fid = gdrive.find_path(s, gdrive._get(s, "root", "id")["id"], names)
         if fid:
             dl = gdrive.download_folder(drive_acct, fid, out, include_checkpoints=checkpoints,
@@ -2514,10 +2578,22 @@ def resume(job_id: str, *, max_hours: float | None = None, accelerator: str | No
     if not old:
         raise SystemExit(f"rcx: unknown job {job_id}")
     remote = json.loads((paths.RUNS / old["id"] / "remote_job.json").read_text())
-    if not remote.get("drive_run_dir"):
-        raise SystemExit("rcx: that job had no Drive run directory; there are no durable checkpoints to resume")
+    res = old.get("result") or {}
     spec = JobSpec(**{k: v for k, v in old["spec"].items() if k in JobSpec.__dataclass_fields__})
-    spec.resume_from = remote["drive_run_dir"]
+    if not spec.use_drive:
+        raise SystemExit("rcx: that job ran with --no-drive; there are no durable checkpoints to resume")
+    # Durable checkpoints live in the primary storage whichever account computed the job: a primary mount
+    # (drive_run_dir), the Drive API run folder, or the laptop relay archive. The runtime of the new job pulls
+    # them through the Drive API or gets them uploaded from the laptop; the path below is where a primary mount
+    # sees them.
+    durable = bool(remote.get("drive_run_dir") or res.get("drive_api_folder") or res.get("relay")
+                   or res.get("primary_copy"))
+    if not durable:
+        raise SystemExit("rcx: that job has no durable copy in the primary storage (no Drive run folder, Drive "
+                         "API folder or relay archive); there are no checkpoints to resume")
+    on_primary_mount = remote.get("drive_run_dir") and old.get("account") == config.storage_account()
+    spec.resume_from = remote["drive_run_dir"] if on_primary_mount else \
+        primary_vm_run_dir(old["repo"], spec.experiment, old["id"])
     spec.resume_of = old["id"]
     spec.require_drive = True
     if account:
