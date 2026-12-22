@@ -52,6 +52,18 @@ The same suite runs on three systems in CI (`.github/workflows/ci.yml`), against
 - **Cleanup**: the reaper is off until you install it, acts on this machine's ledger only, and refuses a copied state.
 - **Paths**: names from manifests and archives are checked for traversal, drive letters, streams (`a:b`) and device names.
 
+## Installed on a real machine (2026-12-22, sanitized)
+
+Windows 11 x64 laptop, 12 GB NVIDIA GPU, ordinary user, no symlink privilege, no Drive for desktop.
+
+| Check | Result |
+|---|---|
+| `install.ps1`, first run and update; `rcx.exe`, guarded `colab.exe` on PATH | ok |
+| `rcx doctor`: official CLI 0.8.1, credential store, owner-only state, GPU and driver found | ok |
+| Credential Manager round trip with values up to 9000 bytes, nothing left behind | ok |
+| Local run on the CUDA target | started; that Python had no PyTorch, so CUDA itself was **not** exercised |
+| Google sign-in, Drive API, Colab allocation | **not run**: they need the account owner |
+
 ## Not covered
 
 Live Colab and Drive results on Windows are recorded in [VERIFICATION.md](VERIFICATION.md) once an account is signed in.
