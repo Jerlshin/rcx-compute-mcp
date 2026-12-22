@@ -5,7 +5,8 @@ Lifecycle of a cloud job (each step is recorded in the ledger):
   snapshot -> mount Drive -> launch runner (busy kernel) -> monitor -> fetch
   artifacts -> copy to primary storage -> release runtime (colab stop)
 
-The engine (`rcx _execute JOB`) runs detached and keeps the machine from idle-sleeping (caffeinate on macOS, a power request on Windows). It is
+The engine (`rcx _execute JOB`) runs detached and keeps the machine from
+idle-sleeping (caffeinate on macOS, a power request on Windows). It is
 idempotent: if it dies, `rcx reap` (or `rcx monitor JOB`) restarts it and it
 continues from the recorded phase instead of provisioning again.
 """
@@ -722,7 +723,8 @@ def _write_remote_job(j: dict, requirements: str | None) -> None:
     job = {
         "job_id": j["id"], "remote_dir": remote_dir, "snapshot_parts": parts,
         "snapshot_sha256": snap_hasher.hexdigest(), "snapshot_hash": j["snap_hash"],
-        "runs": [{k: v for k, v in r.items() if k != "argv"} for r in spec.runs], "env_mode": spec.env_mode, "keep_frameworks": spec.keep_frameworks,
+        "runs": [{k: v for k, v in r.items() if k != "argv"} for r in spec.runs],
+        "env_mode": spec.env_mode, "keep_frameworks": spec.keep_frameworks,
         "requirements": requirements, "setup": spec.setup, "datasets": datasets,
         "resume_from": spec.resume_from, "drive_run_dir": drive_run_dir, "require_drive": spec.require_drive,
         "max_hours": j["hours"], "grace_s": 120, "sync_minutes": float(b["checkpoint_sync_minutes"]),

@@ -4,7 +4,7 @@ Anything that provisions a Colab runtime (and therefore burns compute units)
 needs one of:
   1. a matching, unexpired, HMAC-signed grant created earlier by the human
      (`rcx approve ...`): a bounded, pre-approved batch;
-  2. a human click on a native dialog (macOS or Windows) (preferred: an agent's shell tool
+  2. a human click on a native dialog of macOS or Windows (preferred: an agent's shell tool
      can't answer it through stdin);
   3. a typed confirmation on a real terminal when no GUI is available and the
      process is not running under a coding agent.

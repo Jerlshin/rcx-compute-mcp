@@ -113,7 +113,8 @@ def mount_identity(account: str) -> tuple[bool | None, str]:
                 return True, "the Drive API confirms the folder's file id for this account"
             return False, f"the mounted folder is not owned by {email}"
         except gdrive.DriveError as e:
-            if e.status == 404:
+            sees_all = any(x.rsplit("/", 1)[-1] in ("drive", "drive.readonly") for x in gdrive.scopes_for(account))
+            if e.status == 404 and sees_all:        # a drive.file token cannot see files other apps made
                 return False, f"the Drive API of {email} does not know the mounted folder: it is another account's Drive"
     if any(m.resolve() == local_mount(account).resolve() for m in host.drive_mounts(email)):
         return True, "Drive for desktop records this mount for the account"
