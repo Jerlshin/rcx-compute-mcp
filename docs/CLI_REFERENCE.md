@@ -41,7 +41,7 @@ and scrubbed through `util.redact_obj()` to prevent accidental secret exposure.
 
 | Command | Description | JSON Support |
 |---|---|---|
-| `rcx capacity [--live] [--accelerator ACC]` | Unified fleet inventory: per-account status, local Apple Silicon capabilities, queue/reservation summary, and observability-only non-transferable CU aggregate | `--json` |
+| `rcx capacity [--live] [--accelerator ACC]` | Unified fleet inventory: per-account status, local capabilities, queue/reservation summary, and observability-only non-transferable CU aggregate | `--json` |
 | `rcx plan [opts] -- CMD` | Explainable routing + scheduling plan (selected account, accelerator order, score breakdown, policy checks, worst-case CU, no side effects) | `--json` |
 | `rcx run [opts] -- CMD` | Submit local or cloud job (`--target auto\|cpu\|mps\|mlx\|colab`, `--gpu auto\|T4\|L4\|A100\|G4\|H100\|V5E1\|V6E1`, `--fallback-gpu ...`, `--account ALIAS`, `--accounts A,B`, `--schedule-mode MODE`, `--priority 0..100`, `--queue`, `--adopt`, `--endpoint EP`, `--max-hours H`, `--budget-cu C`, `--data REF`, `--wait`, `--dry-run`) | `--json` |
 | `rcx adopt JOB [--account ALIAS] [--endpoint EP]` | Opt-in handoff of an existing live unmanaged Colab runtime (e.g., Web UI) to a waiting or provisioning job | `--json` |
@@ -95,7 +95,7 @@ and scrubbed through `util.redact_obj()` to prevent accidental secret exposure.
 | `rcx snapshot [--show]` | Preview exact files, exclusions, and SHA-256 manifest that would be uploaded | `--json` |
 | `rcx doctor [--live]` | Whole-system health, registry validation, breakers, queue, storage, Drive API, and skills diagnostics | `--json` |
 | `rcx reap [--dry-run] [--quiet]` | Stop idle RCX-owned runtimes, report unmanaged orphans, restart dead engines, reclaim stale reservations/queue claims, and inspect disabled accounts with open runtimes | — |
-| `rcx reaper status\|install\|uninstall` | Manage the macOS LaunchAgent (`com.user.research-compute.reaper`) | — |
+| `rcx reaper status\|install\|uninstall` | Run `rcx reap` periodically: LaunchAgent `com.user.research-compute.reaper` on macOS, a Task Scheduler task on Windows | — |
 
 ---
 
@@ -108,6 +108,8 @@ and scrubbed through `util.redact_obj()` to prevent accidental secret exposure.
 | `rcx data list\|verify NAME` | List registered datasets or verify primary cloud SHA-256 checksums and recorded shares | `--json` |
 | `rcx data share NAME --to ACCOUNT` | Grant least-privilege Viewer share on one dataset version + verified shortcut on target secondary account | — |
 | `rcx data unshare NAME --to ACCOUNT` | Revoke Viewer share and delete shortcut on target secondary account | — |
+| `rcx data restore NAME[@VERSION] DEST` | Download a registered dataset and verify count, size and SHA-256; resumable; never overwrites other content | `--json` |
+| `rcx host [claim [--registry]]` | This machine: devices, credential store, storage mode, registry writer; `claim` takes over a moved state directory or the registry | `--json` |
 | `rcx drive setup\|login\|logout\|status` | Configure per-account Personal-mode Drive API OAuth client and token in Keychain | `--json` |
 
 ---

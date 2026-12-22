@@ -50,7 +50,7 @@ backup in `state/config-backups/`:
 
 ```bash
 rcx config rollback --json                     # restores the latest backup after validation
-rcx config rollback --from state/config-backups/config-<ts>.toml --json
+rcx config rollback --backup state/config-backups/config-<ts>.toml --json
 ```
 
 ### Code rollback

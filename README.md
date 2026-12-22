@@ -4,12 +4,12 @@
 
 **Hybrid Local & Multi-Account Google Colab Compute Orchestrator**
 
-*Run ML training, fine-tuning, sweeps, and batch inference from any local repository on Apple Silicon or Google Colab GPUs/TPUs—with official Colab Public API LRO allocation, hard budget guardrails, durable checkpoints, and SHA-256 verified artifacts.*
+*Run ML training, fine-tuning, sweeps, and batch inference from any local repository on Apple Silicon, a Windows NVIDIA GPU, or Google Colab GPUs/TPUs—with official Colab Public API LRO allocation, hard budget guardrails, durable checkpoints, and SHA-256 verified artifacts.*
 
 [![CI](https://github.com/Jerlshin/rcx-compute-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Jerlshin/rcx-compute-mcp/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Jerlshin/rcx-compute-mcp?display_name=tag&sort=semver)](https://github.com/Jerlshin/rcx-compute-mcp/releases)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![macOS Apple Silicon](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-000000?logo=apple&logoColor=white)](#requirements)
+[![macOS and Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-000000?logo=apple&logoColor=white)](#requirements)
 [![Interfaces](https://img.shields.io/badge/interface-CLI%20%7C%20JSON%20%7C%20MCP-0A7EA4)](docs/CLI_REFERENCE.md)
 
 [Features](#key-capabilities) · [Quick Start](#quick-start) · [Colab Public API](#fast-headless-gpus-via-colab-public-api) · [Architecture](#architecture) · [Workflows](#common-workflows) · [Security](#security-boundaries) · [Documentation](#documentation)
@@ -20,7 +20,7 @@
 
 ## Overview
 
-`rcx` turns any local Git repository into a reproducible, budget-safe compute client across **local Apple Silicon (`CPU` / `MPS` / `MLX`)** and **1 to N Google Colab accounts (`T4`, `L4`, `A100`, `G4`, `H100`, `TPU v5e-1`, `v6e-1`)**.
+`rcx` turns any local Git repository into a reproducible, budget-safe compute client across **your own machine (Apple Silicon `CPU` / `MPS` / `MLX`, or Windows `CPU` / `CUDA`)** and **1 to N Google Colab accounts (`T4`, `L4`, `A100`, `G4`, `H100`, `TPU v5e-1`, `v6e-1`)**.
 
 Whether driven directly by researchers and ML engineers in a terminal, automated in shell pipelines, or invoked over structured `--json` / optional stdio MCP (`rcx mcp serve`), `rcx` enforces a single consistent lifecycle:
 
@@ -47,7 +47,7 @@ Whether driven directly by researchers and ML engineers in a terminal, automated
 
 ## Requirements
 
-- **macOS on Apple Silicon** (uses login Keychain for per-account credential isolation, `caffeinate`, and optional native approval dialogs)
+- **macOS on Apple Silicon** (login Keychain for per-account credential isolation, `caffeinate`, optional native approval dialogs), or **Windows 10/11 x64** (Credential Manager, Task Scheduler; see [docs/WINDOWS.md](docs/WINDOWS.md))
 - **[uv](https://docs.astral.sh/uv/getting-started/installation/)** (installs Python 3.12 automatically if needed)
 - **One or more Google accounts** with Colab compute units (e.g., Google AI Pro)
 - *Optional (recommended):* [Google Drive for desktop](https://www.google.com/drive/download/) signed in as the `primary` account for authoritative dataset & artifact storage
@@ -158,14 +158,14 @@ Configuring `quota_project` per account (via `rcx public-api setup`) enables `rc
 
 ```mermaid
 flowchart LR
-    subgraph Local["Local Machine (macOS Apple Silicon)"]
+    subgraph Local["Local Machine (macOS or Windows)"]
         U["Researchers · Scripts · Coding Agents"] -->|"rcx CLI · --json · optional MCP"| CORE["rcx Core<br/>registry · inventory · scheduler<br/>queue · budget · resilience · engine"]
         CORE --> LOC["Local Runner<br/>CPU · MPS · MLX"]
         CORE --> PUB["Colab Public API Helper<br/>(colaboratory.googleapis.com LRO<br/>per-account x-goog-user-project)"]
         CORE --> TUN["Guarded Colab CLI<br/>(google-colab-cli 0.8.1,<br/>isolated Keychain profile per alias)"]
         CORE --> DRV["Drive API Client<br/>(Personal-mode OAuth per alias)"]
         CORE --> DB[("ledger.sqlite (WAL)<br/>jobs · reservations · queue<br/>breakers · health · decisions")]
-        KC[("macOS Login Keychain<br/>isolated per-account tokens")] -.-> PUB & TUN & DRV
+        KC[("OS credential store<br/>isolated per-account tokens")] -.-> PUB & TUN & DRV
         DFS["Google Drive for Desktop<br/>(primary account only)"]
     end
     subgraph Google["Google Cloud & Colab"]
@@ -291,7 +291,7 @@ rcx mcp serve
 | Humans & Shell Scripts | Direct `rcx` CLI (`--json` on every operational command) |
 | MCP Clients | `rcx mcp serve` (stdio JSON-RPC) |
 | Coding Agent Skills | `rcx skills install` links `research-compute` + `colab-operator` skills into configured `[agents] skill_dirs` |
-| Local Compute | Apple Silicon `CPU`, `MPS`, `MLX` in the repository's own environment |
+| Local Compute | Apple Silicon `CPU`, `MPS`, `MLX`, or Windows `CPU` and NVIDIA `CUDA`, in the repository's own environment |
 | Google Colab | `T4`, `L4`, `A100` (Standard & High-RAM), `G4`, `H100`, `TPU v5e-1`, `v6e-1` (as entitled) |
 
 </details>
@@ -334,7 +334,7 @@ gitleaks detect --no-git --source . --redact
 
 ## Known Limitations
 
-- **macOS only:** relies on login Keychain, `caffeinate`, optional `osascript` dialogs, and Drive for desktop paths.
+- **macOS and Windows hosts:** Linux runs the test suite but is not a supported desktop host. Budgets are per machine when several machines share accounts ([docs/WINDOWS.md](docs/WINDOWS.md#a-mac-and-a-pc-with-the-same-accounts)).
 - **Sub-unit CU reporting:** Colab reports account CU balances as integers; sub-unit costs are calculated from observed provider burn rate × wall time.
 - **Declared monthly quotas:** Google does not expose monthly CU grants or renewal dates via API; configure them manually if desired.
 - **Drive API token refresh:** Direct Drive uploads (from any account's runtime) refresh a 1-hour access token from the laptop; while the laptop sleeps the runtime keeps files locally and catches up after reconnecting. The laptop relay (~2.4 MB/s) is only used without primary Drive API access.
