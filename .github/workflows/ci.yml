@@ -33,8 +33,8 @@ jobs:
         run: |
           uv venv --python 3.12 venv
           bin=$PWD/venv/bin; [ "$RUNNER_OS" = Windows ] && bin=$PWD/venv/Scripts
-          uv pip sync --python "$bin/python" requirements.lock
-          uv pip install --python "$bin/python" "pytest>=8" "pytest-xdist>=3.6"
+          uv pip sync --python venv requirements.lock
+          uv pip install --python venv "pytest>=8" "pytest-xdist>=3.6"
           # tests/fake_colab.py (the fake Colab CLI and VM) runs via `python3` from PATH: use the 3.12 venv,
           # as Colab runtimes do, not the runner image's system Python
           if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$bin" >> "$GITHUB_PATH"; else echo "$bin" >> "$GITHUB_PATH"; fi

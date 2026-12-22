@@ -549,7 +549,7 @@ def test_reaper_interval_has_a_floor():
 def test_mcp_stdio_is_one_json_line_per_reply_in_utf8():
     p = subprocess.run([sys.executable, "-X", "utf8", "-c", f"import sys; sys.path.insert(0, {SRC!r})\n"
                         "from rcx import mcp_server; mcp_server.serve()"],
-                       input='{"jsonrpc":"2.0","id":"ü","method":"ping"}\nnot json\n'.encode(), capture_output=True)
+                       input='\ufeff{"jsonrpc":"2.0","id":"ü","method":"ping"}\nnot json\n'.encode(), capture_output=True)
     lines = p.stdout.split(b"\n")
     assert b"\r" not in p.stdout and len(lines) == 3 and lines[2] == b""
     assert json.loads(lines[0])["id"] == "ü" and json.loads(lines[1])["error"]["code"] == -32700
