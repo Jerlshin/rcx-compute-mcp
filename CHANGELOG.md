@@ -7,6 +7,25 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Native Windows support (ADR-008, [docs/WINDOWS.md](docs/WINDOWS.md)).** `install.ps1`, `rcx.exe` and the guarded
+  `colab.exe`, tokens in Windows Credential Manager, Task Scheduler reaper, owner-only ACLs. No WSL, no admin rights.
+- **Local CUDA target** (`--target cuda`, `[routing] local_cuda_gb`). The job's own Python must compute on the GPU before
+  the job starts. A failed local run is never moved to the cloud.
+- **Storage without Drive for desktop**: with Drive API access, `rcx storage init` and `rcx data` work without a mount.
+  Uploads are resumable and registered only after Google's SHA-256 values match.
+- `rcx data restore NAME DEST`: verified by count, size and SHA-256, resumable, never overwrites other content.
+- `rcx host`: devices, credential store, storage mode, registry writer. `rcx host claim [--registry]`.
+- `rcx storage` shows the account quota Google reports; transfers check quota and free disk space first.
+- `rcx skills uninstall`, `--local-shell`, `local_drive_mount = "auto"`.
+- CI runs the suite on macOS, Windows and Ubuntu, and tests the Windows installer.
+
+### Changed
+- Several machines can use the same accounts safely: a runtime running another machine's job is not adopted, a copied state
+  directory manages nothing, and the dataset registry has one writer. An existing installation stays the writer.
+- A recorded engine pid counts only together with the process start time.
+- `rcx reaper install` refuses intervals below 300 seconds.
+
 ## [1.2.0] - 2026-12-17
 
 ### Changed

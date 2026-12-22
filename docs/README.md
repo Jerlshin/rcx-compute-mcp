@@ -1,11 +1,11 @@
 # rcx reference
 
-A system-wide hybrid compute layer for an Apple Silicon Mac. It works the same way from every
+A system-wide hybrid compute layer for an Apple Silicon Mac or a Windows PC ([WINDOWS.md](WINDOWS.md), [PORTABILITY.md](PORTABILITY.md)). It works the same way from every
 repository and every agent: Claude Code (any number of account configurations), Codex and the
 Antigravity CLI (one or more accounts).
 
 Each workload runs in one of two places:
-- **locally**: Apple Silicon CPU, MPS or MLX;
+- **locally**: Apple Silicon CPU, MPS or MLX, or Windows CPU or CUDA;
 - **on Google Colab**: GPUs and TPUs through the **official Google Colab CLI** (`google-colab-cli`
   0.8.1), billed independently against **any number of separately signed-in Google accounts** (1, 2,
   4, 10+), with one designated authoritative primary storage account.
@@ -135,7 +135,7 @@ None of these downloads a large model or dataset. Each uses only the repo's own 
 ~/.research-compute/
   bin/rcx, bin/colab        launchers (linked from ~/.local/bin)
   venv/                     private Python 3.12 + google-colab-cli 0.8.1 (nothing installed globally)
-  src/rcx/                  the orchestrator   src/rcx_keyring/  per-account Keychain backend
+  src/rcx/                  the orchestrator   src/rcx_keyring/  per-account credential backend
   src/rcx/remote/runner.py  supervisor that runs on the Colab VM
   config.toml               accounts, budget policy, routing, storage (yours to edit)
   state/                    ledger.sqlite, signed grants, repo authorisations, profiles/, logs/,

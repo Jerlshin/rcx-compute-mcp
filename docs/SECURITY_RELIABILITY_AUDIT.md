@@ -135,5 +135,5 @@ documentation and runtime implementation:
 4. **Local-Only Reservations:** Atomic SQLite reservations coordinate all processes on the same Mac
    host. Runtimes started manually from a web browser or another machine are not in the local
    reservation table and are observed at the next live `colab usage` / `colab sessions` probe.
-5. **macOS-Only Host Assumptions:** Login Keychain (`rcx_keyring`), `osascript` approval dialogs,
-   `caffeinate`, `launchd` reaper, and Drive for desktop paths remain macOS-specific.
+5. **Host assumptions:** macOS-only at the time of this audit; since then behind one platform layer with a Windows
+   implementation ([PORTABILITY.md](PORTABILITY.md)).

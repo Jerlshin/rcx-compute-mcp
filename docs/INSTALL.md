@@ -5,7 +5,7 @@ no paid API, no compute units.
 
 ## 1. Prerequisites
 
-- macOS on Apple Silicon (rcx uses the login Keychain, `osascript` dialogs and `caffeinate`).
+- macOS on Apple Silicon (rcx uses the login Keychain, `osascript` dialogs and `caffeinate`). On Windows follow [WINDOWS.md](WINDOWS.md) instead.
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) (it installs Python 3.12 if needed).
 - One or more Google accounts with Colab compute units (e.g. Google AI Pro). Exactly one enabled
   account is designated `role = "primary"` (authoritative storage); any number of secondary compute
