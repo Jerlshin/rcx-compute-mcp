@@ -111,7 +111,7 @@ def shell_tool(folder: Path, name: str, script: str) -> None:
     _maker2 = ScriptMaker(None, str(folder))
     _maker2.executable, _maker2.variants = sys._base_executable, {""}
     _maker2.script_template = "import subprocess, sys; sys.exit(subprocess.run(" \
-                              f"['bash', r'{folder / name}.sh', *sys.argv[1:]]).returncode)"
+                              f"['{(_bash / 'bash.exe').as_posix()}', r'{folder / name}.sh', *sys.argv[1:]]).returncode)"
     _maker2.make(f"{name} = x:y")
 
 

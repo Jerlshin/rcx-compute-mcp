@@ -390,7 +390,7 @@ def test_final_sync_never_overlaps_a_periodic_pass(runner, tmp_path, monkeypatch
 
 # ------------------------------------------------------------------------ 8. HF cache ----
 
-@conftest.needs_symlinks
+@pytest.mark.skipif(conftest.WINDOWS, reason="symbolic links of the Linux runtime")
 def test_hf_cache_persists_real_files_once_and_restores_snapshot_links(runner, drive, tmp_path, monkeypatch):
     hub = tmp_path / "hf" / "hub"
     m = hub / "models--org--tiny"

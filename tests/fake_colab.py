@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 state_root = Path(os.environ["FAKE_COLAB_STATE"]) / os.environ.get("RCX_COLAB_PROFILE", "none")
@@ -41,6 +42,16 @@ def rates():
         k, v = kv.split("=")
         out[k.upper()] = float(v)
     return out
+
+
+def copy(src, dst):
+    for i in range(200):
+        try:
+            return shutil.copy(src, dst)
+        except PermissionError:          # Windows, while the runner replaces the file; never happens on a Linux VM
+            if os.name != "nt" or i == 199:
+                raise
+            time.sleep(0.02)
 
 
 def opt(args, name):
@@ -198,14 +209,14 @@ elif sub == "upload":
     if _resolve_server_key(name) is None:
         sys.exit(1)
     Path(pos[1]).parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy(pos[0], pos[1])
+    copy(pos[0], pos[1])
 elif sub == "download":
     name = opt(rest, "-s")
     pos = [a for a in rest if a not in ("-s", name)]
     if _resolve_server_key(name) is None or not Path(pos[0]).exists():
         print("not found", file=sys.stderr)
         sys.exit(1)
-    shutil.copy(pos[0], pos[1])
+    copy(pos[0], pos[1])
 elif sub == "drivemount":
     consent = os.environ.get("FAKE_DRIVE_CONSENT_FILE")
     if consent and not Path(consent).exists():

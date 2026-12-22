@@ -260,7 +260,8 @@ def _run_local_runs(spec: JobSpec, decision: router.Decision, job_id: str, jd: P
             env["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
         env.update({k: str(v) for k, v in run.get("env", {}).items()})
         log_path = rd / "logs" / "stdout.log"
-        util.eprint(f"rcx: [{job_id}/{run['id']}] local {decision.target}: {run['command']}")
+        util.eprint(f"rcx: [{job_id}/{run['id']}] local {decision.target}: "
+                    f"{host.join(run['argv']) if run.get('argv') else run['command']}")
         argv = hardware.local_argv(run, spec.local_shell, env)
         if decision.target == "cuda":
             _require_working_cuda(run, argv, cwd, env)

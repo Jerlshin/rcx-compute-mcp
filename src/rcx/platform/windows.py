@@ -187,6 +187,24 @@ def dacl(path: str) -> str:
         _k32.LocalFree(sd)
 
 
+def _is_sid(text: str, sid: str) -> bool:
+    """SDDL abbreviates well-known accounts (the built-in administrator is "LA"): compare the full SIDs."""
+    if text == sid:
+        return True
+    p, out = ctypes.c_void_p(), ctypes.c_void_p()
+    if len(text) != 2 or not _adv.ConvertStringSidToSidW(text, ctypes.byref(p)):
+        return False
+    try:
+        if not _adv.ConvertSidToStringSidW(p, ctypes.byref(out)):
+            return False
+        try:
+            return ctypes.wstring_at(out) == sid
+        finally:
+            _k32.LocalFree(out)
+    finally:
+        _k32.LocalFree(p)
+
+
 def _aces(sddl: str) -> list[list[str]]:
     return [a.split(";") for a in re.findall(r"\(([^)]*)\)", sddl)]
 
@@ -253,7 +271,7 @@ class WindowsHost(Host):
     def is_private(self, path):
         """Only this user and the operating system itself (SYSTEM) are granted access."""
         aces = _aces(dacl(str(path)))
-        return bool(aces) and all(a[0] == "D" or a[5] in ("SY", user_sid()) for a in aces)
+        return bool(aces) and all(a[0] == "D" or a[5] == "SY" or _is_sid(a[5], user_sid()) for a in aces)
 
     def set_mode(self, path, mode):
         if mode & 0o077 == 0 and not self.is_private(path):    # files inherit the ACL of rcx's own folders

@@ -550,7 +550,8 @@ def test_no_capacity_waits_and_retries_instead_of_failing(repo, inline, monkeypa
     monkeypatch.setitem(config.load()["capacity"], "retry_minutes", 0.005)
     monkeypatch.setenv("FAKE_503", "G4=2")
     (Path(os.environ["FAKE_COLAB_STATE"]) / "503-G4").unlink(missing_ok=True)
-    jid = jobs.submit([_spec(repo, "python src/train.py", acc="G4", budget_cu=20, account="primary")])[0]
+    jid = jobs.submit([_spec(repo, "python src/train.py", acc="G4", budget_cu=20, account="primary",
+                             capacity_wait_minutes=1)])[0]
     j = ledger.get_job(jid)
     assert j["state"] == "succeeded" and j["accelerator"] == "G4", j["result"]
     assert j["result"]["capacity_attempts"] == 2 and "waiting" in j["result"]["timeline"]
