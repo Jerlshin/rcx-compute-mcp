@@ -153,7 +153,7 @@ def write_private(path: Path, data: str | bytes) -> None:
 def read_json(path: Path, default: Any = None) -> Any:
     for attempt in range(6):
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            return json.loads(host.read_bytes(path).decode("utf-8"))
         except FileNotFoundError:
             return default
         except json.JSONDecodeError:
