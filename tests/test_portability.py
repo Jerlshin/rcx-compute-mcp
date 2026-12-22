@@ -474,6 +474,28 @@ def test_two_machines_never_overwrite_each_others_registry(api_storage, tmp_path
         storage.dataset_add(str(other), "third")
 
 
+def test_mounted_drive_of_another_account_is_refused(monkeypatch, tmp_path):
+    from rcx import gdrive, storage
+
+    (tmp_path / "ResearchCompute").mkdir()
+    monkeypatch.setattr(storage, "local_mount", lambda a: tmp_path)
+    monkeypatch.setattr(gdrive, "local_item_id", lambda p: "folder-id")
+    monkeypatch.setattr(gdrive, "ready", lambda a: True)
+    monkeypatch.setattr(gdrive, "session", lambda a: None)
+
+    def not_found(*a, **k):
+        raise gdrive.DriveError("not found", 404)
+
+    monkeypatch.setattr(gdrive, "_get", not_found)
+    monkeypatch.setattr(gdrive, "scopes_for", lambda a: ["https://www.googleapis.com/auth/drive"])
+    with pytest.raises(SystemExit, match="refusing"):
+        storage.init()
+    monkeypatch.setattr(gdrive, "scopes_for", lambda a: ["https://www.googleapis.com/auth/drive.file"])
+    assert storage.mount_identity("primary")[0] is None      # that token sees only its own files: no evidence
+    monkeypatch.setattr(gdrive, "_get", lambda *a, **k: {"id": "folder-id", "ownedByMe": True})
+    assert storage.mount_identity("primary")[0] is True
+
+
 def test_copied_state_directory_manages_nothing(monkeypatch):
     from rcx import hostid, jobs, reaper
 

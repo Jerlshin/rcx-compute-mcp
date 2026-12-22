@@ -90,8 +90,10 @@ replaces it. `rcx reaper status` and `uninstall` manage it. The installer does n
 - One machine writes the dataset registry. The other can run jobs, verify and restore; to move the role, let uploads
   finish and run `rcx host claim --registry`. A machine with rcx 1.2.0 or older does not know this rule: update it first.
 - **Budgets and concurrency limits are per machine.** Two machines can together spend up to the sum of both budgets, and
-  can try to allocate on one account at the same moment; Google's own limits then decide. Give each machine its share in
-  `[budget]`, or pin accounts to machines with `enabled = false`.
+  can
+  try to allocate on one account at the same moment. A runtime that the other machine created seconds ago shows no job
+  yet, so a recovery after HTTP 503, or `--adopt`, could still pick it up. To rule both out, give each machine its share
+  in `[budget]` and its own compute accounts (`enabled = false` for the others).
 - Never copy or synchronise `state\`. A copied one is detected and refuses to manage anything.
 
 ## Remove or go back
