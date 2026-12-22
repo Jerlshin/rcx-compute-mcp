@@ -33,7 +33,7 @@ role = "primary"
 enabled = true
 priority = 10
 drive_root = "ResearchCompute"
-local_drive_mount = "{mount}"
+local_drive_mount = '{mount}'
 [accounts.compute_02]
 email = "c2@example.com"
 role = "secondary"

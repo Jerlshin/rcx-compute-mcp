@@ -11,7 +11,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import conftest
 import pytest
+from rcx.platform import host
 
 
 @pytest.fixture
@@ -40,7 +42,7 @@ priority = 10
 max_concurrent = 2
 reserve_cu = 15
 drive_root = "ResearchCompute"
-local_drive_mount = "{mount}"
+local_drive_mount = '{mount}'
 [accounts.compute_02]
 email = "c2@example.com"
 role = "secondary"
@@ -287,7 +289,6 @@ def test_concurrent_dataset_registry_mutations_and_drive_ids_locking(multi_env, 
 
 
 def test_shared_primary_storage_token_policy_and_runner_scrubs_token(repo, multi_env, monkeypatch, tmp_path):
-    import importlib.util
     from fake_drive_http import FakeDrive
     from rcx import approval, colabcli, config, gdrive, jobs, ledger
 
@@ -317,9 +318,7 @@ def test_shared_primary_storage_token_policy_and_runner_scrubs_token(repo, multi
     ledger.update_job(jid_sec, state="stopped")
 
     # 2. Runner scrubs drive_token.json value on exit while preserving schema & 0600 permissions
-    spec = importlib.util.spec_from_file_location("runner", Path(__file__).parent.parent / "src/rcx/remote/runner.py")
-    runner = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(runner)
+    runner = conftest.load_runner()
     fake_tok = "ya29" + ".super-secret-runtime-token-1234567890"
     drive = FakeDrive({fake_tok})
     try:
@@ -346,7 +345,7 @@ def test_shared_primary_storage_token_policy_and_runner_scrubs_token(repo, multi
         assert rc == 0
         # Live token MUST be wiped from VM disk: deleted at exit (or, if still present, scrubbed and 0600)
         assert not tok_file.exists() or (json.loads(tok_file.read_text()) == {"access_token": "", "expiry": 0}
-                                         and (tok_file.stat().st_mode & 0o777) == 0o600)
+                                         and host.is_private(tok_file))
         # Log redaction: no raw token in runner.log
         assert fake_tok not in (base / "runner.log").read_text()
     finally:
@@ -513,7 +512,6 @@ def test_failed_runtime_termination_keeps_ledger_open_until_verified(repo, multi
 
 def test_corrupted_checkpoint_detected_on_resume_and_idempotent_archival(repo, multi_env, no_keychain_no_dialog, monkeypatch, tmp_path):
     import hashlib
-    import importlib.util
     from rcx import approval, jobs, ledger, paths, storage
 
     monkeypatch.setattr(approval, "human", no_keychain_no_dialog["real_human"])
@@ -534,9 +532,7 @@ def test_corrupted_checkpoint_detected_on_resume_and_idempotent_archival(repo, m
     assert eng1.result["primary_copy_check"]["mismatched"] == []
 
     # Corrupt a checkpoint file on primary Drive and verify Runner detects the sha256 mismatch loudly
-    spec = importlib.util.spec_from_file_location("runner", Path(__file__).parent.parent / "src/rcx/remote/runner.py")
-    runner = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(runner)
+    runner = conftest.load_runner()
     base = tmp_path / "vm-corrupt"
     (base / "src").mkdir(parents=True)
     rsrc = base / "resume-upload"
@@ -561,12 +557,9 @@ def test_corrupted_checkpoint_detected_on_resume_and_idempotent_archival(repo, m
 
 def test_interrupted_api_upload_bounds_chunk_retries_without_hanging(tmp_path, monkeypatch):
     import http.server
-    import importlib.util
     import urllib.error
 
-    spec = importlib.util.spec_from_file_location("runner", Path(__file__).parent.parent / "src/rcx/remote/runner.py")
-    runner = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(runner)
+    runner = conftest.load_runner()
 
     attempts = {"put": 0}
 
