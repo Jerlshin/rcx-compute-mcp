@@ -1,4 +1,4 @@
-"""rcx - unified multi-account compute CLI for research repositories (local Apple Silicon + cloud)."""
+"""rcx - unified multi-account compute CLI for research repositories (local CPU, Apple Silicon or CUDA + cloud)."""
 
 from __future__ import annotations
 
@@ -12,19 +12,22 @@ from dataclasses import asdict
 from pathlib import Path
 
 from rcx import __version__, paths, util
+from rcx.platform import host
 
 EPILOG = """examples:
   rcx doctor                                  health check of the whole setup
   rcx accounts list | rcx accounts status     configured accounts, health, balances, eligibility
-  rcx capacity                                unified fleet + local Apple Silicon capacity view
+  rcx capacity                                unified fleet + local capacity view
   rcx auth status                             accounts, identities, provider-reported balances
   rcx plan -- python train.py --epochs 3      where would this run and what would it cost?
   rcx run --kind test -- pytest -q            stays local (never spends compute units)
   rcx run --gpu L4 --max-hours 2 -- python train.py
   rcx sweep --grid lr=1e-4,3e-4 --seeds 1,2,3 -- python train.py --lr {lr} --seed {seed}
   rcx queue | rcx jobs | rcx status | rcx logs JOB | rcx wait JOB | rcx stop JOB | rcx resume JOB
+  rcx data add PATH --name N | rcx data restore N DEST     archive to / restore from the primary Drive (verified)
+  rcx host                                    this machine: devices, storage mode, registry writer
   rcx config validate | rcx config migrate    validate or migrate schema v1 -> v2
-docs: ~/.research-compute/docs/README.md"""
+docs: """ + str(paths.ROOT / "docs" / "README.md")
 
 
 def _job_args(p: argparse.ArgumentParser, sweep: bool = False) -> None:
@@ -32,7 +35,10 @@ def _job_args(p: argparse.ArgumentParser, sweep: bool = False) -> None:
     g.add_argument("--repo", default=None, help="repository path (default: current directory)")
     g.add_argument("--kind", default="train",
                    choices=["test", "debug", "smoke", "lint", "eval", "inference", "train", "finetune", "sweep", "hpo"])
-    g.add_argument("--target", default="auto", choices=["auto", "local", "cpu", "mps", "mlx", "colab"])
+    g.add_argument("--target", default="auto", choices=["auto", "local", "cpu", "mps", "mlx", "cuda", "colab"])
+    g.add_argument("--local-shell", default="auto", choices=["auto", "cmd", "powershell", "bash"],
+                   help="how a local command string runs (auto: bash on macOS/Linux; on Windows no shell for "
+                        "`-- prog args`, cmd for one quoted string). Cloud commands always run in bash on the runtime")
     g.add_argument("--gpu", "--accelerator", dest="accelerator", default="auto",
                    help="auto | T4 | L4 | A100 | G4 | H100 | V5E1 | V6E1 | CPU")
     g.add_argument("--fallback-gpu", action="append", default=[], help="also acceptable, same account")
@@ -131,6 +137,7 @@ def _spec_from(args, runs: list[dict]):
         priority=int(getattr(args, "priority", 50)), queue_if_busy=bool(getattr(args, "enqueue", False)),
         adopt_existing=bool(getattr(args, "adopt_existing", False) or getattr(args, "adopt_endpoint", None)),
         adopt_endpoint=getattr(args, "adopt_endpoint", None),
+        local_shell=getattr(args, "local_shell", "auto"),
     )
 
 
@@ -141,6 +148,12 @@ def _command(args) -> str:
     import shlex
 
     return cmd[0] if len(cmd) == 1 else shlex.join(cmd)
+
+
+def _argv(args) -> list[str] | None:
+    """The command as separate arguments (Windows local runs start them without any shell); None for one string."""
+    cmd = args.cmd[1:] if args.cmd and args.cmd[0] == "--" else args.cmd
+    return list(cmd) if host.name == "windows" and len(cmd) > 1 else None
 
 
 _JSON: list = []
@@ -159,7 +172,7 @@ def _json(args, data) -> bool:
 def cmd_run(args) -> int:
     from rcx import jobs, ledger, router
 
-    spec = _spec_from(args, [{"id": "r0", "command": _command(args)}])
+    spec = _spec_from(args, [{"id": "r0", "command": _command(args)} | ({"argv": a} if (a := _argv(args)) else {})])
     d = router.route(jobs._workload(spec))
     if d.target != "colab":
         print(f"rcx: route -> local {d.target.upper()}: " + "; ".join(d.reasons))
@@ -193,7 +206,7 @@ def cmd_sweep(args) -> int:
     from rcx import config, jobs, ledger, router
 
     seeds = [int(s) for s in args.seeds.split(",") if s.strip()] if args.seeds else None
-    runs = jobs.sweep_runs(_command(args), args.grid, seeds)
+    runs = jobs.sweep_runs(_command(args), args.grid, seeds, _argv(args))
     print(f"rcx: sweep with {len(runs)} run(s)")
     spec = _spec_from(args, runs)
     d = router.route(jobs._workload(spec))
@@ -327,7 +340,7 @@ def cmd_accounts(args) -> int:
             raise SystemExit("rcx: accounts remove ALIAS")
         res = registry.remove_account(args.account, force=args.force)
         if not _json(args, res):
-            print(f"removed account '{args.account}' from config.toml (Keychain credentials and ledger history kept)")
+            print(f"removed account '{args.account}' from config.toml (stored credentials and ledger history kept)")
         return 0
     raise SystemExit(f"rcx: unknown accounts action {act}")
 
@@ -530,7 +543,7 @@ def cmd_budget(args) -> int:
     print(f"\npolicy: reserve {b['reserve_cu']} CU | per-job <= {b['max_job_cu']} CU, <= {b['max_job_hours']} h | "
           f"<= {b['max_concurrent_per_account']} runtimes/account | idle stop {b['idle_stop_minutes']} min | "
           f"monthly caps {dict(b.get('monthly_cu', {}))}")
-    print("edit ~/.research-compute/config.toml to change; rcx never buys compute units.")
+    print(f"edit {paths.CONFIG} to change; rcx never buys compute units.")
     return 0
 
 
@@ -597,7 +610,7 @@ def cmd_jobs(args) -> int:
     if _json(args, js):
         return 0
     rows = [[j["id"], j["state"], j["target"], j["account"] or "-", j["accelerator"],
-             util.iso(j["created"]), f"{j['est_cu'] or 0:.2f}", (j["repo"] or "-").split("/")[-1]] for j in js]
+             util.iso(j["created"]), f"{j['est_cu'] or 0:.2f}", Path(j["repo"] or "-").name] for j in js]
     print(util.table(rows, ["job", "state", "target", "account", "accel", "created", "CU est", "repo"]))
     return 0
 
@@ -987,6 +1000,8 @@ def cmd_storage(args) -> int:
         if _json(args, s):
             return 0
         print(f"primary storage root: {s['root'] or 'NOT MOUNTED'}")
+        if storage.mode() == "api":
+            print("  (no Drive for desktop here: rcx reads and writes the primary Drive through the Drive API)")
         for k, v in s.get("sections", {}).items():
             print(f"  {k:<10} {util.human_mb(v)}")
         if "volume_free_bytes" in s:
@@ -997,11 +1012,13 @@ def cmd_storage(args) -> int:
             return 0
         for name, obs in data.items():
             if not obs:
-                print(f"{name} ({config.account(name).email}): no quota observation yet - it is measured on the "
-                      "runtime's Drive mount during the first cloud job on this account")
+                print(f"{name} ({config.account(name).email}): quota unknown here (needs Drive API access, `rcx drive "
+                      f"login {name}`, or Drive for desktop)")
             for q in obs:
-                print(f"{name} ({config.account(name).email}): limit {util.human_mb(q['limit_bytes'])}, "
-                      f"used {util.human_mb(q['used_bytes'])}, free {util.human_mb(q['remaining_bytes'])}  "
+                lim, rem = (util.human_mb(q[k]) if q[k] is not None else "none reported"
+                            for k in ("limit_bytes", "remaining_bytes"))
+                print(f"{name} ({config.account(name).email}): limit {lim}, "
+                      f"used {util.human_mb(q['used_bytes'])}, free {rem}  "
                       f"[{q['source']}; {util.iso(q['ts'])}]")
     elif args.action == "prune":
         victims = storage.prune_checkpoints(args.keep_last, apply=args.apply)
@@ -1021,7 +1038,7 @@ def cmd_drive(args) -> int:
             config.account(args.account)
             r = gdrive.import_client(args.account, args.client_json)
             if not _json(args, r):
-                print(f"rcx: Drive OAuth client for {args.account} (project {r['project_id']}) stored in the keychain"
+                print(f"rcx: Drive OAuth client for {args.account} (project {r['project_id']}) stored in the {host.credential_store}"
                       + (" (secret rotated; existing consent kept)" if r["secret_rotated"] else "")
                       + f". Delete {r['source']} now.\nNext (one browser consent): rcx drive login {args.account}")
             return 0
@@ -1054,6 +1071,18 @@ def cmd_drive(args) -> int:
 def cmd_data(args) -> int:
     from rcx import approval, config, gdrive, storage, util
 
+    if args.action == "restore":
+        if not (args.path and args.dest):
+            raise SystemExit("rcx: rcx data restore NAME[@VERSION] DEST_FOLDER")
+        r = storage.restore(args.path, args.dest)
+        if not _json(args, r):
+            print(f"{r['name']}@{r['version']} -> {r['dir']}: {r['verified']}/{r['files']} file(s) verified (count, size, "
+                  f"SHA-256), {util.human_mb(r['bytes'])}" + (f"; {r['reused']} already there" if r["reused"] else ""))
+            for f in r["renamed"]:
+                print(f"  stored under a Windows-safe name: {f} -> {host.local_name(f)}")
+            for f in r["failed"]:
+                print(f"  FAILED {f}")
+        return 0 if r["ok"] else 1
     if args.action in ("share", "unshare", "verify"):
         if not args.path:
             raise SystemExit(f"rcx: rcx data {args.action} NAME[@VERSION]")
@@ -1138,12 +1167,47 @@ def cmd_colab(args) -> int:
     env = dict(os.environ)
     if args.account:
         env["RCX_ACCOUNT"] = args.account
-    os.execve(str(paths.ROOT / "bin" / "colab"), [str(paths.ROOT / "bin" / "colab"), *rest], env)
+    return host.exec_replace([*paths.GUARD_CMD, *rest], env)
+
+
+def cmd_host(args) -> int:
+    from rcx import config, hardware, hostid, storage
+
+    if args.action == "claim":
+        if args.registry:
+            storage.claim_registry()
+            print("this machine now writes the dataset registry of the primary Drive")
+        else:
+            hostid.claim()
+            print(f"{paths.STATE} now belongs to this machine")
+        return 0
+    prim = config.primary_account()
+    how = storage.mode()
+    try:
+        writer = storage.registry_writer() if how else {}
+    except SystemExit as e:
+        writer = {"error": str(e)}
+    info = {"host_id": hostid.host_id(), "foreign_state": hostid.foreign_state(), **hardware.summary(),
+            "credential_store": host.credential_store, "storage_mode": how, "primary": prim,
+            "mount": str(storage.local_mount(prim) or "") or None, "registry_writer": writer}
+    if _json(args, info):
+        return 0
+    print(f"host:       {info['host_id'][:8]} ({host.label})" + (f"  WARNING: {info['foreign_state']}"
+                                                                 if info["foreign_state"] else ""))
+    print(f"devices:    {', '.join(info['devices'])}; {info['ram_gb'] or '?'} GB RAM")
+    for g in info["gpus"]:
+        print(f"gpu:        {g['name']}, {g['memory_total_mb']} MB, driver {g['driver']}")
+    print(f"secrets in: {info['credential_store']}")
+    print(f"storage:    {({'mount': 'Drive for desktop mount', 'api': 'Google Drive API'}).get(how, 'not reachable')}"
+          + (f" ({info['mount']})" if info["mount"] else ""))
+    who = "unknown (" + writer["error"] + ")" if writer.get("error") else "this machine" if writer.get("this_machine") \
+        else "another machine" if writer.get("host") else "nobody yet"
+    print(f"registry:   written by {who}")
     return 0
 
 
 def cmd_self_update(args) -> int:
-    py = str(paths.VENV / "bin" / "python")
+    py = str(host.venv_python(paths.VENV))
     spec = "google-colab-cli" + (f"=={args.version}" if args.version else "")
     res = subprocess.run(["uv", "pip", "install", "--python", py, "-U", spec])
     if res.returncode == 0:
@@ -1159,6 +1223,8 @@ def cmd_skills(args) -> int:
 
     if args.action == "install":
         skills.install()
+    elif args.action == "uninstall":
+        print("\n".join(skills.uninstall()) or "nothing of ours is installed")
     else:
         for line in skills.status():
             print(line)
@@ -1303,7 +1369,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--path", default=None, help="only download a relative subpath (e.g. r0/outputs)")
     s.add_argument("--max-mb", type=float, default=0, help="size cap in MB (0 = unlimited)")
     s.set_defaults(func=cmd_pull)
-    s = sub.add_parser("runs", help="manage local ~/.research-compute/runs/ directories")
+    s = sub.add_parser("runs", help="manage local run directories")
     s.add_argument("action", choices=["prune"])
     s.add_argument("--older-than", type=float, default=14.0, metavar="DAYS",
                    help="only prune terminal local run dirs older than DAYS (default: 14)")
@@ -1355,9 +1421,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--apply", action="store_true")
     s.set_defaults(func=cmd_storage)
 
-    s = sub.add_parser("data", help="register / list / verify / share datasets")
-    s.add_argument("action", choices=["add", "list", "verify", "share", "unshare"])
-    s.add_argument("path", nargs="?", help="PATH for add; NAME[@VERSION] for verify/share/unshare")
+    s = sub.add_parser("data", help="archive datasets to the primary Drive, verify, restore, share")
+    s.add_argument("action", choices=["add", "list", "verify", "restore", "share", "unshare"])
+    s.add_argument("path", nargs="?", help="PATH for add; NAME[@VERSION] for the others")
+    s.add_argument("dest", nargs="?", help="destination folder (restore)")
     s.add_argument("--name")
     s.add_argument("--note", default="")
     s.add_argument("--classification", default="research", choices=["research", "personal", "open-source",
@@ -1377,10 +1444,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--quiet", action="store_true")
     s.set_defaults(func=cmd_reap)
-    s = sub.add_parser("reaper", help="LaunchAgent that runs `rcx reap` periodically")
+    s = sub.add_parser("reaper", help="run `rcx reap` periodically (LaunchAgent on macOS, scheduled task on Windows)")
     s.add_argument("action", choices=["install", "uninstall", "status"])
     s.add_argument("--interval", type=int, default=900)
     s.set_defaults(func=cmd_reaper)
+
+    s = sub.add_parser("host", help="this machine: devices, credential store, storage mode, registry writer")
+    s.add_argument("action", nargs="?", default="show", choices=["show", "claim"])
+    s.add_argument("--registry", action="store_true",
+                   help="(claim) make this machine the writer of the shared dataset registry")
+    s.set_defaults(func=cmd_host)
 
     s = sub.add_parser("colab", help="run the guarded official colab CLI for an account")
     s.add_argument("--account")
@@ -1391,7 +1464,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--version")
     s.set_defaults(func=cmd_self_update)
     s = sub.add_parser("skills", help="install agent skills for Claude Code, Codex, Antigravity")
-    s.add_argument("action", choices=["install", "status"])
+    s.add_argument("action", choices=["install", "status", "uninstall"])
     s.set_defaults(func=cmd_skills)
     return p
 
@@ -1399,15 +1472,16 @@ def build_parser() -> argparse.ArgumentParser:
 JSON_COMMANDS = (
     "doctor", "accounts", "capacity", "queue", "config", "mcp", "public-api",
     "auth", "usage", "budget", "gpus", "plan", "run", "sweep", "jobs", "status", "wait",
-    "adopt", "stop", "resume", "pull", "runs", "grants", "repo", "snapshot", "storage", "data", "drive", "reap",
+    "adopt", "stop", "resume", "pull", "runs", "grants", "repo", "snapshot", "storage", "data", "drive", "reap", "host",
 )
 
 
 def main(argv: list[str] | None = None) -> int:
-    from rcx import config
+    from rcx import config, hostid
 
     paths.pin_real_home()
     paths.ensure_dirs()
+    hostid.record()
     if not os.environ.get("RCX_NO_AUDIT"):
         util.audit_invocation(list(sys.argv[1:] if argv is None else argv))
     parser = build_parser()

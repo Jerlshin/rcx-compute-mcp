@@ -17,7 +17,7 @@ from rcx import paths
 
 SCHEMA_VERSION = 2
 VALID_ALIAS_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
-RESERVED_ALIASES = frozenset({"all", "local", "auto", "none", "cpu", "mps", "mlx", "default"})
+RESERVED_ALIASES = frozenset({"all", "local", "auto", "none", "cpu", "mps", "mlx", "cuda", "default"})
 VALID_ROLES = frozenset({"primary", "secondary"})
 VALID_SCHEDULING_MODES = frozenset({
     "explicit",
@@ -114,14 +114,15 @@ raw_colab_max_hours = 2        # worst-case budget estimate for raw interactive 
 [approval]
 # "auto" (default): nobody is asked. Every run, sweep, resume, raw `colab new`, dataset share and repository
 # authorisation is approved automatically and logged; the [budget] limits below are the only gate.
-# "ask": a signed grant (`rcx approve`) or a macOS dialog / terminal prompt approves each runtime.
+# "ask": a signed grant (`rcx approve`) or a native dialog / terminal prompt approves each runtime.
 mode = "auto"
-dialog_timeout_s = 300         # macOS approval dialog auto-denies after this
+dialog_timeout_s = 300         # approval dialog auto-denies after this
 grant_default_hours = 24
 
 [routing]
 local_max_hours = 0.5          # longer workloads are routed to the cloud
-local_usable_gpu_gb = 9        # unified memory you are willing to give MPS/MLX
+local_usable_gpu_gb = 9        # unified memory you are willing to give MPS/MLX (Apple Silicon)
+local_cuda_gb = 0              # VRAM local CUDA jobs may plan with (0 = what the NVIDIA GPU has, minus 1 GB)
 cpu_ok_hours = 0.25
 
 [snapshot]
@@ -179,7 +180,7 @@ unattended_drive = "relay"     # "relay" (above) or "wait" (require Drive and wa
 drive_consent_wait_minutes = 0 # optional wait for a consent click before falling back to the relay
 # Runtimes without a mount upload straight to the primary's Drive through the Drive API (needs
 # `rcx drive login <primary>`): Google-internal bandwidth, the laptop only refreshes a 1-hour access token
-# (refresh token and client secret never leave Keychain).
+# (refresh token and client secret never leave the OS credential store).
 drive_api_upload = true
 # One storage, many compute accounts: runtimes of EVERY enabled account (not only the primary's) get the
 # primary's short-lived Drive token, so checkpoints, outputs, datasets, resume and the HF cache all live in

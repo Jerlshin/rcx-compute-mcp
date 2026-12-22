@@ -1,8 +1,13 @@
 """Persistent storage manager (Google Drive of the PRIMARY account).
 
-Locally the primary Drive is reached through Google Drive for desktop
-(~/Library/CloudStorage/GoogleDrive-<email>/My Drive); on a Colab runtime the
-same tree is at /content/drive/MyDrive after `colab drivemount`.
+Locally the primary Drive is reached in one of two ways, over the same folder tree:
+
+  mount  Google Drive for desktop ([accounts.<primary>] local_drive_mount: a folder, or "auto" to use the mount
+         Drive for desktop recorded for that account);
+  api    the Google Drive API, when there is no mount and `rcx drive login <primary>` was done. File contents go
+         straight from their source to Google; only the registry and manifests are cached under state/drive-api/.
+
+On a Colab runtime the tree is at /content/drive/MyDrive after `colab drivemount`.
 
   <drive_root>/                       (default "ResearchCompute")
     README.md
@@ -29,7 +34,8 @@ import shutil
 import time
 from pathlib import Path
 
-from rcx import config, paths, util
+from rcx import config, hostid, paths, util
+from rcx.platform import host
 
 SUBDIRS = ("datasets", "registry", "models", "hf-cache/hub", "runs", "checkpoints", "exports", "archives", "exchange/secondary")
 README = """# ResearchCompute (managed by research-compute / rcx)
@@ -60,7 +66,7 @@ def atomic_copy_file(src: Path, dst: Path) -> None:
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.rcx-part")
     try:
         shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
+        host.replace(tmp, dst)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -75,8 +81,43 @@ def local_mount(account: str) -> Path | None:
     acct = config.account(account)
     if not acct.local_drive_mount:
         return None
+    if acct.local_drive_mount.strip().lower() == "auto":
+        found = host.drive_mounts(acct.email) if acct.email else []
+        return found[0] if len(found) == 1 else None
     p = paths.expand(acct.local_drive_mount)
     return p if p.is_dir() else None
+
+
+def mode() -> str | None:
+    """How this machine reaches the primary storage: 'mount', 'api', or None (not at all)."""
+    from rcx import gdrive
+
+    if local_root(config.primary_account()) is not None:
+        return "mount"
+    return "api" if gdrive.ready(config.primary_account()) else None
+
+
+def mount_identity(account: str) -> tuple[bool | None, str]:
+    """Whose Drive is the mounted folder? True/False only on evidence: Google's answer for the folder's own file id,
+    or Drive for desktop's record of the mount for this account. A folder name alone proves nothing."""
+    from rcx import gdrive
+
+    root, email = local_root(account), config.account(account).email
+    if root is None:
+        return None, "not mounted"
+    fid = gdrive.local_item_id(root) if root.is_dir() else None
+    if fid and gdrive.ready(account):
+        try:
+            f = gdrive._get(gdrive.session(account), fid, "id,ownedByMe")
+            if f.get("ownedByMe") is not False:
+                return True, "the Drive API confirms the folder's file id for this account"
+            return False, f"the mounted folder is not owned by {email}"
+        except gdrive.DriveError as e:
+            if e.status == 404:
+                return False, f"the Drive API of {email} does not know the mounted folder: it is another account's Drive"
+    if any(m.resolve() == local_mount(account).resolve() for m in host.drive_mounts(email)):
+        return True, "Drive for desktop records this mount for the account"
+    return None, "whose Drive this is could not be checked (set up Drive API access to verify it)"
 
 
 def local_root(account: str) -> Path | None:
@@ -93,21 +134,136 @@ def vm_root(account: str) -> str:
 def init(account: str | None = None) -> Path:
     account = account or config.primary_account()
     m = local_mount(account)
+    if not m and mode() == "api" and account == config.primary_account():
+        return _api_init()
+    if m and mount_identity(account)[0] is False:
+        raise SystemExit(f"rcx: refusing to use {m} as the storage of '{account}': {mount_identity(account)[1]}")
     if not m:
         raise SystemExit(f"rcx: Google Drive for desktop is not mounted for '{account}' "
                          f"(expected {config.account(account).local_drive_mount}). Sign in to Drive for "
-                         "desktop with that account or set accounts.<name>.local_drive_mount.")
+                         "desktop with that account and set accounts.<name>.local_drive_mount, or use the Drive API "
+                         f"without a mount (`rcx drive setup {account} --client-json FILE`, `rcx drive login {account}`).")
     root = local_root(account)
     for sub in SUBDIRS:
         (root / sub).mkdir(parents=True, exist_ok=True)
     rd = root / "README.md"
-    if not rd.exists() or (rd.read_text().startswith("# ResearchCompute (managed by research-compute")
-                           and rd.read_text() != README):
-        rd.write_text(README)  # rcx's own file; a README the user wrote is left alone
+    if not rd.exists() or (rd.read_text(encoding="utf-8").startswith("# ResearchCompute (managed by research-compute")
+                           and rd.read_text(encoding="utf-8") != README):
+        util.write_text(rd, README)  # rcx's own file; a README the user wrote is left alone
     reg = root / "registry" / "datasets.json"
     if not reg.exists():
-        reg.write_text(json.dumps({"schema": 1, "datasets": {}}, indent=2))
+        util.write_text(reg, json.dumps({"schema": 1, "datasets": {}}, indent=2))
     return root
+
+
+# ------------------------------------------------------- storage without a mount ----
+
+def _api_cache() -> Path:
+    """Registry and manifests of the primary Drive as last read through the Drive API (metadata only)."""
+    d = paths.STATE / "drive-api" / config.primary_account()
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _api_folder(s, *names: str) -> str:
+    from rcx import gdrive
+
+    return gdrive.ensure_path(s, gdrive._get(s, "root", "id")["id"],
+                              [config.account(config.primary_account()).drive_root, *names])
+
+
+def _api_init() -> Path:
+    from rcx import gdrive
+
+    s = gdrive.session(config.primary_account())
+    for sub in SUBDIRS:
+        _api_folder(s, *sub.split("/"))
+    cache = _api_cache()
+    if _api_read(s, "registry/datasets.json") is None:
+        _api_write(s, "registry/datasets.json", json.dumps({"schema": 1, "datasets": {}}, indent=2))
+    root = _api_folder(s)
+    if not gdrive._list(s, gdrive._q(parent=root, name="README.md"), fields="id"):
+        _api_write(s, "README.md", README)
+    return cache
+
+
+def _api_read(s, rel: str) -> bytes | None:
+    """One small file of the storage tree, fresh from Google, also kept in the cache. None = it does not exist."""
+    from rcx import gdrive
+
+    *dirs, name = [config.account(config.primary_account()).drive_root, *rel.split("/")]
+    parent = gdrive.find_path(s, gdrive._get(s, "root", "id")["id"], dirs)
+    found = gdrive._list(s, gdrive._q(parent=parent, name=name), fields="id,sha256Checksum") if parent else []
+    if not found:
+        return None
+    if len(found) > 1:
+        raise gdrive.DriveError(f"{len(found)} files named {rel} in the primary storage; keep one")
+    dst = _api_cache() / rel
+    gdrive.download_file(s, found[0]["id"], dst, expected_sha256=found[0].get("sha256Checksum"))
+    return dst.read_bytes()
+
+
+def _api_write(s, rel: str, text: str) -> None:
+    from rcx import gdrive
+
+    dst = _api_cache() / rel
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    util.write_text_atomic(dst, text)
+    *dirs, name = rel.split("/")
+    gdrive.upload_file(s, _api_folder(s, *dirs), dst, name)
+
+
+def _meta_root() -> Path | None:
+    """Where registry and manifests can be read: the mounted tree, or the cache just refreshed from the Drive API."""
+    from rcx import gdrive
+
+    how = mode()
+    if how != "api":
+        return local_root(config.primary_account())
+    try:
+        _api_read(gdrive.session(config.primary_account()), "registry/datasets.json")
+    except gdrive.DriveError as e:
+        raise SystemExit(f"rcx: cannot read the dataset registry on Google Drive: {e}") from None
+    return _api_cache()
+
+
+def _save_registry(root: Path, reg: dict) -> None:
+    from rcx import gdrive
+
+    if mode() == "api":
+        text = json.dumps(reg, indent=2, sort_keys=True, default=str) + "\n"
+        _api_write(gdrive.session(config.primary_account()), "registry/datasets.json", text)
+    else:
+        util.write_json(root / "registry" / "datasets.json", reg, mode=0o644)
+
+
+def registry_writer() -> dict:
+    """Which machine may change the shared dataset registry? Drive has no locks, so there is exactly one writer."""
+    root = _meta_root()
+    c = (_registry(root) if root else {}).get("writer") or {}
+    return {"host": c.get("host"), "since": c.get("since"), "this_machine": c.get("host") == hostid.host_id()}
+
+
+def _claim_registry(reg: dict) -> None:
+    """Refuse to change a registry another machine writes: two writers would silently lose each other's datasets.
+    An installation older than host ids keeps writing (it was the only writer); a new one asks for `rcx host claim`."""
+    me, w = hostid.host_id(), reg.get("writer") or {}
+    if w.get("host") == me:
+        return
+    if w.get("host") or (any(d["versions"] for d in reg["datasets"].values()) and not hostid.record().get("legacy")):
+        raise SystemExit("rcx: the dataset registry in the primary Drive is written by another machine. Jobs, "
+                         "verification and restore work from here; to register datasets from this machine instead, let "
+                         "the other machine's uploads finish and run `rcx host claim --registry` here")
+    reg["writer"] = {"host": me, "since": time.time()}
+
+
+def claim_registry() -> None:
+    init()
+    with _registry_lock():
+        root = _meta_root()
+        reg = _registry(root)
+        reg["writer"] = {"host": hostid.host_id(), "since": time.time()}
+        _save_registry(root, reg)
 
 
 # ------------------------------------------------------------- datasets ----
@@ -118,11 +274,13 @@ def _tree_manifest(path: Path) -> dict:
     base = path if path.is_dir() else path.parent
     if path.is_dir():
         root = path.resolve()
-        for p in path.rglob("*"):
-            if p.is_symlink() and not p.resolve().is_relative_to(root):
-                raise SystemExit(f"rcx: {p} is a symlink to {p.resolve()}, outside the dataset; refusing (copy the "
+        for p in (Path(dp) / n for dp, dns, fns in util.walk(path) for n in (*dns, *fns)):
+            if (p.is_symlink() or os.path.isjunction(p)) and not p.resolve().is_relative_to(root):
+                raise SystemExit(f"rcx: {p} is a link to {p.resolve()}, outside the dataset; refusing (copy the "
                                  "data in or remove the link: rcx uploads exactly the files it hashed)")
-    items = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
+    # Component-wise, case-sensitive order and "/" on every host: the same files give the same version everywhere.
+    items = sorted((p for dp, _, fns in util.walk(path) for n in fns if (p := Path(dp) / n).is_file()),
+                   key=lambda p: p.relative_to(path).parts) if path.is_dir() else [path]
     for p in items:
         if p.name in (".DS_Store",) or p.name.startswith("._"):
             continue
@@ -130,7 +288,7 @@ def _tree_manifest(path: Path) -> dict:
         with open(p, "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 fh.update(chunk)
-        rel = str(p.relative_to(base))
+        rel = p.relative_to(base).as_posix()
         digest = fh.hexdigest()
         files.append({"path": rel, "size": p.stat().st_size, "sha256": digest})
         h.update(f"{rel}\0{digest}\n".encode())
@@ -161,6 +319,8 @@ def dataset_add(src: str, name: str, *, note: str = "", move: bool = False, clas
     man = manifest or _tree_manifest(srcp)
     version = man["hash"][:12]
     with _registry_lock():
+        if mode() == "api":
+            root = _meta_root()
         reg = _registry(root)
         entry = reg["datasets"].setdefault(name, {"versions": {}})
         for other, e in reg["datasets"].items():
@@ -168,38 +328,159 @@ def dataset_add(src: str, name: str, *, note: str = "", move: bool = False, clas
                 if info["hash"] == man["hash"]:
                     util.eprint(f"rcx: identical content already registered as {other}@{v}; not copying again")
                     if other != name:
+                        _claim_registry(reg)
                         entry["versions"][v] = dict(info, alias_of=f"{other}@{v}")
-                        util.write_json(root / "registry" / "datasets.json", reg, mode=0o644)
+                        _save_registry(root, reg)
                     return {"name": name, "version": v, "dedup": True, **info}
-        dst = root / "datasets" / name / version
-        if dst.exists():
-            shutil.rmtree(dst)
-        util.eprint(f"rcx: copying {man['bytes']/1e6:.1f} MB into Drive ({dst}); Drive for desktop uploads it "
-                    "in the background")
-        # Copy exactly the files that were hashed (never a symlinked directory's contents or other extras).
-        dst.mkdir(parents=True)
+        _claim_registry(reg)
+        _require_quota(account, man["bytes"])
         base = srcp if srcp.is_dir() else srcp.parent
-        for f in man["files"]:
-            out = dst / f["path"]
-            out.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(base / f["path"], out)
-            if out.stat().st_size != f["size"]:
-                raise SystemExit(f"rcx: {base / f['path']} changed while it was being registered; try again")
-        util.write_json(dst / "manifest.json", {"name": name, "version": version, **man}, mode=0o644)
+        if mode() == "api":
+            _api_upload_dataset(base, name, version, man)
+        else:
+            _copy_into_mount(root, base, name, version, man)
         info = {"hash": man["hash"], "bytes": man["bytes"], "files": len(man["files"]), "created": time.time(),
                 "source": str(srcp), "path": f"datasets/{name}/{version}", "note": note,
                 "classification": classification}
         entry["versions"][version] = info
         entry["latest"] = version
-        util.write_json(root / "registry" / "datasets.json", reg, mode=0o644)
+        _save_registry(root, reg)
     if move:
         util.eprint("rcx: --move was given but rcx never deletes your source data; remove it yourself once "
                     "Drive shows the upload as complete.")
     return {"name": name, "version": version, "dedup": False, **info}
 
 
+def _require_quota(account: str, need: int) -> None:
+    for q in quota(account)[:1]:
+        left = q.get("remaining_bytes")
+        if left is not None and left < need:
+            raise SystemExit(f"rcx: the primary Drive has {util.human_mb(left)} free, the dataset needs "
+                             f"{util.human_mb(need)} [{q['source']}]")
+
+
+def _copy_into_mount(root: Path, base: Path, name: str, version: str, man: dict) -> None:
+    dst = root / "datasets" / name / version
+    # Drive for desktop keeps every new file in its local cache until it is uploaded, so the disk needs the room.
+    util.require_space(host.drivefs_dir() or dst, man["bytes"], "copying the dataset into Drive for desktop")
+    if dst.exists():
+        shutil.rmtree(dst)
+    util.eprint(f"rcx: copying {man['bytes']/1e6:.1f} MB into Drive ({dst}); Drive for desktop uploads it "
+                "in the background")
+    # Copy exactly the files that were hashed (never a symlinked directory's contents or other extras).
+    dst.mkdir(parents=True)
+    for f in man["files"]:
+        out = dst / f["path"]
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(base / f["path"], out)
+        if out.stat().st_size != f["size"]:
+            raise SystemExit(f"rcx: {base / f['path']} changed while it was being registered; try again")
+    util.write_json(dst / "manifest.json", {"name": name, "version": version, **man}, mode=0o644)
+
+
+def _api_upload_dataset(base: Path, name: str, version: str, man: dict) -> None:
+    """Upload exactly the hashed files through the Drive API and verify them there before anything is registered.
+    Safe to repeat: finished files are recognised by their SHA-256, an interrupted one continues where it stopped."""
+    from rcx import gdrive
+
+    s = gdrive.session(config.primary_account())
+    top = _api_folder(s, "datasets", name, version)
+    util.eprint(f"rcx: uploading {man['bytes']/1e6:.1f} MB to Google Drive (datasets/{name}/{version})")
+    folders = {"": top}
+    try:
+        for i, f in enumerate(man["files"], 1):
+            d, _, leaf = f["path"].rpartition("/")
+            if d not in folders:
+                folders[d] = gdrive.ensure_path(s, top, d.split("/"))
+            src = host.long_path(base / f["path"])
+            if src.stat().st_size != f["size"]:
+                raise SystemExit(f"rcx: {base / f['path']} changed while it was being registered; try again")
+            gdrive.upload_file(s, folders[d], src, leaf, sha256=f["sha256"])
+            if i % 50 == 0 or f["size"] > 100e6:
+                util.eprint(f"rcx: {i}/{len(man['files'])} file(s) uploaded")
+        deadline = time.time() + 120
+        while True:                       # Google computes checksums a moment after an upload
+            st = gdrive.verify_files(s, top, man["files"])
+            if st["ok"] or not st["pending"] or time.time() > deadline:
+                break
+            time.sleep(3)
+        if not st["ok"]:
+            raise SystemExit(f"rcx: Google Drive does not hold an identical copy of {name}@{version} (missing "
+                             f"{st['missing'][:3]}, different {st['mismatched'][:3]}, unexpected {st['extra'][:3]}, "
+                             f"no checksum yet {st['pending'][:3]}); nothing was registered. Run the command again")
+        _api_write(s, f"datasets/{name}/{version}/manifest.json",
+                   json.dumps({"name": name, "version": version, **man}, indent=2, sort_keys=True) + "\n")
+    except gdrive.DriveError as e:
+        raise SystemExit(f"rcx: {e}. Nothing was registered; run the command again to continue") from None
+
+
+def restore(ref: str, dest: str | Path) -> dict:
+    """Copy a registered dataset back to a local folder and verify count, size and SHA-256 against its manifest.
+    Files already there with the right hash are kept, so an interrupted restore continues; other files of the same
+    name are never overwritten."""
+    from rcx import gdrive
+
+    d = dataset_resolve(ref)
+    files = d["files"]
+    if not files:
+        raise SystemExit(f"rcx: {ref} has no manifest in the primary storage; it cannot be verified")
+    out = Path(dest).expanduser().absolute()
+    if out.exists() and not out.is_dir():
+        raise SystemExit(f"rcx: {out} is not a folder")
+    if host.name == "windows":
+        clash = gdrive._case_clash([f["path"] for f in files])
+        if clash:
+            raise SystemExit(f"rcx: '{clash[0]}' and '{clash[1]}' differ only in upper/lower case; Windows cannot "
+                             "store both")
+    todo, kept, conflict = [], 0, []
+    for f in files:
+        rel = Path(f["path"])
+        if rel.is_absolute() or ".." in rel.parts:
+            raise SystemExit(f"rcx: the manifest of {ref} contains an unsafe path: {f['path']}")
+        p = host.long_path(out / host.local_name(f["path"]))
+        if p.is_file() and p.stat().st_size == f["size"] and gdrive._file_sha256(p) == f["sha256"]:
+            kept += 1
+        elif p.exists():
+            conflict.append(f["path"])
+        else:
+            todo.append((f, p))
+    if conflict:
+        raise SystemExit(f"rcx: {out} already has {len(conflict)} file(s) with other content ({conflict[:3]}); choose "
+                         "an empty folder. Nothing was changed")
+    util.require_space(out, sum(f["size"] for f, _ in todo), "the restore")
+    acct = config.primary_account()
+    base = d["root"] / d["info"].get("path", f"datasets/{d['name']}/{d['version']}")
+    bad = []
+    if todo and gdrive.ready(acct):
+        try:
+            s = gdrive.session(acct)
+            found = gdrive.walk(s, gdrive.dataset_folder(s, gdrive.primary_tree(s), d["name"], d["version"])["id"])
+        except gdrive.DriveError as e:
+            raise SystemExit(f"rcx: {e}") from None
+        for f, p in todo:
+            try:
+                if f["path"] not in found:
+                    raise gdrive.Missing("not on Google Drive")
+                gdrive.download_file(s, found[f["path"]]["id"], p, expected_sha256=f["sha256"])
+            except gdrive.DriveError as e:
+                bad.append(f"{f['path']}: {e}")
+    elif todo and mode() == "mount":
+        for f, p in todo:
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                atomic_copy_file(base / f["path"], p)
+            except OSError as e:
+                bad.append(f"{f['path']}: {e}")
+    verified = sum(1 for f in files if (p := host.long_path(out / host.local_name(f["path"]))).is_file()
+                   and p.stat().st_size == f["size"] and gdrive._file_sha256(p) == f["sha256"])
+    return {"name": d["name"], "version": d["version"], "dir": str(out), "files": len(files), "verified": verified,
+            "reused": kept, "bytes": sum(f["size"] for f in files), "failed": bad[:20],
+            "renamed": [f["path"] for f in files if host.local_name(f["path"]) != f["path"]][:20],
+            "ok": verified == len(files)}
+
+
 def dataset_list() -> list[dict]:
-    root = local_root(config.primary_account())
+    root = _meta_root()
     if not root or not (root / "registry" / "datasets.json").exists():
         return []
     out = []
@@ -211,7 +492,7 @@ def dataset_list() -> list[dict]:
 
 def find_by_hash(content_hash: str) -> tuple[str, str] | None:
     """(name, version) of an already registered dataset with this content, if any."""
-    root = local_root(config.primary_account())
+    root = _meta_root()
     if not root:
         return None
     for name, e in _registry(root)["datasets"].items():
@@ -225,7 +506,7 @@ def dataset_resolve(ref: str) -> dict:
     """Registry entry + manifest file list for 'name' or 'name@version' (follows dedup aliases)."""
     name, _, version = ref.partition("@")
     name = slug(name)
-    root = local_root(config.primary_account())
+    root = _meta_root()
     reg = _registry(root) if root else {"datasets": {}}
     e = reg["datasets"].get(name)
     if not e:
@@ -236,27 +517,40 @@ def dataset_resolve(ref: str) -> dict:
         raise SystemExit(f"rcx: dataset {name} has no version {version}")
     if info.get("alias_of"):
         return dataset_resolve(info["alias_of"]) | {"alias": f"{name}@{version}"}
-    man = util.read_json(root / info.get("path", f"datasets/{name}/{version}") / "manifest.json", default=None)
+    rel = info.get("path", f"datasets/{name}/{version}")
+    if mode() == "api" and not (root / rel / "manifest.json").exists():      # versions are immutable: read once
+        from rcx import gdrive
+
+        try:
+            _api_read(gdrive.session(config.primary_account()), f"{rel}/manifest.json")
+        except gdrive.DriveError as e:
+            raise SystemExit(f"rcx: cannot read the manifest of {name}@{version} on Google Drive: {e}") from None
+    man = util.read_json(root / rel / "manifest.json", default=None)
     return {"name": name, "version": version, "info": info, "files": (man or {}).get("files"),
             "classification": info.get("classification", "research"), "root": root}
 
 
-def record_share(name: str, version: str, account: str, rec: dict) -> None:
-    root = local_root(config.primary_account())
+def _edit_shares(name: str, version: str, change) -> None:
+    root = _meta_root()
     with _registry_lock():
         reg = _registry(root)
-        info = reg["datasets"][name]["versions"][version]
-        keep = {k: rec.get(k) for k in ("email", "folder_id", "permission_id", "role", "shortcut_id", "ok")}
-        info.setdefault("shared_with", {})[account] = keep | {"ts": time.time()}
-        util.write_json(root / "registry" / "datasets.json", reg, mode=0o644)
+        try:
+            _claim_registry(reg)
+        except SystemExit:          # Google holds the permission itself; the registry only remembers it
+            util.log(f"share of {name}@{version} not recorded: another machine writes the registry", level="warn")
+            return
+        change(reg["datasets"][name]["versions"][version])
+        _save_registry(root, reg)
+
+
+def record_share(name: str, version: str, account: str, rec: dict) -> None:
+    keep = {k: rec.get(k) for k in ("email", "folder_id", "permission_id", "role", "shortcut_id", "ok")}
+    _edit_shares(name, version,
+                 lambda info: info.setdefault("shared_with", {}).update({account: keep | {"ts": time.time()}}))
 
 
 def forget_share(name: str, version: str, account: str) -> None:
-    root = local_root(config.primary_account())
-    with _registry_lock():
-        reg = _registry(root)
-        reg["datasets"][name]["versions"][version].get("shared_with", {}).pop(account, None)
-        util.write_json(root / "registry" / "datasets.json", reg, mode=0o644)
+    _edit_shares(name, version, lambda info: info.get("shared_with", {}).pop(account, None))
 
 
 def cloud_copy_state(ref: str) -> dict:
@@ -331,7 +625,7 @@ def usage_summary() -> dict:
         total = 0
         p = root / sub
         if p.exists():
-            for dp, _, fns in os.walk(p):
+            for dp, _, fns in util.walk(p):
                 for fn in fns:
                     try:
                         total += os.lstat(os.path.join(dp, fn)).st_size
@@ -409,10 +703,10 @@ def drivefs_quota(email: str) -> dict | None:
     """
     import sqlite3
 
-    base = paths.REAL_HOME / "Library" / "Application Support" / "Google" / "DriveFS"
-    for db in base.glob("*/metadata_sqlite_db"):
+    base = host.drivefs_dir()
+    for db in base.glob("*/metadata_sqlite_db") if base else ():
         try:
-            con = sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True)
+            con = sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro&immutable=1", uri=True)
             row = con.execute("SELECT value FROM properties WHERE property='driveway_account'").fetchone()
             con.close()
         except sqlite3.Error:
@@ -434,8 +728,17 @@ def drivefs_quota(email: str) -> dict | None:
 
 def quota(account: str) -> list[dict]:
     """All available quota observations for an account, newest source first."""
+    from rcx import gdrive
+
     out = []
     acct = config.account(account)
+    if gdrive.ready(account):
+        try:
+            q = gdrive.quota(account)
+            if q:
+                out.append(q)
+        except gdrive.DriveError as e:
+            util.log(f"Drive API quota of {account} unavailable: {e}", level="warn")
     q = drivefs_quota(acct.email)
     if q:
         out.append(q)
@@ -446,37 +749,18 @@ def quota(account: str) -> list[dict]:
 # ------------------------------------------------------------ sync state ----
 
 def drive_app_running() -> bool:
-    import subprocess
-
-    r = subprocess.run(["pgrep", "-x", "Google Drive"], capture_output=True)
-    return r.returncode == 0
+    return bool(host.drive_app_running())
 
 
 def sync_state(path: Path) -> dict:
-    """macOS File Provider view of a Drive for desktop item: is it really on Google's servers?"""
-    import subprocess
-
-    try:
-        r = subprocess.run(["fileproviderctl", "evaluate", str(path)], capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return {"known": False, "error": str(e)}
-    out = r.stdout + r.stderr
-
-    def flag(name):
-        m = re.search(rf"\b{name} = (\d);", out)
-        return None if not m else m.group(1) == "1"
-
-    err = re.search(r'uploadingError = "(.*?)";', out)
-    reason = re.search(r"NSLocalizedFailureReason=([^,}]+)", out)
-    return {"known": flag("isUploaded") is not None, "uploaded": flag("isUploaded"),
-            "uploading": flag("isUploading"), "shared": flag("isShared"),
-            "error": (reason.group(1).strip() if reason else (err.group(1)[:200] if err else None))}
+    """Is a Drive for desktop item really on Google's servers? Only macOS (File Provider) can tell per item."""
+    return host.sync_state(path)
 
 
 def datasets_shared() -> tuple[bool | None, str]:
     """Offline check before a secondary job reads datasets: has the primary shared its datasets/ folder?
     False is definitive (shared with nobody). True only means shared with someone: the secondary's
-    shortcut (RUNBOOK section 5) cannot be seen from this Mac. None means unknown."""
+    shortcut (RUNBOOK section 5) cannot be seen from this machine. None means unknown."""
     root = local_root(config.primary_account())
     if root is None:
         return None, "primary Drive folder not found"
@@ -493,6 +777,8 @@ def primary_storage_synced() -> tuple[bool, str]:
     """(ok, explanation). ok=False means local Drive writes are not reaching Google Drive."""
     root = local_root(config.primary_account())
     if root is None:
+        if mode() == "api":
+            return True, "no Drive for desktop mount: this machine writes straight to Google Drive through the Drive API"
         return False, "primary Drive for desktop folder not found"
     if not drive_app_running():
         return False, ("Google Drive for desktop is not running, so nothing written under "

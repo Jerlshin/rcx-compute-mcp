@@ -1,4 +1,4 @@
-"""Unified compute resource inventory across all configured accounts and local Apple Silicon.
+"""Unified compute resource inventory across all configured accounts and this machine.
 
 Performs bounded concurrent, non-allocating account health and eligibility probes.
 Compute-unit balances remain strictly independently accounted per account; aggregated totals
@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from rcx import budget, config, failures, ledger, provider, queue_mgr
+from rcx import budget, config, failures, hardware, ledger, provider, queue_mgr
 
 
 @dataclass
@@ -234,19 +234,20 @@ def probe_all(
 
 
 def local_inventory() -> dict[str, Any]:
-    """Summarize local Apple Silicon / host execution capacity."""
+    """Summarize this machine's execution capacity (CPU, Apple Silicon, or NVIDIA CUDA)."""
     rcfg = config.load().get("routing") or {}
     active_local = [
         j for j in ledger.list_jobs(states=("running",), limit=50)
-        if j.get("target") in ("cpu", "mps", "mlx")
+        if j.get("target") in ("cpu", "mps", "mlx", "cuda")
     ]
     return {
         "platform": platform.system(),
         "machine": platform.machine(),
         "cpu_count": os.cpu_count() or 1,
-        "usable_gpu_gb": float(rcfg.get("local_usable_gpu_gb", 9)),
+        "usable_gpu_gb": hardware.usable_gpu_gb(rcfg),
         "local_max_hours": float(rcfg.get("local_max_hours", 0.5)),
-        "devices": ["cpu", "mps", "mlx"] if platform.system() == "Darwin" and platform.machine() == "arm64" else ["cpu"],
+        "devices": hardware.local_devices(),
+        "gpus": list(hardware.nvidia_gpus()),
         "active_local_jobs": len(active_local),
     }
 

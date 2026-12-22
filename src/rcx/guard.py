@@ -12,7 +12,7 @@ This wrapper adds only what a shared, two-account machine needs:
     to `rcx self-update`;
   * `--config PATH` from agents is honoured but remapped into the account's
     profile directory so every session stays visible to the reaper.
-Everything else is passed through untouched (os.execve).
+Everything else is passed through untouched (exec on POSIX; a waited child with the same exit code on Windows).
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 
 from rcx import paths
+from rcx.platform import host
 
 PROVISIONING = {"new", "run"}
 VALUE_GLOBALS = {"--auth", "-c", "--client-oauth-config", "--config"}
@@ -74,7 +75,7 @@ def _opt(rest: list[str], *names: str) -> str | None:
 
 def _sessions_in(path: Path) -> set[str]:
     try:
-        return set(json.loads(path.read_text()).keys())
+        return set(json.loads(path.read_text(encoding="utf-8")).keys())
     except (OSError, json.JSONDecodeError):
         return set()
 
@@ -140,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
         _die(f"account '{account}' is not signed in. The human must run `rcx auth login {account}` "
              "in a terminal (agents cannot complete Google sign-in).", 4)
     if not creates:
-        os.execve(cmd[0], cmd, env)
+        return host.exec_replace(cmd, env)
 
     # ---- provisioning path: verify identity, check budget, obtain approval ----
     from rcx import accounts, approval, budget, ledger

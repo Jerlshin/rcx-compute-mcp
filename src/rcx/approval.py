@@ -4,34 +4,32 @@ Anything that provisions a Colab runtime (and therefore burns compute units)
 needs one of:
   1. a matching, unexpired, HMAC-signed grant created earlier by the human
      (`rcx approve ...`): a bounded, pre-approved batch;
-  2. a human click on a native macOS dialog (preferred: an agent's shell tool
+  2. a human click on a native dialog (macOS or Windows) (preferred: an agent's shell tool
      can't answer it through stdin);
   3. a typed confirmation on a real terminal when no GUI is available and the
      process is not running under a coding agent.
 Otherwise the request is denied. There is deliberately no environment variable
 or flag that approves automatically.
 
-Grants and repo authorisations are signed with a key held in the macOS login
-keychain, so hand-editing state/grants.json or state/repos.json invalidates them.
+Grants and repo authorisations are signed with a key held in the OS
+credential store, so hand-editing state/grants.json or state/repos.json invalidates them.
 """
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import hmac
 import json
 import os
 import secrets
-import subprocess
 import sys
 import time
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from rcx import config, ledger, paths, util
+from rcx.platform import host
 
 KEY_SERVICE = "research-compute/approval-key"
 AGENT_ENV_MARKERS = (
@@ -68,9 +66,9 @@ _KEY_CACHE: bytes | None = None
 def _hmac_key() -> bytes:
     global _KEY_CACHE
     if _KEY_CACHE is None:
-        from keyring.backends import macOS
+        import rcx_keyring
 
-        kr = macOS.Keyring()
+        kr = rcx_keyring.default_store()
         val = kr.get_password(KEY_SERVICE, "hmac")
         if not val:
             val = secrets.token_hex(32)
@@ -88,15 +86,8 @@ def verify_sig(record: dict) -> bool:
     return hmac.compare_digest(record.get("sig", ""), sign(record))
 
 
-@contextmanager
-def _locked(path: Path) -> Iterator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(str(path) + ".lock", "a") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+def _locked(path: Path):
+    return util.file_lock(Path(f"{path}.lock"))
 
 
 # ------------------------------------------------------------- humans ----
@@ -111,21 +102,11 @@ def agent_context() -> str | None:
 def _dialog(req: Request, timeout: int) -> tuple[bool, str]:
     text = (f"research-compute approval ({req.action})\n\n{req.summary}\n\n"
             f"Requested by: {agent_context() or 'terminal'}  (pid {os.getppid()})")
-    script = ("on run argv\n"
-              " set r to display dialog (item 1 of argv) with title \"research-compute\" "
-              "buttons {\"Deny\", \"Approve\"} default button \"Deny\" cancel button \"Deny\" "
-              f"with icon caution giving up after {int(timeout)}\n"
-              " if gave up of r then return \"timeout\"\n"
-              " return button returned of r\nend run")
-    try:
-        res = subprocess.run(["/usr/bin/osascript", "-e", script, text[:1800]],
-                             capture_output=True, text=True, timeout=timeout + 30)
-    except subprocess.TimeoutExpired:
-        return False, "dialog timed out"
-    out = (res.stdout or "").strip()
-    if res.returncode == 0 and out == "Approve":
+    answer = host.confirm("research-compute", text[:1800], timeout)
+    if answer == "approve":
         return True, "dialog"
-    return False, "denied in dialog" if out != "timeout" else "dialog timed out"
+    return False, {"timeout": "dialog timed out", "unavailable": "no dialog could be shown"}.get(
+        answer, "denied in dialog")
 
 
 def _tty(req: Request) -> tuple[bool, str]:
@@ -162,7 +143,7 @@ def human(req: Request) -> dict:
                      level="warn")
         raise NotApproved(how)
     if util.gui_available():
-        util.eprint(f"rcx: waiting up to {timeout}s for approval in a macOS dialog...")
+        util.eprint(f"rcx: waiting up to {timeout}s for approval in a {host.label} dialog...")
         ok, how = _dialog(req, timeout)
     elif util.is_interactive() and not agent_context():
         ok, how = _tty(req)
@@ -251,7 +232,7 @@ def _grant_matches(g: dict, req: Request) -> bool:
         if not req.repo:
             return False
         rp = str(Path(req.repo).resolve())
-        if not any(rp == r or rp.startswith(r.rstrip("/") + "/") for r in g["repos"]):
+        if not any(Path(rp) == Path(r) or Path(r) in Path(rp).parents for r in g["repos"]):
             return False
     return True
 
@@ -304,7 +285,8 @@ def _load_repos() -> dict[str, dict]:
 
 def _employer_path(path: str) -> bool:
     markers = config.load().get("policy", {}).get("employer_path_markers", [])
-    return any(m and m.lower() in path.lower() for m in markers)
+    norm = path.replace("\\", "/").lower()
+    return any(m and m.replace("\\", "/").lower() in norm for m in markers)
 
 
 def repo_status(repo: str) -> dict | None:

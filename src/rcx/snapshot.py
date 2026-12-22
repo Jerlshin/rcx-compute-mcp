@@ -33,7 +33,8 @@ import tomllib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from rcx import config
+from rcx import config, util
+from rcx.platform import host
 
 SECRET_FILES = [
     ".env", ".env.*", "*.env", ".envrc", "*.pem", "*.key", "*.p12", "*.pfx", "*.keystore", "*.jks",
@@ -158,7 +159,7 @@ def load_repo_rules(root: Path) -> tuple[list[str], list[str], dict]:
     incl: list[str] = []
     ign = root / ".rcxignore"
     if ign.exists():
-        for line in ign.read_text().splitlines():
+        for line in ign.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -167,7 +168,7 @@ def load_repo_rules(root: Path) -> tuple[list[str], list[str], dict]:
     rt = root / ".rcx.toml"
     if rt.exists():
         try:
-            settings = tomllib.loads(rt.read_text())
+            settings = tomllib.loads(rt.read_text(encoding="utf-8"))
         except tomllib.TOMLDecodeError as e:
             raise SystemExit(f"rcx: cannot parse {rt}: {e}")
     excl += list(settings.get("snapshot", {}).get("exclude", []))
@@ -176,7 +177,7 @@ def load_repo_rules(root: Path) -> tuple[list[str], list[str], dict]:
 
 def classify(rel: str, repo_excl: list[str], repo_incl: list[str]) -> str | None:
     """Return an exclusion reason or None when the file may be uploaded."""
-    if _first_match(rel, SECRET_FILES):
+    if _first_match(rel, SECRET_FILES) or (host.name == "windows" and _first_match(rel.lower(), SECRET_FILES)):
         return "secret-file"
     if _first_match(rel, ENV_CACHE):
         return "env/cache"
@@ -206,7 +207,8 @@ def scan_content(data: bytes) -> tuple[str | None, bool]:
 # ------------------------------------------------------------------ git ----
 
 def git(root: Path, *args: str, check: bool = True) -> str:
-    res = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    res = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, encoding="utf-8",
+                         errors="surrogateescape")
     if check and res.returncode != 0:
         raise SystemExit(f"rcx: git {' '.join(args)} failed: {res.stderr.strip()}")
     return res.stdout
@@ -214,7 +216,7 @@ def git(root: Path, *args: str, check: bool = True) -> str:
 
 def repo_root(path: str | Path) -> Path | None:
     res = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, encoding="utf-8")
     return Path(res.stdout.strip()) if res.returncode == 0 else None
 
 
@@ -240,11 +242,35 @@ def provenance(root: Path, mode: str) -> dict:
     return p
 
 
+# The runtime is Linux: committed text is uploaded exactly as git stores it, whatever this host's line-ending settings.
+_GIT_LF = ("-c", "core.autocrlf=false", "-c", "core.eol=lf")
+
+
+def _executable(root: Path) -> set[str] | None:
+    """Tracked files git records as executable. None = ask the file system (POSIX hosts keep the bit there)."""
+    if host.name != "windows":
+        return None
+    raw = git(root, "ls-files", "-z", "--stage")
+    return {e.partition("\t")[2] for e in raw.split("\0") if e.startswith("100755 ")}
+
+
+def _crlf_checkout(root: Path) -> set[str]:
+    """Tracked text files that git keeps with LF but checked out with CRLF (Windows, core.autocrlf)."""
+    if host.name != "windows":
+        return set()
+    out = set()
+    for e in git(root, "ls-files", "-z", "--eol").split("\0"):
+        info, _, name = e.partition("\t")
+        if info.startswith("i/lf") and " w/crlf" in info:
+            out.add(name)
+    return out
+
+
 def _committed_files(root: Path, repo_excl: list[str], repo_incl: list[str],
                      max_file: float, max_file_mb: float, excluded: list[dict]) -> list[tuple[str, bytes, int]]:
     """(path, content, mode) for kept blobs at HEAD, filtering exclusions & size BEFORE reading content."""
     out = []
-    proc = subprocess.Popen(["git", "-C", str(root), "archive", "--format=tar", "HEAD"],
+    proc = subprocess.Popen(["git", "-C", str(root), *_GIT_LF, "archive", "--format=tar", "HEAD"],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdout and proc.stderr
     try:
@@ -289,16 +315,16 @@ def _inside(root_resolved: Path, fp: Path) -> bool:
 
 def _expand_include(root: Path, inc: str) -> list[str]:
     p = (root / inc).resolve()
-    if not str(p).startswith(str(root.resolve()) + os.sep) and p != root.resolve():
+    if not p.is_relative_to(root.resolve()):
         raise SystemExit(f"rcx: --include {inc} is outside the repository")
     if p.is_file():
-        return [str(p.relative_to(root.resolve()))]
+        return [p.relative_to(root.resolve()).as_posix()]
     if p.is_dir():
         out = []
         for dp, dns, fns in os.walk(p):
             dns[:] = [d for d in dns if d not in (".git", ".venv", "venv", "node_modules", "__pycache__")]
             for fn in fns:
-                out.append(str((Path(dp) / fn).relative_to(root.resolve())))
+                out.append((Path(dp) / fn).relative_to(root.resolve()).as_posix())
         return out
     raise SystemExit(f"rcx: --include {inc} does not exist")
 
@@ -333,6 +359,7 @@ def build(path: str | Path, *, mode: str = "committed", includes: list[str] | No
             candidates.append((rel, data, fmode, "head"))
     else:
         root_real = root.resolve()
+        lf, exe = _crlf_checkout(root), _executable(root)
         for rel in _worktree_files(root):
             fp = root / rel
             if not _inside(root_real, fp):
@@ -346,7 +373,11 @@ def build(path: str | Path, *, mode: str = "committed", includes: list[str] | No
             if fp.stat().st_size > max_file:
                 snap.excluded.append({"path": rel, "reason": f"size>{scfg['max_file_mb']}MB"})
                 continue
-            candidates.append((rel, fp.read_bytes(), 0o755 if os.access(fp, os.X_OK) else 0o644, "worktree"))
+            data = fp.read_bytes()
+            if rel in lf:
+                data = data.replace(b"\r\n", b"\n")
+            runnable = os.access(fp, os.X_OK) if exe is None else rel in exe
+            candidates.append((rel, data, 0o755 if runnable else 0o644, "worktree"))
     seen = {c[0] for c in candidates} | {e["path"] for e in snap.excluded}
     for inc in includes or []:
         for rel in _expand_include(root, inc):
@@ -363,7 +394,8 @@ def build(path: str | Path, *, mode: str = "committed", includes: list[str] | No
             if fp.stat().st_size > max_file:
                 snap.excluded.append({"path": rel, "reason": f"size>{scfg['max_file_mb']}MB"})
                 continue
-            candidates.append((rel, fp.read_bytes(), 0o755 if os.access(fp, os.X_OK) else 0o644, "include"))
+            runnable = host.name != "windows" and os.access(fp, os.X_OK)
+            candidates.append((rel, fp.read_bytes(), 0o755 if runnable else 0o644, "include"))
             seen.add(rel)
 
     kept: list[tuple[str, bytes, int]] = []
@@ -402,7 +434,7 @@ def build(path: str | Path, *, mode: str = "committed", includes: list[str] | No
         tar_path = out_dir / "snapshot.tar.gz"
         _write_tar(tar_path, kept)
         snap.tar_path = str(tar_path)
-        (out_dir / "manifest.json").write_text(json.dumps(snap.manifest(), indent=2, default=str))
+        util.write_text(out_dir / "manifest.json", json.dumps(snap.manifest(), indent=2, default=str))
     return snap
 
 

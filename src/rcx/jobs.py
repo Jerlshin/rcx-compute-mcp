@@ -5,14 +5,14 @@ Lifecycle of a cloud job (each step is recorded in the ledger):
   snapshot -> mount Drive -> launch runner (busy kernel) -> monitor -> fetch
   artifacts -> copy to primary storage -> release runtime (colab stop)
 
-The engine (`rcx _execute JOB`) runs detached under `caffeinate -i`. It is
+The engine (`rcx _execute JOB`) runs detached and keeps the machine from idle-sleeping (caffeinate on macOS, a power request on Windows). It is
 idempotent: if it dies, `rcx reap` (or `rcx monitor JOB`) restarts it and it
 continues from the recorded phase instead of provisioning again.
 """
 
 from __future__ import annotations
 
-import fcntl
+import functools
 import hashlib
 import itertools
 import json
@@ -28,8 +28,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rcx import (accounts, approval, budget, colabcli, config, failures, ledger, paths, provider,
+from rcx import (accounts, approval, budget, colabcli, config, failures, hardware, hostid, ledger, paths, provider,
                  queue_mgr, router, scheduler, snapshot, storage, util)
+from rcx.platform import host
 
 REMOTE_ROOT = f"{paths.VM_CONTENT}/rcx"
 ACTIVE = ("queued", "approved", "waiting", "provisioning", "uploading", "launching", "running", "finishing", "fetching")
@@ -83,6 +84,7 @@ class JobSpec:
     queue_if_busy: bool = False
     adopt_existing: bool = False
     adopt_endpoint: str | None = None
+    local_shell: str = "auto"    # local jobs only: auto | cmd | powershell | bash
 
 
 # ------------------------------------------------------------- planning ----
@@ -252,27 +254,46 @@ def _run_local_runs(spec: JobSpec, decision: router.Decision, job_id: str, jd: P
         env.update({"RCX_JOB_ID": job_id, "RCX_RUN_ID": run["id"], "RCX_RUN_DIR": str(rd),
                     "RCX_OUTPUT_DIR": str(rd / "outputs"), "RCX_CKPT_DIR": str(rd / "checkpoints"),
                     "RCX_METRICS_DIR": str(rd / "metrics"), "RCX_LOG_DIR": str(rd / "logs"),
-                    "RCX_DEVICE": {"mps": "mps", "mlx": "mlx"}.get(decision.target, "cpu"),
+                    "RCX_DEVICE": decision.target if decision.target in ("mps", "mlx", "cuda") else "cpu",
                     "RCX_ACCELERATOR": decision.accelerator, "PYTHONUNBUFFERED": "1"})
         if decision.target == "mps":
             env["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
         env.update({k: str(v) for k, v in run.get("env", {}).items()})
         log_path = rd / "logs" / "stdout.log"
         util.eprint(f"rcx: [{job_id}/{run['id']}] local {decision.target}: {run['command']}")
-        with open(log_path, "wb") as log:
-            proc = subprocess.Popen(["/bin/bash", "-lc", run["command"]], cwd=cwd, env=env,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            assert proc.stdout
-            for chunk in iter(lambda: proc.stdout.readline(), b""):
-                log.write(chunk)
-                if not detach:
-                    sys.stdout.buffer.write(chunk)
-                    sys.stdout.flush()
-            rc = proc.wait()
+        argv = hardware.local_argv(run, spec.local_shell, env)
+        if decision.target == "cuda":
+            _require_working_cuda(run, argv, cwd, env)
+        with open(log_path, "wb") as log, host.keep_awake():
+            group = host.run_group(argv, stdout=subprocess.PIPE, cwd=cwd, env=env)
+            out = group.proc.stdout
+            assert out
+            try:
+                for chunk in iter(out.readline, b""):
+                    log.write(chunk)
+                    if not detach:
+                        sys.stdout.buffer.write(chunk)
+                        sys.stdout.flush()
+                rc = group.wait()
+            except BaseException:       # Ctrl-C, a closed terminal, a full disk: never leave the job's processes behind
+                group.terminate()
+                raise
+            finally:
+                group.close()
         overall = overall or rc
         if rc != 0 and spec.stop_on_failure:
             break
     return overall
+
+
+def _require_working_cuda(run: dict, argv, cwd: Path, env: dict) -> None:
+    """The driver being present says nothing about the job's own Python: ask that interpreter. A failure stops here
+    with the fix; it never turns into a (chargeable) cloud job or a silent CPU run."""
+    res = hardware.cuda_in_workload(run, argv, cwd, env)
+    if res["ok"] is False:
+        raise SystemExit(f"rcx: {res['detail']}. Nothing was started and nothing was sent to the cloud. "
+                         "Use --target cpu to run on the CPU, or --target colab for a cloud GPU.")
+    util.eprint(f"rcx: CUDA check: {res['detail']}")
 
 
 # ---------------------------------------------------------------- submit ----
@@ -346,7 +367,7 @@ def submit(specs: list[JobSpec], *, dry_run: bool = False, wait: bool = False,
             raise SystemExit(
                 f"rcx: repository {snapshot.repo_root(spec.repo)} is not authorised for cloud execution.\n"
                 f"     Authorise it once (the human confirms in a dialog):\n"
-                f"       rcx repo authorize {shlex.quote(str(snapshot.repo_root(spec.repo)))} "
+                f"       rcx repo authorize {host.join([str(snapshot.repo_root(spec.repo))])} "
                 f"--classification research|personal|open-source")
         ds_plan, ds_lines = _plan_datasets(spec, acct, dry_run=dry_run)
         accounts.require_verified(acct, live=True)
@@ -561,7 +582,7 @@ def _plan_datasets(spec: JobSpec, acct: str, *, dry_run: bool = False) -> tuple[
     repo_cls = (approval.repo_status(spec.repo) or {}).get("classification", "research") if spec.repo else None
     for ref in spec.datasets:
         p = Path(ref).expanduser()
-        if ("/" in ref or ref.startswith(".")) and p.exists():
+        if ("/" in ref or "\\" in ref or ref.startswith(".")) and p.exists():
             root = Path(snapshot.repo_root(spec.repo)).resolve()
             rp = p.resolve()
             if rp != root and root not in rp.parents:
@@ -700,7 +721,7 @@ def _write_remote_job(j: dict, requirements: str | None) -> None:
     job = {
         "job_id": j["id"], "remote_dir": remote_dir, "snapshot_parts": parts,
         "snapshot_sha256": snap_hasher.hexdigest(), "snapshot_hash": j["snap_hash"],
-        "runs": spec.runs, "env_mode": spec.env_mode, "keep_frameworks": spec.keep_frameworks,
+        "runs": [{k: v for k, v in r.items() if k != "argv"} for r in spec.runs], "env_mode": spec.env_mode, "keep_frameworks": spec.keep_frameworks,
         "requirements": requirements, "setup": spec.setup, "datasets": datasets,
         "resume_from": spec.resume_from, "drive_run_dir": drive_run_dir, "require_drive": spec.require_drive,
         "max_hours": j["hours"], "grace_s": 120, "sync_minutes": float(b["checkpoint_sync_minutes"]),
@@ -713,12 +734,12 @@ def _write_remote_job(j: dict, requirements: str | None) -> None:
         "stage_hf_cache": f"{storage.vm_root(j['account'])}/hf-cache/hub" if spec.stage_hf_cache else None,
         "persist_hf_cache": f"{storage.vm_root(j['account'])}/hf-cache/hub" if spec.persist_hf_cache else None,
     }
-    (up / "job.json").write_text(json.dumps(job, indent=1))
+    util.write_text(up / "job.json", json.dumps(job, indent=1))
     shutil.copy2(paths.REMOTE_SRC / "runner.py", up / "runner.py")
     if (j["dir"] / "manifest.json").exists():  # snapshot provenance travels with the run (Drive _rcx/)
         shutil.copy2(j["dir"] / "manifest.json", up / "manifest.json")
-    (up / "launcher.py").write_text(LAUNCHER.format(remote_dir=remote_dir))
-    (j["dir"] / "remote_job.json").write_text(json.dumps(job, indent=1))
+    util.write_text(up / "launcher.py", LAUNCHER.format(remote_dir=remote_dir))
+    util.write_text(j["dir"] / "remote_job.json", json.dumps(job, indent=1))
 
 
 LAUNCHER = """# @title research-compute runner
@@ -748,9 +769,7 @@ def _stage_secrets(jd: Path, names: list[str]) -> None:
         lines.append(f"{n}={v}")
     p = jd / "upload" / ".secrets.env"
     p.parent.mkdir(exist_ok=True)
-    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write("\n".join(lines) + "\n")
+    util.write_private(p, "\n".join(lines) + "\n")
 
 
 def engine_lock_held(job_id: str) -> bool:
@@ -760,27 +779,41 @@ def engine_lock_held(job_id: str) -> bool:
         return False
     try:
         with open(lock_path, "a") as lf:
-            try:
-                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+            if not host.lock(lf, blocking=False):
                 return True
-            fcntl.flock(lf, fcntl.LOCK_UN)
+            host.unlock(lf)
             return False
     except OSError:
         return False
 
 
+def engine_alive(job: dict) -> bool:
+    """Is this job's engine running on THIS machine? The engine lock (released by the OS when the process dies) is
+    proof; the recorded pid only bridges the moment before the engine takes it, and counts only while it is still the
+    same process (start time), so a reused pid never passes for an engine."""
+    if engine_lock_held(job["id"]):
+        return True
+    pid = job.get("pid")
+    if not host.pid_alive(pid):
+        return False
+    rec = util.read_json(paths.RUNS / job["id"] / "engine.pid.json", None)
+    if not rec or rec.get("pid") != pid or not rec.get("started"):
+        return True
+    now_started = host.process_started(pid)
+    return now_started is None or abs(now_started - float(rec["started"])) < 3
+
+
 def spawn_engine(job_id: str) -> int:
+    why = hostid.foreign_state()
+    if why:
+        raise SystemExit(f"rcx: {why}")
     log = paths.RUNS / job_id / "engine.log"
     log.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [str(paths.RCX_BIN), "_execute", job_id]
-    if Path("/usr/bin/caffeinate").exists():
-        cmd = ["/usr/bin/caffeinate", "-i"] + cmd
     with open(log, "ab") as f:
-        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
-                             start_new_session=True, env=dict(os.environ))
-    ledger.update_job(job_id, pid=p.pid)
-    return p.pid
+        pid = host.spawn_detached([*paths.RCX_CMD, "_execute", job_id], env=dict(os.environ), stdout=f)
+    util.write_json(log.with_name("engine.pid.json"), {"pid": pid, "started": host.process_started(pid)})
+    ledger.update_job(job_id, pid=pid)
+    return pid
 
 
 # ---------------------------------------------------------------- engine ----
@@ -844,6 +877,15 @@ class Engine:
                 d = storage.dataset_resolve(ref)
                 base = d["root"] / d["info"].get("path", f"datasets/{d['name']}/{d['version']}")
                 missing = [f["path"] for f in d["files"] or [] if not (base / f["path"]).is_file()]
+                if missing and self._may_use_primary_drive():
+                    # Not on this machine (Drive API storage, or registered elsewhere): the runtime pulls it from
+                    # Google Drive, provided Google holds every file with the registered SHA-256.
+                    st = storage.cloud_copy_state(ref)
+                    if st.get("ok") and st.get("folder_id"):
+                        self.log(f"dataset {ref}: {st['verified']} file(s) verified on Google Drive; the runtime pulls "
+                                 "them through the Drive API")
+                        out[ref] = {"cloud": {k: st.get(k) for k in ("verified", "files", "method", "folder_id")}}
+                        continue
                 if missing or not d["files"]:
                     return self._refuse(f"dataset {ref}: local copy incomplete ({missing[:3]})")
                 self.log(f"dataset {ref}: {len(d['files'])} file(s) will be uploaded from this laptop and "
@@ -1622,8 +1664,7 @@ class Engine:
             self.log("Google wants a browser consent click for Drive on this runtime; not asking (unattended)")
         elif consent:
             consent_file = self.dir / "drive_consent_url.txt"
-            consent_file.write_text(consent + "\n")
-            os.chmod(consent_file, 0o600)
+            util.write_private(consent_file, consent + "\n")
             self.log(f"Google asks for Drive consent for {email} (Colab asks on every new runtime). Open the URL in "
                      f"{consent_file} while signed in as {email}; rcx retries the mount automatically.", "warn")
             util.notify("rcx: Drive consent needed", f"{self.id}: approve Drive access as {email} "
@@ -1681,7 +1722,7 @@ class Engine:
             st = json.loads(tmp.read_text())
         except json.JSONDecodeError:
             return None
-        os.replace(tmp, self.dir / "status.json")
+        host.replace(tmp, self.dir / "status.json")
         return st
 
     def session_alive(self) -> bool | None:
@@ -1804,7 +1845,7 @@ class Engine:
 
     def request_stop(self, why: str) -> None:
         flag = self.dir / "STOP"
-        flag.write_text(why)
+        util.write_text(flag, why)
         colabcli.upload_file(self.acct, self.session, flag, f"{self.remote}/STOP", timeout=120, retries=3)
 
     def fetch_artifacts(self) -> dict:
@@ -1844,13 +1885,13 @@ class Engine:
             for m in tf.getmembers():
                 if m.name.startswith("/") or ".." in Path(m.name).parts:
                     raise RuntimeError(f"unsafe artifact path {m.name}")
-            tf.extractall(out, filter="data")
+            util.extract_tar(tf, out)
         tgz.unlink(missing_ok=True)           # avoid 2x local SSD duplication
         verified, mismatch = 0, []
         manifest = out / "_rcx" / "files.json"
         if manifest.exists():
             for rel, meta in json.loads(manifest.read_text()).items():
-                f = out / rel
+                f = out / host.local_name(rel)
                 if f.exists():
                     if _file_sha256(f) == meta["sha256"]:
                         verified += 1
@@ -1978,7 +2019,7 @@ class Engine:
             fid = gdrive.run_folder(store, run_folder_names(self.job["repo"], self.spec.get("experiment"), self.id))
             self._push_token()
             cfg = self.dir / "drive_api.json"
-            cfg.write_text(json.dumps({"folder_id": fid, "base": gdrive.API.rsplit("/drive/v3", 1)[0]}))
+            util.write_text(cfg, json.dumps({"folder_id": fid, "base": gdrive.API.rsplit("/drive/v3", 1)[0]}))
             colabcli.upload_file(self.acct, self.session, cfg, f"{self.remote}/drive_api.json",
                                  timeout=300, retries=3)
         except Exception as e:
@@ -2058,12 +2099,8 @@ class Engine:
                                   "([autonomy] drive_api_all_accounts = false or drive_api_upload = false)")
         tok = gdrive.access_token(self._storage_acct(), min_valid_s=2700)
         tmp = self.dir / ".drive_token.json"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.write(fd, json.dumps(tok).encode())
-        finally:
-            os.close(fd)
-        try:
+            util.write_private(tmp, json.dumps(tok))
             colabcli.upload_file(self.acct, self.session, tmp, f"{self.remote}/drive_token.json",
                                  timeout=300, retries=3)
         finally:
@@ -2076,7 +2113,7 @@ class Engine:
         pushed after the runner's own scrub never outlives the job (e.g. on a --keep runtime)."""
         tmp = self.dir / ".drive_token.blank"
         try:
-            tmp.write_text(json.dumps({"access_token": "", "expiry": 0}))
+            util.write_text(tmp, json.dumps({"access_token": "", "expiry": 0}))
             colabcli.upload_file(self.acct, self.session, tmp, f"{self.remote}/drive_token.json", timeout=120,
                                  retries=2)
         except Exception as e:
@@ -2203,7 +2240,7 @@ class Engine:
         old = self.spec.get("resume_of")
         if old and remote_job.get("resume_from") and not skip_resume:
             src = Engine(old)._archive_dir()
-            files = [(p, str(p.relative_to(src))) for p in sorted(src.rglob("*"))
+            files = [(p, p.relative_to(src).as_posix()) for p in sorted(src.rglob("*"))
                      if p.is_file() and "checkpoints" in p.relative_to(src).parts]
             if not files:
                 raise colabcli.ColabError(f"resume: no checkpoints of {old} in {src}; refusing to restart from "
@@ -2268,17 +2305,18 @@ class Engine:
                 for m in tf.getmembers():
                     if m.name.startswith("/") or ".." in Path(m.name).parts:
                         raise RuntimeError(f"unsafe relay path {m.name}")
-                tf.extractall(ex, filter="data")
+                util.extract_tar(tf, ex)
             tar.unlink()
             bad = [rel for rel, want in b["files"].items()
-                   if not (ex / rel).is_file() or _file_sha256(ex / rel) != want]
+                   if not (ex / host.local_name(rel)).is_file() or _file_sha256(ex / host.local_name(rel)) != want]
             if bad:
                 shutil.rmtree(ex, ignore_errors=True)
                 self.log(f"relay bundle {b['seq']}: {len(bad)} file(s) failed sha256 ({bad[:3]}); will retry", "error")
                 break
             for rel in b["files"]:
-                (dst / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(ex / rel, dst / rel)
+                target = dst / host.local_name(rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ex / host.local_name(rel), target)
                 state["files"][rel] = b["files"][rel]
             shutil.rmtree(ex, ignore_errors=True)
             done = state["seq"] = b["seq"]
@@ -2287,7 +2325,7 @@ class Engine:
                      f"archived to {dst}")
         if done > int(state.get("acked", 0)):
             ack = rdir / "ack"
-            ack.write_text(str(done))
+            util.write_text(ack, str(done))
             # an upload, not `colab exec`: exec hangs while the runtime is busy training
             try:
                 colabcli.upload_file(self.acct, self.session, ack, f"{self.remote}/relay/ack",
@@ -2441,12 +2479,14 @@ class Engine:
 
     def run(self) -> int:
         lock = open(self.dir / "engine.lock", "a")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not host.lock(lock, blocking=False):
             lock.close()
             print("another engine is already handling this job")
             return 0
+        with host.keep_awake():         # Windows; on macOS caffeinate already wraps the engine
+            return self._run(lock)
+
+    def _run(self, lock) -> int:
         phase = self.result.get("phase", "approved")
         if phase == "done":
             lock.close()
@@ -2670,7 +2710,7 @@ def pull_artifacts(job_id: str, *, checkpoints: bool = False, path_filter: str |
     for p in sorted(src.rglob("*")):
         if not p.is_file():
             continue
-        rel = str(p.relative_to(src))
+        rel = p.relative_to(src).as_posix()
         if filt and not (rel == filt or rel.startswith(filt + "/")):
             continue
         if not checkpoints and "checkpoints" in Path(rel).parts and not filt:
@@ -2786,7 +2826,7 @@ def resume(job_id: str, *, max_hours: float | None = None, accelerator: str | No
     return submit([spec])
 
 
-def sweep_runs(command: str, grid: list[str], seeds: list[int] | None) -> list[dict]:
+def sweep_runs(command: str, grid: list[str], seeds: list[int] | None, argv: list[str] | None = None) -> list[dict]:
     axes: list[tuple[str, list[str]]] = []
     for g in grid:
         if "=" not in g:
@@ -2803,7 +2843,11 @@ def sweep_runs(command: str, grid: list[str], seeds: list[int] | None) -> list[d
             cmd = cmd.replace("{" + k + "}", shlex.quote(v))
         env = {f"RCX_PARAM_{k.upper()}": v for k, v in params.items()}
         env["RCX_PARAMS"] = json.dumps(params)
-        runs.append({"id": f"r{i:03d}", "command": cmd, "env": env, "params": params})
+        run = {"id": f"r{i:03d}", "command": cmd, "env": env, "params": params}
+        if argv:
+            run["argv"] = [functools.reduce(lambda a, kv: a.replace("{" + kv[0] + "}", kv[1]), params.items(), a)
+                           for a in argv]
+        runs.append(run)
     return runs
 
 
@@ -2930,15 +2974,7 @@ def adopt(job_id: str, *, account: str | None = None, endpoint: str | None = Non
         ledger.update_job(job["id"], state="approved")
         spawn_engine(job["id"])
     else:
-        pid = job.get("pid")
-        alive = False
-        if pid:
-            try:
-                os.kill(int(pid), 0)
-                alive = True
-            except OSError:
-                alive = False
-        if not alive:
+        if not engine_alive(job):
             spawn_engine(job["id"])
 
     return {

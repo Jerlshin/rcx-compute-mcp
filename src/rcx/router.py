@@ -1,4 +1,4 @@
-"""Intelligent compute routing: local CPU / MPS / MLX vs Colab GPU/TPU.
+"""Intelligent compute routing: local CPU / MPS / MLX / CUDA vs Colab GPU/TPU.
 
 Transparent rules, not magic: every decision carries its reasons. Inputs come
 from explicit flags first, then from a cheap static scan of the repository
@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from rcx import budget, config
+from rcx import budget, config, hardware
 
 CUDA_ONLY = ("bitsandbytes", "unsloth", "flash_attn", "vllm", "deepspeed", "xformers", "apex",
              "triton", "auto_gptq", "awq", "liger_kernel", "cupy", "tensorrt", "nvidia.dali")
@@ -29,7 +29,7 @@ class Workload:
     command: str
     repo: str | None = None
     kind: str = "train"                  # test|debug|smoke|eval|inference|train|finetune|sweep|hpo
-    target: str = "auto"                 # auto|local|cpu|mps|mlx|colab
+    target: str = "auto"                 # auto|local|cpu|mps|mlx|cuda|colab
     accelerator: str = "auto"            # auto|T4|L4|A100|G4|H100|V5E1|V6E1|CPU
     hours: float | None = None
     vram_gb: float | None = None
@@ -45,8 +45,8 @@ class Workload:
 
 @dataclass
 class Decision:
-    target: str                          # cpu|mps|mlx|colab
-    accelerator: str                     # CPU|MPS|MLX|T4|...
+    target: str                          # cpu|mps|mlx|cuda|colab
+    accelerator: str                     # CPU|MPS|MLX|CUDA|T4|...
     high_mem: bool = False
     hours: float = 1.0
     vram_est_gb: float | None = None
@@ -156,6 +156,17 @@ def estimate_vram_gb(params_b: float | None, method: str | None, precision: str)
     return round(gb, 1), how
 
 
+def _require_local(target: str) -> None:
+    """An explicit device this machine does not have is an error, never a silent substitute."""
+    if target in hardware.local_devices():
+        return
+    if target in ("mps", "mlx"):
+        raise SystemExit(f"rcx: --target {target} needs an Apple Silicon Mac; this machine offers "
+                         f"{', '.join(hardware.local_devices())}")
+    raise SystemExit("rcx: --target cuda needs an NVIDIA GPU with a working driver on this machine (`nvidia-smi` "
+                     "reports none). Use --target cpu, or --target colab for a cloud GPU")
+
+
 def route(w: Workload) -> Decision:
     rcfg = config.load()["routing"]
     cat = config.accelerator_catalog()
@@ -173,40 +184,54 @@ def route(w: Workload) -> Decision:
 
     # 1. explicit targets
     t = w.target.lower()
-    if t in ("cpu", "mps", "mlx", "local"):
-        if needs_cuda:
+    gpu = hardware.local_gpu()                       # mps on a Mac, cuda with an NVIDIA driver, or None
+    cuda_here = gpu == "cuda"
+    if t in ("cpu", "mps", "mlx", "cuda", "local"):
+        if t in ("mps", "mlx", "cuda"):
+            _require_local(t)
+        if t == "local":
+            t = "mlx" if scan["mlx"] and gpu == "mps" else (gpu or "cpu")
+        if needs_cuda and t != "cuda":
             d.reasons.append("WARNING: local target requested but the workload looks CUDA-dependent")
-        d.target = "mlx" if (t == "mlx" or (t == "local" and scan["mlx"])) else ("cpu" if t == "cpu" else "mps")
+        d.target = t
         d.accelerator = d.target.upper()
         d.reasons.append(f"target '{w.target}' requested explicitly")
         return d
     explicit_acc = w.accelerator.upper() if w.accelerator and w.accelerator.lower() != "auto" else None
 
     # 2. stay local when that is clearly appropriate
+    cloud_needs_cuda = needs_cuda
     if t == "auto" and not explicit_acc:
+        on_gpu = gpu if gpu and (scan["torch"] or (needs_cuda and cuda_here)) else "cpu"
+        if cuda_here:
+            needs_cuda = False                       # this machine satisfies it; memory and time still decide
         if w.kind in LOCAL_KINDS and not needs_cuda:
-            d.target = "mlx" if scan["mlx"] else ("mps" if scan["torch"] else "cpu")
+            d.target = "mlx" if scan["mlx"] and gpu == "mps" else on_gpu
             d.accelerator = d.target.upper()
             d.reasons.append(f"kind '{w.kind}' stays local (tests, debugging and quick checks never "
                              "spend compute units)")
             return d
-        if scan["mlx"] and not needs_cuda:
+        if scan["mlx"] and gpu != "mps" and not scan["torch"]:
+            raise SystemExit("rcx: this workload uses MLX, which runs only on Apple Silicon: not on this machine and "
+                             "not on Colab")
+        if scan["mlx"] and gpu == "mps" and not needs_cuda:
             d.target, d.accelerator = "mlx", "MLX"
             d.reasons.append("MLX code runs only on Apple Silicon")
             return d
-        fits_local = vram is not None and vram <= float(rcfg["local_usable_gpu_gb"])
+        fits_local = vram is not None and vram <= hardware.usable_gpu_gb(rcfg)
         short = hours <= float(rcfg["local_max_hours"])
         cpu_ok = hours <= float(rcfg.get("cpu_ok_hours", 0.25))
         if not needs_cuda and short and (fits_local or vram is None) and w.kind not in ("train", "finetune",
                                                                                          "sweep", "hpo"):
-            d.target = "mps" if scan["torch"] else "cpu"
+            d.target = on_gpu
             d.accelerator = d.target.upper()
             d.reasons.append(f"short ({hours:g} h <= {rcfg['local_max_hours']} h) and fits locally")
             return d
         if not needs_cuda and fits_local and short:
-            d.target = "mps" if scan["torch"] else "cpu"
+            d.target = on_gpu
             d.accelerator = d.target.upper()
-            d.reasons.append("fits in local unified memory and is short")
+            d.reasons.append("fits in local GPU memory and is short" if cuda_here else
+                             "fits in local unified memory and is short")
             return d
         if not needs_cuda and not scan["torch"] and not scan["jax"] and not scan["tensorflow"] \
                 and vram is None and cpu_ok:
@@ -215,6 +240,7 @@ def route(w: Workload) -> Decision:
             return d
 
     # 3. cloud: choose accelerator
+    needs_cuda = cloud_needs_cuda
     d.target = "colab"
     d.high_mem = w.high_mem
     if explicit_acc:

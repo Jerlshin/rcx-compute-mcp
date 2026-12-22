@@ -6,7 +6,6 @@ import base64
 import json
 import os
 import re
-import shlex
 import subprocess
 import threading
 import time
@@ -17,6 +16,7 @@ from typing import Sequence
 from urllib.parse import quote
 
 from rcx import paths
+from rcx.platform import host
 
 KEYRING_BACKEND = "rcx_keyring.ProfileKeyring"
 PROFILE_ENV = "RCX_COLAB_PROFILE"
@@ -84,7 +84,7 @@ def _require_signed_in(account: str) -> None:
         return
     if err:
         raise KeychainUnavailableError(
-            f"macOS Keychain temporarily unavailable for '{account}': {err}"
+            f"{host.credential_store} temporarily unavailable for '{account}': {err}"
         )
     raise ColabError(f"account '{account}' is not signed in; run `rcx auth login {account}` "
                      "in your own terminal")
@@ -121,7 +121,8 @@ def colab_env(account: str, base: dict | None = None) -> dict[str, str]:
     env[PROFILE_ENV] = account
     # The official CLI keeps settings/history in ~/.config/colab-cli and reads ~/.ssh keys:
     # always point it at the real home, even when an agent runs with another $HOME.
-    env["HOME"] = str(paths.REAL_HOME)
+    host.pin_home(env, paths.REAL_HOME)
+    env["PYTHONUTF8"] = "1"          # the same text encoding on every host (a no-op on macOS and Linux)
     # Never let ambient ADC credentials leak into a profile.
     env.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
     return env
@@ -382,7 +383,7 @@ def download_file(account: str, session: str, remote_path: str, local_path: str 
                         raw = str(content).encode("utf-8")
                     tmp = lp.with_name(f".{lp.name}.part")
                     tmp.write_bytes(raw)
-                    os.replace(tmp, lp)
+                    host.replace(tmp, lp)
                     return True
     last_err = ""
     for attempt in range(max(1, retries)):
@@ -643,8 +644,8 @@ def release_verified(account: str, name: str, endpoint: str | None, attempts: in
 def _probe_cmd() -> list[str]:
     override = os.environ.get("RCX_CCU_PROBE")  # test harness only
     if override:
-        return shlex.split(override)
-    return [str(paths.VENV / "bin" / "python"), "-I", "-m", "rcx.ccu_probe"]
+        return host.split(override)
+    return [str(host.venv_python(paths.VENV)), "-I", "-m", "rcx.ccu_probe"]
 
 
 def ccu_info(account: str, timeout: float = 90) -> dict:
@@ -703,10 +704,10 @@ def accelerator_eligible(info: dict | None, accelerator: str) -> bool | None:
 def _public_api_cmd() -> list[str] | None:
     override = os.environ.get("RCX_PUBLIC_API_HELPER")
     if override:
-        return shlex.split(override)
+        return host.split(override)
     if os.environ.get("RCX_COLAB_BIN"):
         return None
-    py = paths.VENV / "bin" / "python"
+    py = host.venv_python(paths.VENV)
     if not py.exists():
         return None
     return [str(py), "-I", "-m", "rcx.public_api"]
@@ -745,8 +746,8 @@ def _run_public_api(account: str, args: Sequence[str], *, timeout: float = 260.0
     if res.returncode != 0:
         tail = _tail(res.stderr or res.stdout, 4)
         low = tail.lower()
-        if any(k in low for k in ("keychain", "keyring", "secitem", "failed to retrieve password", "user interaction is not allowed")):
-            raise KeychainUnavailableError(f"macOS Keychain temporarily unavailable for '{account}': {tail}")
+        if any(k in low for k in ("keychain", "keyring", "credential manager", "secitem", "failed to retrieve password", "user interaction is not allowed")):
+            raise KeychainUnavailableError(f"{host.credential_store} temporarily unavailable for '{account}': {tail}")
         raise ColabError(f"public-api failed for {account}: {tail}")
     try:
         return json.loads(res.stdout.strip().splitlines()[-1])
@@ -887,11 +888,11 @@ def public_enable_service(account: str, *, quota_project: str) -> dict:
 def _adopt_cmd() -> list[str] | None:
     override = os.environ.get("RCX_ADOPT_HELPER")
     if override:
-        return shlex.split(override)
+        return host.split(override)
     # Test suites override RCX_COLAB_BIN with fake_colab.py; fall back to local sessions.json adoption there.
     if os.environ.get("RCX_COLAB_BIN"):
         return None
-    py = paths.VENV / "bin" / "python"
+    py = host.venv_python(paths.VENV)
     if not py.exists():
         return None
     return [str(py), "-I", "-m", "rcx.adopt_session"]
@@ -1010,7 +1011,9 @@ def adopt_assignment(
         "accelerator": "NONE" if acc_val == "CPU" else acc_val,
         "machine_shape": "HIGH_RAM" if "HIGH" in (chosen.shape or "").upper() else "STANDARD",
     }
-    cfg.write_text(json.dumps(local, indent=2))
+    from rcx import util
+
+    util.write_text(cfg, json.dumps(local, indent=2))
     return {
         "adopted": True,
         "endpoint": chosen.endpoint,

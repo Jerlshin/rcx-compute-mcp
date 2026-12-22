@@ -2,11 +2,11 @@
 
 Each research-compute account has its OWN OAuth "Desktop app" client in its own Google Cloud
 project (Google Auth Platform "Personal mode": only the creating account can authorise it; Drive
-API only, no billing account). Client and long-lived refresh token live exclusively in the macOS
-login Keychain under ``research-compute/drive/<account>`` (users ``oauth_client`` and ``oauth_token``).
+API only, no billing account). Client and long-lived refresh token live exclusively in the OS
+credential store (macOS Keychain or Windows Credential Manager) under ``research-compute/drive/<account>`` (users ``oauth_client`` and ``oauth_token``).
 
 Credential boundary (exact implementation):
-- Refresh tokens and OAuth client secrets NEVER leave the macOS Keychain.
+- Refresh tokens and OAuth client secrets NEVER leave the credential store.
 - One storage, many compute accounts: the primary's My Drive/<drive_root> holds every durable byte (datasets,
   checkpoints, outputs, HF cache) whichever account's runtime computes. When `[autonomy] drive_api_upload` is
   on, the laptop engine mints a short-lived (~1 h) OAuth access token for the PRIMARY (`access_token()`),
@@ -38,12 +38,12 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
 from rcx import config, paths, util
+from rcx.platform import host
 
 API = "https://www.googleapis.com/drive/v3"
 FOLDER = "application/vnd.google-apps.folder"
@@ -318,6 +318,117 @@ def _get(s, fid: str, fields: str = FIELDS) -> dict:
     return _call(s, "GET", f"/files/{fid}", params={"fields": fields})
 
 
+def quota(account: str) -> dict | None:
+    """Google's own storage numbers for this account. `limit_bytes` is None when Google reports no limit."""
+    d = _call(session(account), "GET", "/about", params={"fields": "storageQuota,user(emailAddress)"})
+    q = d.get("storageQuota") or {}
+    if "usage" not in q:
+        return None
+    limit, used = int(q["limit"]) if q.get("limit") else None, int(q["usage"])
+    return {"limit_bytes": limit, "used_bytes": used,
+            "remaining_bytes": None if limit is None else max(0, limit - used),
+            "source": "Google Drive API (about.storageQuota)", "ts": time.time()}
+
+
+# ---------------------------------------------------- uploads from this machine ----
+
+UPLOAD_CHUNK = 16 * 1024 * 1024        # a multiple of 256 KiB, as resumable uploads require
+
+
+def _upload_state(parent: str, name: str, sha256: str) -> Path:
+    key = hashlib.sha256(f"{parent}/{name}/{sha256}".encode()).hexdigest()[:32]
+    return paths.STATE / "uploads" / f"{key}.json"
+
+
+def upload_file(s, parent: str, src: Path, name: str, *, sha256: str | None = None, replace: bool = True,
+                attempts: int = 6) -> dict:
+    """Upload one file into a Drive folder and check the SHA-256 Google computed for it.
+
+    A file that is already there with the same hash is reused. The upload is resumable: after a dropped connection,
+    or a restart of rcx within Google's one-week session lifetime, it continues from the byte Google holds. The
+    session address is kept in the owner-only state directory and removed when the upload ends."""
+    size, sha256 = src.stat().st_size, sha256 or _file_sha256(src)
+    fields = "id,name,size,sha256Checksum"
+    found = _list(s, _q(parent=parent, name=name), fields=fields)
+    if len(found) > 1:
+        raise DriveError(f"{len(found)} items named '{name}' in one Drive folder; keep one")
+    if found and found[0].get("sha256Checksum") == sha256:
+        return found[0] | {"reused": True}
+    if found and not replace:
+        raise DriveError(f"'{name}' already exists on Drive with different content; rcx does not overwrite it")
+    state = _upload_state(parent, name, sha256)
+    base = API.rsplit("/drive/v3", 1)[0] + "/upload/drive/v3/files"
+    uri = (util.read_json(state, None) or {}).get("uri")
+    pos: int | None = None if uri else 0
+    errors = 0
+    with open(src, "rb") as f:
+        while True:
+            try:
+                if not uri:
+                    meta = {} if found else {"name": name, "parents": [parent]}
+                    r = s.request("PATCH" if found else "POST", base + (f"/{found[0]['id']}" if found else ""),
+                                  params={"uploadType": "resumable", "fields": fields}, json=meta, timeout=60,
+                                  headers={"X-Upload-Content-Length": str(size),
+                                           "X-Upload-Content-Type": "application/octet-stream"})
+                    if r.status_code != 200 or not r.headers.get("Location"):
+                        raise _UploadError(r)
+                    uri, pos = r.headers["Location"], 0
+                    util.write_json(state, {"uri": uri, "name": name, "size": size, "ts": time.time()})
+                if pos is None:         # ask Google how much it already holds
+                    r = s.request("PUT", uri, headers={"Content-Range": f"bytes */{size}"}, timeout=60)
+                else:
+                    f.seek(pos)
+                    data = f.read(UPLOAD_CHUNK)
+                    rng = {"Content-Range": f"bytes {pos}-{pos + len(data) - 1}/{size}"} if size else {}
+                    r = s.request("PUT", uri, data=data, headers=rng, timeout=600)
+                if r.status_code in (200, 201):
+                    done = r.json()
+                    state.unlink(missing_ok=True)
+                    if done.get("sha256Checksum") != sha256:
+                        done = _get(s, done["id"], fields)
+                    if done.get("sha256Checksum") and done["sha256Checksum"] != sha256:
+                        raise DriveError(f"{name}: Google holds different content than this machine sent (sha256)")
+                    return done | {"reused": False}
+                if r.status_code == 308:
+                    held = re.fullmatch(r"bytes=0-(\d+)", r.headers.get("Range") or "")
+                    new = int(held.group(1)) + 1 if held else 0
+                    if pos is not None and new <= pos:
+                        raise _UploadError(r)
+                    pos, errors = new, 0
+                    continue
+                if r.status_code in (404, 410):         # the session expired: start this file again
+                    uri, pos = None, 0
+                    state.unlink(missing_ok=True)
+                raise _UploadError(r)
+            except DriveError as e:
+                if not isinstance(e, _UploadError):
+                    raise
+                if e.fatal:
+                    state.unlink(missing_ok=True)
+                    raise DriveError(f"Drive upload of {name}: {e}", e.status) from None
+                last = str(e)
+            except OSError as e:                        # requests' errors are OSErrors
+                last = f"{type(e).__name__}: {str(e)[:200]}"
+            errors += 1
+            if errors >= attempts:
+                raise DriveError(f"Drive upload of {name} did not finish ({last}); run the same command again to "
+                                 "continue where it stopped")
+            if uri:
+                pos = None
+            time.sleep(min(30.0, RETRY_BASE_S * 2 ** errors))
+
+
+RETRY_BASE_S = 0.5
+
+
+class _UploadError(DriveError):
+    def __init__(self, r):
+        body = (r.text or "")[:300]
+        super().__init__(f"HTTP {r.status_code}: {body}", r.status_code)
+        rate = r.status_code == 403 and re.search(r"rateLimitExceeded|userRateLimitExceeded", body)
+        self.fatal = r.status_code in (400, 401, 403, 413) and not rate
+
+
 # ------------------------------------------------- runtime upload support ----
 
 def ensure_path(s, parent: str, names: list[str]) -> str:
@@ -413,7 +524,7 @@ def download_file(s, fid: str, dst: Path, *, expected_sha256: str | None = None,
                     time.sleep(2 ** attempt)
                     continue
                 raise last_err
-            os.replace(tmp, dst)
+            host.replace(tmp, dst)
             return n
         except DriveError:
             raise
@@ -431,6 +542,15 @@ def download_file(s, fid: str, dst: Path, *, expected_sha256: str | None = None,
     raise last_err
 
 
+def _case_clash(names) -> tuple[str, str] | None:
+    seen: dict[str, str] = {}
+    for n in names:
+        other = seen.setdefault(host.local_name(n).lower(), n)
+        if other != n:
+            return other, n
+    return None
+
+
 def download_folder(account: str, folder_id: str, dst: Path, *, include_checkpoints: bool = False,
                     max_mb: float = 0, path_filter: str | None = None,
                     expected_files: dict[str, dict] | None = None) -> dict:
@@ -444,9 +564,18 @@ def download_folder(account: str, folder_id: str, dst: Path, *, include_checkpoi
     dst.mkdir(parents=True, exist_ok=True)
     limit = float(max_mb) * 1e6 if max_mb and float(max_mb) > 0 else None
     filt = path_filter.strip("/") if path_filter else None
+    if host.name == "windows":
+        clash = _case_clash(found)
+        if clash:
+            raise DriveError(f"'{clash[0]}' and '{clash[1]}' differ only in upper/lower case; Windows cannot store both")
     skipped: list[list] = []
     total_bytes, dl_bytes, downloaded, reused = 0, 0, 0, 0
     verified, mismatched = 0, []
+    selected = sum(int(m.get("size") or 0) for r, m in found.items()
+                   if (not filt or r == filt or r.startswith(filt + "/"))
+                   and (include_checkpoints or filt or "checkpoints" not in Path(r).parts)
+                   and not host.long_path(dst / host.local_name(r)).exists())
+    util.require_space(dst, min(selected, int(limit)) if limit is not None else selected, "the download")
     # Always fetch small metadata (_rcx/*) first when not filtering to another subpath.
     ordered = sorted(found.items(), key=lambda kv: (0 if kv[0].startswith("_rcx/") else 1, kv[0]))
     for rel, meta in ordered:
@@ -464,7 +593,7 @@ def download_folder(account: str, folder_id: str, dst: Path, *, include_checkpoi
             skipped.append([rel, size, f"over max_fetch_mb={max_mb:g}"])
             continue
         want_sha = (expected_files or {}).get(rel, {}).get("sha256") or meta.get("sha256Checksum")
-        target = dst / rel
+        target = host.long_path(dst / host.local_name(rel))
         if target.is_file() and want_sha and target.stat().st_size == size and _file_sha256(target) == want_sha:
             reused += 1
             if not is_meta:
@@ -493,14 +622,9 @@ def download_folder(account: str, folder_id: str, dst: Path, *, include_checkpoi
 # -------------------------------------------------------------- discovery ----
 
 def local_item_id(path: Path) -> str | None:
-    """Drive file ID of a Drive for desktop path (its com.google.drivefs.item-id attribute)."""
-    try:
-        r = subprocess.run(["xattr", "-p", "com.google.drivefs.item-id#S", str(path)],
-                           capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    v = r.stdout.strip()
-    return v if r.returncode == 0 and re.fullmatch(r"[A-Za-z0-9_-]{10,}", v) else None
+    """Drive file ID of a Drive for desktop path, as Drive for desktop itself reports it."""
+    v = host.file_id(path) or ""
+    return v if re.fullmatch(r"[A-Za-z0-9_-]{10,}", v) and not v.startswith("local") else None
 
 
 def _ids() -> dict:

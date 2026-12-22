@@ -1,7 +1,7 @@
 """Account & authentication manager.
 
 Each configured account is an isolated Colab CLI profile:
-  * OAuth token  -> macOS login keychain, service research-compute/colab/<account>/...
+  * OAuth token  -> OS credential store (macOS Keychain, Windows Credential Manager), service research-compute/colab/<account>/...
   * sessions     -> ~/.research-compute/state/profiles/<account>/sessions.json
   * identity     -> ~/.research-compute/state/profiles/<account>/identity.json
 
@@ -16,6 +16,7 @@ import json
 import time
 
 from rcx import colabcli, config, ledger, paths, util
+from rcx.platform import host
 
 
 def has_token(account: str) -> bool:
@@ -98,7 +99,7 @@ Signing in account '{account}' -> {acct.email}
      (use the account chooser, or a private window to avoid picking the wrong account).
   3. Approve, copy the code Google shows, and paste it here.
 
-The token is stored only in your macOS login keychain under
+The token is stored only in the {host.credential_store} under
 'research-compute/colab/{account}/google-colab-cli'.
 """)
     res = colabcli.run(account, ["whoami"], timeout=900, capture=False, interactive=True)
