@@ -78,7 +78,7 @@ class ScheduleDecision:
     decision_id: str
     ts: float
     mode: str
-    target: str                              # cpu | mps | mlx | colab | <provider>
+    target: str                              # cpu | mps | mlx | cuda | colab | <provider>
     selected_account: str | None
     selected_accelerator: str
     accelerator_order: list[str]
@@ -416,7 +416,7 @@ def schedule(req: ScheduleRequest, *, persist: bool = True) -> ScheduleDecision:
     dec_id = util.new_id("sd-")
     d_base = router.route(req.workload)
 
-    # 1. Local Apple Silicon execution (CPU / MPS / MLX) — preserved unchanged!
+    # 1. Local execution (CPU / MPS / MLX / CUDA): never touches an account
     if d_base.target != "colab":
         dec = ScheduleDecision(
             decision_id=dec_id,
@@ -434,7 +434,7 @@ def schedule(req: ScheduleRequest, *, persist: bool = True) -> ScheduleDecision:
             vram_est_gb=d_base.vram_est_gb,
             priority=req.priority,
             ok=True,
-            policy_checks=[{"check": "local_execution", "ok": True, "detail": "stays on Apple Silicon; zero CU"}],
+            policy_checks=[{"check": "local_execution", "ok": True, "detail": f"stays on this machine ({d_base.target.upper()}); zero CU"}],
             rationale=list(d_base.reasons),
             route=asdict(d_base),
         )

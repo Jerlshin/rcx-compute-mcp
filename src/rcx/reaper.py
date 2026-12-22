@@ -1,6 +1,6 @@
 """Monitoring & runtime hygiene: idle runtimes, orphans, dead monitors, ledger reconciliation.
 
-`rcx reap` is safe to run any time (the optional LaunchAgent runs it every 15 min):
+`rcx reap` is safe to run any time (the optional LaunchAgent or scheduled task runs it every 15 min):
   * samples provider-reported usage for every signed-in account;
   * stops runtimes that rcx or the guarded `colab` created once they are idle
     longer than budget.idle_stop_minutes, or whose job has finished;
@@ -8,33 +8,23 @@
   * reports - never stops - "orphan" runtimes it did not create (e.g. a notebook
     you have open in the browser);
   * closes ledger entries for runtimes that no longer exist.
+
+Everything it stops or restarts comes from this machine's own ledger and session files. Runtimes started by rcx on
+another machine look like any other orphan here: reported, never touched. A state directory that was copied from
+another machine is refused altogether (see hostid).
 """
 
 from __future__ import annotations
 
 import os
-import plistlib
-import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
 
-from rcx import accounts, colabcli, config, jobs, ledger, paths, queue_mgr, util
+from rcx import accounts, colabcli, config, hostid, jobs, ledger, paths, queue_mgr, util
+from rcx.platform import PlatformUnsupported, host
 
-LABEL = "com.user.research-compute.reaper"
-PLIST = paths.REAL_HOME / "Library" / "LaunchAgents" / f"{LABEL}.plist"
-
-
-def _pid_alive(pid: int | None) -> bool:
-    if not pid:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+_pid_alive = host.pid_alive
 
 
 def _session_files(account: str) -> list[Path]:
@@ -194,6 +184,10 @@ def reap(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
 
 
 def _reap_locked(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
+    why = hostid.foreign_state()
+    if why:
+        util.log(why, level="error", component="reaper")
+        raise SystemExit(f"rcx: {why}")
     actions: list[str] = []
     seen_file = paths.STATE / "reaper.json"
     seen = util.read_json(seen_file, {"orphans": {}, "first_seen": {}}) or {"orphans": {}, "first_seen": {}}
@@ -218,7 +212,7 @@ def _reap_locked(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
     for job in ledger.list_jobs(states=non_queued_active, limit=200):
         if job["target"] != "colab":
             continue
-        if _pid_alive(job.get("pid")) or jobs.engine_lock_held(job["id"]):
+        if jobs.engine_alive(job):
             continue
         if job["state"] == "approved" and now_ts - float(job.get("created") or 0.0) < 30.0:
             continue
@@ -258,7 +252,7 @@ def _reap_locked(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
         except colabcli.ColabError as e:
             msg = str(e)
             if "To authorize colab-cli" in msg:
-                msg = "auth refresh failed (offline or Keychain locked)"
+                msg = f"auth refresh failed (offline or {host.credential_store} locked)"
             actions.append(f"{name}: cannot query Colab ({msg[:180]})")
             continue
         local = _local_sessions(name)
@@ -396,7 +390,7 @@ def _reap_locked(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
                     # Do not steal an active live engine's slot reservation while it is still monitoring/reconciling.
                     active_live = bool(
                         job and job["state"] in jobs.ACTIVE
-                        and (_pid_alive(job.get("pid")) or jobs.engine_lock_held(job["id"]))
+                        and jobs.engine_alive(job)
                     )
                     if rt["job_id"] and not active_live:
                         queue_mgr.release_reservation(rt["job_id"], state="released")
@@ -413,7 +407,7 @@ def _reap_locked(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
         colab_log = paths.REAL_HOME / ".config" / "colab-cli" / "colab.log"
         try:
             if colab_log.exists() and colab_log.stat().st_size > 20 * 1024 * 1024:
-                os.replace(colab_log, colab_log.with_suffix(".log.1"))
+                host.replace(colab_log, colab_log.with_suffix(".log.1"))
         except OSError:
             pass
     if not quiet:
@@ -425,39 +419,33 @@ def _reap_locked(*, dry_run: bool = False, quiet: bool = False) -> list[str]:
     return actions
 
 
-def install_agent(interval_s: int = 900) -> Path:
-    PLIST.parent.mkdir(parents=True, exist_ok=True)
-    plist = {
-        "Label": LABEL,
-        "ProgramArguments": [str(paths.RCX_BIN), "reap", "--quiet"],
-        "StartInterval": int(interval_s),
-        "RunAtLoad": False,
-        "StandardOutPath": str(paths.LOGS / "reaper.out.log"),
-        "StandardErrorPath": str(paths.LOGS / "reaper.err.log"),
-        "EnvironmentVariables": {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"},
-        "ProcessType": "Background",
-        "LowPriorityIO": True,
-    }
-    with open(PLIST, "wb") as f:
-        plistlib.dump(plist, f)
-    uid = os.getuid()
-    subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(PLIST)], capture_output=True)
-    res = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(PLIST)], capture_output=True, text=True)
-    if res.returncode != 0:
-        raise SystemExit(f"rcx: launchctl bootstrap failed: {res.stderr.strip()}")
-    return PLIST
+def install_agent(interval_s: int = 900) -> str:
+    """Run `rcx reap --quiet` periodically: a LaunchAgent on macOS, a Task Scheduler task on Windows. Installing it
+    again replaces rcx's own earlier entry, so there is never a second one for the same installation."""
+    if interval_s < 300:
+        raise SystemExit("rcx: the reaper interval must be at least 300 seconds")
+    why = hostid.foreign_state()
+    if why:
+        raise SystemExit(f"rcx: {why}")
+    env = {k: os.environ[k] for k in ("RCX_HOME", "RCX_RUNS") if os.environ.get(k)}
+    try:
+        return host.task_install([*paths.RCX_CMD, "reap", "--quiet"], interval_s=interval_s,
+                                 log=paths.LOGS / "reaper.log", env=env)
+    except PlatformUnsupported as e:
+        raise SystemExit(f"rcx: {e}") from None
 
 
 def uninstall_agent() -> bool:
-    if not PLIST.exists():
-        return False
-    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}", str(PLIST)], capture_output=True)
-    PLIST.unlink()
-    return True
+    try:
+        return bool(host.task_uninstall())
+    except PlatformUnsupported as e:
+        raise SystemExit(f"rcx: {e}") from None
 
 
 def agent_status() -> str:
-    if not PLIST.exists():
-        return "not installed"
-    res = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"], capture_output=True, text=True)
-    return "loaded" if res.returncode == 0 else "installed but not loaded"
+    return host.task_status()["detail"]
+
+
+def agent_ok() -> bool:
+    st = host.task_status()
+    return bool(st["installed"] and st.get("enabled", True) and "not loaded" not in st["detail"])

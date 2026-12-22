@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 
 from colab_cli.client import HIGH_MEM_ONLY_ACCELERATORS, Accelerator, Shape
 from colab_cli.common import state
 from colab_cli.state import SessionState
+
+from rcx import ledger
 
 _SINGLE_SHAPE = set(HIGH_MEM_ONLY_ACCELERATORS) | {Accelerator.G4, Accelerator.H100}
 
@@ -21,6 +24,22 @@ _SINGLE_SHAPE = set(HIGH_MEM_ONLY_ACCELERATORS) | {Accelerator.G4, Accelerator.H
 def _norm_acc(value: str | None) -> str:
     acc = (value or "").strip().upper()
     return "NONE" if acc in ("", "CPU", "NONE") else acc
+
+
+def foreign_jobs(url: str, token: str) -> list[str]:
+    """rcx jobs on this runtime that this machine's ledger does not know: it is in use by rcx on another machine.
+    An unreachable or brand-new runtime answers nothing, which counts as no foreign job."""
+    import requests
+
+    try:
+        r = requests.get(f"{url.rstrip('/')}/api/contents/content/rcx", timeout=(10, 20),
+                         params={"authuser": "0", "colab-runtime-proxy-token": token},
+                         headers={"X-Colab-Client-Agent": "colab-cli"})
+        items = r.json().get("content") if r.status_code == 200 else None
+        names = [str(i.get("name")) for i in items or [] if isinstance(i, dict)]
+    except (requests.RequestException, ValueError, AttributeError):
+        return []
+    return [n for n in names if re.fullmatch(r"j-\d{8}-\d{6}-[0-9a-f]+", n) and ledger.get_job(n) is None]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -72,6 +91,12 @@ def main(argv: list[str] | None = None) -> int:
         if chosen is None:
             json.dump({"adopted": False, "reason": "no matching unmanaged server assignment found"}, sys.stdout)
             return 0
+
+    others = foreign_jobs(chosen.runtime_proxy_info.url, chosen.runtime_proxy_info.token)
+    if others:
+        json.dump({"adopted": False, "foreign": True, "reason": f"endpoint {chosen.endpoint} is running rcx job "
+                   f"{others[0]} started on another machine; it is left alone"}, sys.stdout)
+        return 0
 
     if not args.dry_run:
         sess_state = SessionState(

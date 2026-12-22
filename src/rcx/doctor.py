@@ -8,12 +8,43 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from rcx import accounts, colabcli, config, failures, paths, queue_mgr, reaper, registry, skills, storage
+from rcx import (accounts, colabcli, config, failures, hardware, hostid, paths, queue_mgr, reaper, registry, skills,
+                 storage)
+from rcx.platform import host
 
 
 def _item(ok: bool | None, what: str, detail: str = "") -> dict[str, Any]:
     status = {True: "ok", False: "fail", None: "warn"}[ok]
     return {"status": status, "ok": ok, "check": what, "detail": detail}
+
+
+def _is_guard(which: Path) -> bool:
+    if host.name != "windows":
+        return which.resolve() == paths.GUARD_BIN.resolve()
+    return paths.GUARD_BIN.is_file() and which.is_file() and which.read_bytes() == paths.GUARD_BIN.read_bytes()
+
+
+def _credential_store_item() -> dict[str, Any]:
+    """A read of a name that does not exist: proves the store answers, without touching any credential."""
+    import rcx_keyring
+
+    try:
+        rcx_keyring.default_store().get_password("research-compute/doctor", "probe")
+    except Exception as e:
+        return _item(False, "secure credential store", f"{host.credential_store}: {str(e)[:200]}")
+    return _item(True, "secure credential store", host.credential_store)
+
+
+def _state_location() -> dict[str, Any]:
+    """The ledger is a live SQLite database: a cloud-synchronised folder would corrupt it and mix machines."""
+    root = str(paths.STATE.resolve()).replace("\\", "/").lower()
+    marks = [str(v).replace("\\", "/").lower().rstrip("/") + "/" for k in ("OneDrive", "OneDriveCommercial",
+             "OneDriveConsumer") if (v := os.environ.get(k))]
+    synced = any(root.startswith(m) for m in marks) or any(x in root for x in ("/my drive/", "/cloudstorage/", "/dropbox/"))
+    why = hostid.foreign_state()
+    if synced:
+        return _item(False, "state directory", f"{paths.STATE} is inside a cloud-synchronised folder; move rcx out of it")
+    return _item(why is None, "state directory", why or f"belongs to this machine (host {hostid.host_id()[:8]})")
 
 
 def check(*, live: bool = False) -> dict[str, Any]:
@@ -27,23 +58,29 @@ def check(*, live: bool = False) -> dict[str, Any]:
         (res.stdout or res.stderr).strip().splitlines()[-1] if (res.stdout or res.stderr) else str(paths.COLAB_BIN),
     ))
 
-    py = paths.VENV / "bin" / "python"
+    py = host.venv_python(paths.VENV)
     if py.exists():
         res2 = subprocess.run([str(py), "-c", "import rcx_keyring, keyring; print(keyring.__name__)"],
                               capture_output=True, text=True)
         items.append(_item(res2.returncode == 0, "per-account keychain backend importable in the CLI venv",
                            res2.stderr.strip()[-200:]))
+        items.append(_credential_store_item())
     else:
         items.append(_item(None, "per-account keychain backend importable in the CLI venv", f"{py} absent"))
 
     which = shutil.which("colab")
     items.append(_item(
-        which is not None and Path(which).resolve() == (paths.ROOT / "bin" / "colab").resolve(),
+        which is not None and _is_guard(Path(which)),
         "`colab` on PATH is the research-compute guard",
         which or "not on PATH",
     ))
     items.append(_item(shutil.which("rcx") is not None, "`rcx` on PATH", shutil.which("rcx") or "missing"))
     items.append(_item(paths.CONFIG.exists(), "config", str(paths.CONFIG)))
+    items.append(_state_location())
+    hw = hardware.summary()
+    gpus = ", ".join(f"{g['name']} {g['memory_total_mb']} MB (driver {g['driver']})" for g in hw["gpus"])
+    items.append(_item(True, "local compute", f"{', '.join(hw['devices'])}; {hw['ram_gb'] or '?'} GB RAM"
+                       + (f"; {gpus}" if gpus else "")))
 
     # Registry invariants
     vr = registry.validate()
@@ -92,12 +129,18 @@ def check(*, live: bool = False) -> dict[str, Any]:
 
     if prim:
         m = storage.local_mount(prim)
-        items.append(_item(m is not None, f"primary Google Drive ({prim}, Drive for desktop)", str(m) if m else "not mounted"))
+        api = storage.mode() == "api"
+        items.append(_item(m is not None or (None if api else False), f"primary Google Drive ({prim}, Drive for desktop)",
+                           str(m) if m else "not mounted" + ("; using the Drive API instead" if api else "")))
+        if m:
+            owner_ok, owner_why = storage.mount_identity(prim)
+            items.append(_item(owner_ok, "mounted Drive belongs to the primary account", owner_why))
         root = storage.local_root(prim)
         synced, why = storage.primary_storage_synced()
         items.append(_item(synced or None, "primary storage really syncing to Google Drive", why))
-        items.append(_item(bool(root and root.exists()) or None, "primary storage tree",
-                           str(root) + ("" if root and root.exists() else "  -> rcx storage init")))
+        if not api:
+            items.append(_item(bool(root and root.exists()) or None, "primary storage tree",
+                               str(root) + ("" if root and root.exists() else "  -> rcx storage init")))
 
     from rcx import gdrive
 
@@ -133,16 +176,15 @@ def check(*, live: bool = False) -> dict[str, Any]:
 
     for line in skills.status():
         items.append(_item(line.startswith("ok"), "skill " + line.split(None, 1)[1].strip()))
-    items.append(_item(reaper.agent_status() == "loaded" or None, "reaper LaunchAgent", reaper.agent_status()))
+    items.append(_item(reaper.agent_ok() or None, f"reaper {host.periodic_task}", reaper.agent_status()))
     ssh_key = any((paths.REAL_HOME / ".ssh" / k).exists() for k in ("id_ed25519.pub", "id_ecdsa.pub"))
     items.append(_item(ssh_key or None, "ssh key for `colab ssh -- CMD`", "~/.ssh/id_ed25519.pub" if ssh_key else "none"))
-    st = os.statvfs(str(paths.REAL_HOME))
-    free_gb = st.f_bavail * st.f_frsize / 1e9
-    items.append(_item(free_gb > 20 or None, "local disk", f"{free_gb:.0f} GB free"))
+    free_gb = host.disk_free(paths.RUNS) / 1e9
+    items.append(_item(free_gb > 20 or None, "local disk", f"{free_gb:.0f} GB free on the volume of {paths.RUNS}"))
     min_drive_gb = float((config.load().get("storage") or {}).get("min_drive_free_gb", 50) or 0)
     if prim and min_drive_gb > 0:
         qinfo = storage.quota(prim)
-        if qinfo:
+        if qinfo and qinfo[0]["remaining_bytes"] is not None:
             rem_gb = qinfo[0]["remaining_bytes"] / 1e9
             items.append(_item(rem_gb >= min_drive_gb or None, "primary Drive quota",
                                f"{rem_gb:.0f} GB free (threshold {min_drive_gb:g} GB)"))

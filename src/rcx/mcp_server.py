@@ -251,7 +251,7 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[dict[str, Any]], Any]]] = 
         _tool_accounts_status,
     ),
     "rcx_capacity": (
-        "Unified fleet and local Apple Silicon compute capacity report (observability balances are non-transferable).",
+        "Unified fleet and local (CPU, Apple Silicon or CUDA) compute capacity report (observability balances are non-transferable).",
         {"type": "object", "properties": {"live": {"type": "boolean"}, "accounts": {"type": "array", "items": {"type": "string"}}}},
         _tool_capacity,
     ),
@@ -339,7 +339,7 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[dict[str, Any]], Any]]] = 
 
 RESOURCES = [
     {"uri": "rcx://inventory", "name": "RCX Fleet Inventory", "mimeType": "application/json",
-     "description": "Cached per-account and aggregated compute inventory plus local Apple Silicon state."},
+     "description": "Cached per-account and aggregated compute inventory plus the state of this machine."},
     {"uri": "rcx://queue", "name": "RCX Job Queue", "mimeType": "application/json",
      "description": "Active queued and claimed jobs in the persistent priority queue."},
     {"uri": "rcx://jobs/active", "name": "RCX Active Jobs", "mimeType": "application/json",
@@ -425,6 +425,9 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
 
 def serve(stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
     """Run newline-delimited JSON-RPC 2.0 MCP server over stdio."""
+    for stream in (sys.stdin, sys.stdout):       # the protocol is UTF-8 with \n on every host
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", newline="\n")
     inp = stdin or sys.stdin
     out = stdout or sys.stdout
     for line in inp:
@@ -454,7 +457,8 @@ def server_info() -> dict[str, Any]:
         "protocol_version": PROTOCOL_VERSION,
         "transport": "stdio",
         "optional_adapter": True,
-        "launch_command": [str(config.paths.RCX_BIN), "mcp", "serve"],
+        # On Windows this is python.exe itself: MCP clients start servers without a shell, which cannot run .cmd files.
+        "launch_command": [*config.paths.RCX_CMD, "mcp", "serve"],
         "tools": sorted(TOOLS.keys()),
         "resources": [r["uri"] for r in RESOURCES],
     }

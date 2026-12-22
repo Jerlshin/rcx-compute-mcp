@@ -17,6 +17,7 @@ from enum import Enum
 from typing import Any
 
 from rcx import config, ledger, util
+from rcx.platform import host
 
 
 class FailureKind(str, Enum):
@@ -61,7 +62,7 @@ _AUTH_RE = re.compile(
     r"identity mismatch|signed in as .+, expected|unauthenticated|authentication failed|"
     r"public api access denied|tunnel api access denied|oauth|credentials.{0,20}(?:missing|expired|invalid)", re.I)
 _KEYCHAIN_TRANSIENT_RE = re.compile(
-    r"keychain.{0,30}(?:locked|failed|temporarily unavailable|unavailable|interaction is not allowed)|"
+    r"(?:keychain|credential manager).{0,30}(?:locked|failed|temporarily unavailable|unavailable|interaction is not allowed)|"
     r"secitem|errsecinteractionnotallowed|user interaction is not allowed|keyring.{0,30}failed", re.I)
 _CU_RE = re.compile(
     r"no compute units|insufficient compute units|balance.{0,30}below.{0,20}reserve|"
@@ -168,8 +169,8 @@ def classify(
             reconcile_required=False,
             http_status=status,
             cooldown_seconds=0.0,
-            summary=f"macOS Keychain temporarily unavailable for {acct_label!r}",
-            action_hint="Unlock the macOS login keychain if needed; RCX will retry automatically.",
+            summary=f"{host.credential_store} temporarily unavailable for {acct_label!r}",
+            action_hint=f"Unlock the {host.credential_store} if needed; RCX will retry automatically.",
             raw_detail=raw,
         )
 

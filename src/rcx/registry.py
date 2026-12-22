@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from rcx import config, ledger, paths, util
+from rcx.platform import host
 
 BACKUPS_DIR = lambda: paths.STATE / "config-backups"  # noqa: E731
 
@@ -264,11 +265,11 @@ def _backup_config() -> Path | None:
         return None
     bdir = BACKUPS_DIR()
     bdir.mkdir(parents=True, exist_ok=True)
-    os.chmod(bdir, 0o700)
+    host.restrict(bdir)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     dst = bdir / f"config-{stamp}-{os.getpid()}.toml"
     shutil.copy2(paths.CONFIG, dst)
-    os.chmod(dst, 0o600)
+    host.restrict(dst)
     return dst
 
 

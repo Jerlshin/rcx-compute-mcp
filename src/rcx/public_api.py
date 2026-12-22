@@ -12,7 +12,6 @@ Security invariant: runtime proxy tokens and OAuth tokens are written ONLY into 
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import sys
@@ -28,6 +27,9 @@ from colab_cli.auth import AuthProvider, get_credentials
 from colab_cli.client import HIGH_MEM_ONLY_ACCELERATORS, Accelerator, Shape
 from colab_cli.state import SessionState, StateStore
 from google.auth.transport.requests import AuthorizedSession
+
+from rcx import util
+from rcx.platform import host
 
 PUBLIC_API = "https://colaboratory.googleapis.com"
 TUNNEL_API = "https://colab.research.google.com/tun/m"
@@ -119,10 +121,10 @@ def _write_map_atomic(p: Path, data: dict[str, Any]) -> None:
     tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             json.dump(data, f, indent=2)
             f.write("\n")
-        os.replace(tmp, p)
+        host.replace(tmp, p)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -132,26 +134,22 @@ def _record_runtime_name(config_path: str, session_name: str, endpoint: str, run
     p = _runtime_map_path(config_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     lock_p = p.with_name(f"{p.name}.lock")
-    with open(lock_p, "a") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
+    with util.file_lock(lock_p):
         try:
-            try:
-                data = json.loads(p.read_text()) if p.exists() else {}
-            except (OSError, json.JSONDecodeError):
-                data = {}
-            if not isinstance(data, dict):
-                data = {}
-            # Key ONLY by session_name (never duplicate top-level endpoint keys).
-            data[session_name] = {
-                "runtime_name": runtime_name,
-                "endpoint": endpoint,
-                "session": session_name,
-                "url": url,
-                "ts": time.time(),
-            }
-            _write_map_atomic(p, data)
-        finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+            data = json.loads(p.read_text()) if p.exists() else {}
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        # Key ONLY by session_name (never duplicate top-level endpoint keys).
+        data[session_name] = {
+            "runtime_name": runtime_name,
+            "endpoint": endpoint,
+            "session": session_name,
+            "url": url,
+            "ts": time.time(),
+        }
+        _write_map_atomic(p, data)
 
 
 def _forget_runtime_name(config_path: str, *keys: str) -> None:
@@ -162,28 +160,24 @@ def _forget_runtime_name(config_path: str, *keys: str) -> None:
     if not key_set:
         return
     lock_p = p.with_name(f"{p.name}.lock")
-    with open(lock_p, "a") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
+    with util.file_lock(lock_p):
         try:
-            try:
-                data = json.loads(p.read_text())
-            except (OSError, json.JSONDecodeError):
-                return
-            if not isinstance(data, dict):
-                return
-            changed = False
-            for k in list(data.keys()):
-                rec = data.get(k)
-                if k in key_set or (
-                    isinstance(rec, dict)
-                    and (rec.get("runtime_name") in key_set or rec.get("endpoint") in key_set or rec.get("session") in key_set)
-                ):
-                    data.pop(k, None)
-                    changed = True
-            if changed:
-                _write_map_atomic(p, data)
-        finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+            data = json.loads(p.read_text())
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(data, dict):
+            return
+        changed = False
+        for k in list(data.keys()):
+            rec = data.get(k)
+            if k in key_set or (
+                isinstance(rec, dict)
+                and (rec.get("runtime_name") in key_set or rec.get("endpoint") in key_set or rec.get("session") in key_set)
+            ):
+                data.pop(k, None)
+                changed = True
+        if changed:
+            _write_map_atomic(p, data)
 
 
 def _resolve_tunnel_endpoint(sess: AuthorizedSession, proxy_url: str, *, attempts: int = 5) -> str | None:
