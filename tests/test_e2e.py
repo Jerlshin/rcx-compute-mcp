@@ -206,7 +206,7 @@ def _bg_engine(job_id):
     return t
 
 
-def _wait_remote_running(job_id, timeout=30):
+def _wait_remote_running(job_id, timeout=90):
     from rcx import paths
 
     t0 = time.time()

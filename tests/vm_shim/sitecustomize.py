@@ -10,6 +10,7 @@ import pathlib
 import shutil
 import signal
 import subprocess
+import time
 
 _native_str = pathlib.PurePath.__str__
 
@@ -52,6 +53,20 @@ class PosixStrPath(type(pathlib.Path())):
         return hash(os.path.normcase(str(self)))
 
 
+def retry_sharing(fn):
+    """Linux replaces and opens files that others have open; Windows refuses for as long as they do."""
+    def call(*a, **kw):
+        end = time.time() + 10
+        while True:
+            try:
+                return fn(*a, **kw)
+            except PermissionError:
+                if time.time() > end:
+                    raise
+                time.sleep(0.02)
+    return call
+
+
 def posix_lookup(module):
     """Make a subprocess module find commands on PATH first, as Linux does (Windows prefers System32)."""
     start = module.Popen.__init__
@@ -83,3 +98,4 @@ if os.name == "nt":
     if os.environ.get("RCX_FAKE_VM"):          # a process of the fake VM, not the test process
         pathlib.WindowsPath.__str__ = PosixStrPath.__str__
         posix_lookup(subprocess)
+        os.replace = retry_sharing(os.replace)
