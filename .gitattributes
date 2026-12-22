@@ -1,0 +1,4 @@
+# LF everywhere: scripts, the remote runner and hashed files are the same bytes on every machine.
+* text=auto eol=lf
+*.png binary
+*.gz binary
