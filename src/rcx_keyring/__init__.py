@@ -2,12 +2,14 @@
 
 The Colab CLI stores its OAuth token in ONE fixed keyring slot
 (service "google-colab-cli", user "oauth_token"). With two Google accounts on
-one Mac, signing in to the second would overwrite the first.
+one machine, signing in to the second would overwrite the first.
 
 This backend is selected explicitly through keyring's documented
 ``PYTHON_KEYRING_BACKEND=rcx_keyring.ProfileKeyring`` environment variable,
 which the research-compute ``colab`` wrapper sets. It stores each account's
-token in the macOS login keychain under its own service name:
+token in the operating system's credential store (macOS login Keychain, Windows
+Credential Manager, or the Secret Service on a Linux desktop) under its own
+service name:
 
     research-compute/colab/<profile>/<original service>
 
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 
 from keyring.backend import KeyringBackend
 from keyring.errors import KeyringError
@@ -47,9 +50,26 @@ def service_name(profile: str, service: str) -> str:
 
 
 def _default_inner():
-    from keyring.backends import macOS  # macOS only, by design
+    """This OS's credential store. Raises when there is none: there is no plaintext fallback."""
+    if sys.platform == "darwin":
+        from keyring.backends import macOS
 
-    return macOS.Keyring()
+        return macOS.Keyring()
+    if sys.platform == "win32":
+        from rcx_keyring.windows import CredentialManager
+
+        return CredentialManager()
+    from keyring.backends import SecretService
+
+    try:
+        SecretService.Keyring.priority  # noqa: B018 - raises when no Secret Service is available
+    except Exception as e:
+        raise KeyringError(f"no secure credential store on this host ({e}); rcx never stores tokens in files") from e
+    return SecretService.Keyring()
+
+
+def default_store():
+    return _default_inner()
 
 
 class ProfileKeyring(KeyringBackend):
@@ -81,12 +101,19 @@ def read_token(profile: str, inner=None):
 
 
 def token_present(profile: str) -> bool:
-    """Does ``profile`` have a Colab token in the user's login keychain?
+    """Does ``profile`` have a Colab token in this user's credential store?
 
-    Asks /usr/bin/security for the item's attributes only (no -w/-g), so the secret is never
+    macOS: asks /usr/bin/security for the item's attributes only (no -w/-g), so the secret is never
     read into this process. HOME is pinned to the account's real home: the Security framework
     finds the login keychain through $HOME, and some agent wrappers run with another HOME.
+    Windows has no attribute-only query; the credential is looked up and discarded.
     """
+    if sys.platform != "darwin":
+        store = _default_inner()
+        svc = service_name(profile, "google-colab-cli")
+        if hasattr(store, "exists"):
+            return store.exists(svc, "oauth_token")
+        return store.get_password(svc, "oauth_token") is not None
     import pwd
     import subprocess
 

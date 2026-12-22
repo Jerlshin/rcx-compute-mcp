@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import re
 import secrets
-import subprocess
 import sys
 import tempfile
 import time
@@ -17,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from rcx import paths
+from rcx.platform import host
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
@@ -105,11 +104,11 @@ def write_json(path: Path, data: Any, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             json.dump(data, f, indent=2, sort_keys=True, default=str)
             f.write("\n")
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        host.set_mode(tmp, mode)
+        host.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
@@ -119,22 +118,50 @@ def write_text_atomic(path: Path, text: str, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        host.set_mode(tmp, mode)
+        host.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
 
 
+def write_text(path: Path, text: str) -> None:
+    """UTF-8 with \\n on every host: most of these files are read by a Linux runtime or compared by hash."""
+    Path(path).write_text(text, encoding="utf-8", newline="\n")
+
+
+def extract_tar(tf: Any, dest: Path) -> None:
+    """Extract an archive made on a Linux runtime. Names this host cannot store (Windows: `:`, `aux`, ...) are
+    escaped by `host.local_name`; absolute paths, `..` and links out of `dest` are refused."""
+    dest.mkdir(parents=True, exist_ok=True)
+    for m in tf:
+        if m.name.startswith("/") or ".." in Path(m.name).parts:
+            raise RuntimeError(f"unsafe archive path {m.name}")
+        tf.extract(m.replace(name=host.local_name(m.name), deep=False), host.long_path(dest), filter="data")
+
+
+def write_private(path: Path, data: str | bytes) -> None:
+    """Create or truncate an owner-only file; the content is written only after access is restricted."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        host.restrict(path)
+        f.write(data.encode("utf-8") if isinstance(data, str) else data)
+
+
 def read_json(path: Path, default: Any = None) -> Any:
-    try:
-        return json.loads(path.read_text())
-    except FileNotFoundError:
-        return default
-    except json.JSONDecodeError:
-        return default
+    for attempt in range(6):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return default
+        except json.JSONDecodeError:
+            return default
+        except PermissionError:         # Windows: the file is being replaced at this very moment
+            if attempt == 5 or os.name != "nt" or path.is_dir():
+                raise
+            time.sleep(0.02 * 2 ** attempt)
 
 
 def read_session_json(path: Path) -> dict[str, Any]:
@@ -152,13 +179,13 @@ def read_session_json(path: Path) -> dict[str, Any]:
         try:
             if lock_path.parent.exists():
                 with open(lock_path, "a") as lf:
-                    fcntl.flock(lf, fcntl.LOCK_SH)
+                    host.lock(lf, shared=True)
                     try:
-                        raw = path.read_text()
+                        raw = path.read_text(encoding="utf-8")
                     finally:
-                        fcntl.flock(lf, fcntl.LOCK_UN)
+                        host.unlock(lf)
             else:
-                raw = path.read_text()
+                raw = path.read_text(encoding="utf-8")
             if not raw or raw.isspace():
                 return {}
             data = json.loads(raw)
@@ -176,12 +203,12 @@ def log(message: str, *, level: str = "info", component: str = "rcx") -> None:
     log_file = paths.LOGS / "rcx.log"
     try:
         if log_file.exists() and log_file.stat().st_size > 5 * 1024 * 1024:
-            os.replace(log_file, log_file.with_suffix(".log.1"))
+            host.replace(log_file, log_file.with_suffix(".log.1"))
     except OSError:
         pass
     safe = redact_secrets(message)
     line = f"{datetime.now().isoformat(timespec='seconds')} {level.upper():5} [{component}:{os.getpid()}] {safe}\n"
-    with open(log_file, "a") as f:
+    with open(log_file, "a", encoding="utf-8", newline="\n") as f:
         f.write(line)
 
 
@@ -190,11 +217,11 @@ def file_lock(path: Path) -> Iterator[None]:
     """Exclusive advisory lock across processes (released on exit or crash)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
+        host.lock(lf)
         try:
             yield
         finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+            host.unlock(lf)
 
 
 @contextlib.contextmanager
@@ -202,15 +229,13 @@ def try_file_lock(path: Path) -> Iterator[bool]:
     """Non-blocking exclusive advisory lock; yields True if acquired, False otherwise."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as lf:
-        try:
-            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not host.lock(lf, blocking=False):
             yield False
             return
         try:
             yield True
         finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+            host.unlock(lf)
 
 
 def provision_lock(account: str):
@@ -227,24 +252,35 @@ def is_interactive() -> bool:
 
 
 def gui_available() -> bool:
-    """True when a macOS GUI session can show dialogs (not over plain SSH)."""
-    if sys.platform != "darwin" or os.environ.get("RCX_NO_GUI"):
-        return False
-    if os.environ.get("SSH_CONNECTION") and not os.environ.get("TERM_PROGRAM"):
-        return False
-    return Path("/usr/bin/osascript").exists()
+    """True when this session can show an approval dialog (not over plain SSH)."""
+    return host.gui_available()
 
 
 def notify(title: str, message: str) -> None:
-    """Best-effort macOS notification; never raises."""
+    """Best-effort desktop notification; never raises."""
     if not gui_available():
         return
-    script = 'on run argv\n display notification (item 2 of argv) with title (item 1 of argv)\nend run'
     try:
-        subprocess.run(["/usr/bin/osascript", "-e", script, title, redact_secrets(message)[:240]],
-                       capture_output=True, timeout=10)
+        host.notify(title, redact_secrets(message)[:240])
     except Exception:
         pass
+
+
+def walk(root: Path):
+    """os.walk that lists links to folders but never enters them, Windows junctions included (os.walk and rglob do)."""
+    for dp, dirs, files in os.walk(root):
+        yield dp, list(dirs), files
+        dirs[:] = [d for d in dirs if not os.path.isjunction(os.path.join(dp, d))]
+
+
+def require_space(dest: Path, need: float, what: str, *, margin: float = 1e9) -> None:
+    """Refuse before the first byte when the volume that holds `dest` cannot take `need` bytes (plus 1 GB)."""
+    if need < 50e6:
+        return
+    free = host.disk_free(Path(dest))
+    if free < need + margin:
+        raise SystemExit(f"rcx: {what} needs {human_mb(need)} but the volume of {dest} has {human_mb(free)} free "
+                         f"({human_mb(margin)} is kept in reserve)")
 
 
 def human_mb(n_bytes: float) -> str:
@@ -264,21 +300,7 @@ def table(rows: list[list[Any]], headers: list[str]) -> str:
 
 def caller_chain(depth: int = 8) -> list[str]:
     """Names of the ancestor processes (e.g. zsh <- node(claude) <- ...), best effort, no arguments."""
-    chain, pid = [], os.getppid()
-    for _ in range(depth):
-        try:
-            out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True,
-                                 timeout=2).stdout.strip()
-        except Exception:
-            break
-        if not out:
-            break
-        ppid, _, comm = out.partition(" ")
-        chain.append(os.path.basename(comm.strip()))
-        if not ppid.strip().isdigit() or int(ppid) <= 1:
-            break
-        pid = int(ppid)
-    return chain
+    return host.ancestors(depth)
 
 
 def audit_invocation(argv: list[str]) -> None:
@@ -292,8 +314,8 @@ def audit_invocation(argv: list[str]) -> None:
                "codex": bool(os.environ.get("CODEX_SANDBOX") or os.environ.get("CODEX_HOME")
                              or os.environ.get("CODEX_MANAGED_BY_NPM") or os.environ.get("CODEX_THREAD_ID"))}
         f = paths.STATE / "invocations.jsonl"
-        with open(f, "a") as fh:
+        with open(f, "a", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(rec) + "\n")
-        os.chmod(f, 0o600)
+        host.restrict(f)
     except Exception:
         pass
