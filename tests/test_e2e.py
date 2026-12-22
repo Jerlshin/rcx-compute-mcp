@@ -4,6 +4,7 @@ import os
 import time
 from pathlib import Path
 
+import conftest
 import pytest
 
 
@@ -258,7 +259,6 @@ def test_graceful_stop_and_lost_runtime(repo, monkeypatch):
 
 
 def test_engine_recovers_after_process_death_without_duplicating_work(repo, monkeypatch):
-    import signal
     import subprocess
     import sys
     from rcx import accounts, approval, jobs, ledger, paths
@@ -280,7 +280,7 @@ def test_engine_recovers_after_process_death_without_duplicating_work(repo, monk
             f"from rcx import jobs; jobs.Engine({jid!r}).run()\n")
     p = subprocess.Popen([sys.executable, "-c", code], env=dict(os.environ))
     assert _wait_remote_running(jid)
-    p.send_signal(signal.SIGKILL)   # engine dies hard: no finally, no release
+    p.kill()   # engine dies hard: no finally, no release
     p.wait()
     assert ledger.get_job(jid)["state"] == "running"
     jobs.Engine(jid).run()          # what `rcx reap` / `rcx monitor` would do
@@ -298,13 +298,10 @@ def test_gpu_shape_is_verified_and_recorded(repo, inline_engine, monkeypatch, tm
     from rcx import approval, jobs, ledger
 
     fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    smi = fake_bin / "nvidia-smi"
-    smi.write_text("#!/bin/sh\n"
+    conftest.shell_tool(fake_bin, "nvidia-smi", "#!/bin/sh\n"
                    "case \"$1\" in --query-gpu*) echo 'NVIDIA A100-SXM4-80GB, 81920, 10, 0, 550.54';;\n"
                    "*) echo '| NVIDIA-SMI 550.54   Driver Version: 550.54   CUDA Version: 12.4 |';; esac\n")
-    smi.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
     approval.authorize_repo(str(repo), "research")
     ids = jobs.submit([_spec(repo, "python src/train.py", acc="A100", budget_cu=40)])
     j = ledger.get_job(ids[0])

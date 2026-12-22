@@ -39,7 +39,7 @@ email = "lab@example.com"
 role = "primary"
 enabled = true
 drive_root = "ResearchCompute"
-local_drive_mount = "{mount}"
+local_drive_mount = '{mount}'
 """)
     config.reload()
     accts = config.accounts()
@@ -79,7 +79,7 @@ def test_four_and_ten_account_registry_and_concurrent_inventory(isolated_config,
         "enabled = true",
         "priority = 10",
         'drive_root = "ResearchCompute"',
-        f'local_drive_mount = "{mount}"',
+        f"local_drive_mount = '{mount}'",
     ]
     monkeypatch.setenv("FAKE_EMAIL_HUB_STORAGE", "hub@example.com")
     monkeypatch.setenv("FAKE_BALANCE_HUB_STORAGE", "400")
@@ -143,7 +143,7 @@ email = "p@example.com"
 role = "primary"
 enabled = true
 drive_root = "ResearchCompute"
-local_drive_mount = "{mount}"
+local_drive_mount = '{mount}'
 """)
     config.reload()
 
@@ -271,7 +271,7 @@ antigravity_alias = "agy"
 role = "primary"
 plan = "Google AI Pro"
 drive_root = "ResearchCompute"
-local_drive_mount = "{mount}"
+local_drive_mount = '{mount}'
 
 [accounts.secondary]
 email = "s@example.com"

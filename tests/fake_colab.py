@@ -188,7 +188,10 @@ elif sub in ("exec",):
         sys.exit(1)
     f = opt(rest, "-f")
     code = Path(f).read_text() if f else sys.stdin.read()
-    sys.exit(subprocess.run([sys.executable, "-c", code]).returncode)
+    env = dict(os.environ, RCX_FAKE_VM="1")
+    if os.name == "nt":          # this machine plays a Linux VM
+        env["PYTHONPATH"] = str(Path(__file__).parent / "vm_shim")
+    sys.exit(subprocess.run([sys.executable, "-c", code], env=env).returncode)
 elif sub == "upload":
     name = opt(rest, "-s")
     pos = [a for a in rest if a not in ("-s", name)]

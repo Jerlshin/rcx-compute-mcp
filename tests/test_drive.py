@@ -4,6 +4,7 @@ import os
 import shutil
 from pathlib import Path
 
+import conftest
 import pytest
 
 from conftest import DictKC
@@ -358,15 +359,15 @@ def test_symlink_out_of_the_dataset_is_refused_and_only_hashed_files_are_copied(
     src = tmp_path / "ds-link"
     src.mkdir()
     (src / "a.bin").write_bytes(b"a" * 10)
-    (src / "link").symlink_to(outside, target_is_directory=True)
+    conftest.link_dir(src / "link", outside)
     with pytest.raises(SystemExit, match="outside the dataset"):
         storage.dataset_add(str(src), "linked")
-    (src / "link").unlink()
+    os.unlink(src / "link")
     (src / "inner").mkdir()
     (src / "inner" / "b.bin").write_bytes(b"b" * 10)
-    (src / "inner-alias").symlink_to(src / "inner", target_is_directory=True)   # inside: not followed
+    conftest.link_dir(src / "inner-alias", src / "inner")   # inside: not followed
     reg = storage.dataset_add(str(src), "linked")
-    copied = sorted(str(p.relative_to(storage.local_root("primary") / reg["path"]))
+    copied = sorted(p.relative_to(storage.local_root("primary") / reg["path"]).as_posix()
                     for p in (storage.local_root("primary") / reg["path"]).rglob("*") if p.is_file())
     assert copied == ["a.bin", "inner/b.bin", "manifest.json"]
 

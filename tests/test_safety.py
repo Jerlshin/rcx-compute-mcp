@@ -4,11 +4,13 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import threading
 import time
 from pathlib import Path
 
+import conftest
 import pytest
 
 FAKE = Path(os.environ["FAKE_COLAB_STATE"])
@@ -58,10 +60,13 @@ def test_symlinked_parent_directory_is_never_read(repo, tmp_path):
     outside.mkdir()
     (outside / "x.py").write_text("OUTSIDE_SECRET_CONTENT\n")
     shutil.rmtree(repo / "sub")
-    (repo / "sub").symlink_to(outside, target_is_directory=True)
-    (repo / "link.txt").symlink_to(outside / "x.py")
+    conftest.link_dir(repo / "sub", outside)
+    include = "sub/x.py"
+    if conftest.can_symlink():
+        (repo / "link.txt").symlink_to(outside / "x.py")
+        include = "link.txt"
     with pytest.raises(SystemExit, match="outside the repository"):
-        snapshot.build(repo, mode="worktree", includes=["link.txt"], write=False)
+        snapshot.build(repo, mode="worktree", includes=[include], write=False)
     s = snapshot.build(repo, mode="worktree", write=False)
     paths_ = {f["path"] for f in s.files}
     assert "sub/x.py" not in paths_ and "link.txt" not in paths_
@@ -73,11 +78,8 @@ def test_symlinked_parent_directory_is_never_read(repo, tmp_path):
 
 def test_runner_refuses_unsafe_archive_members(tmp_path):
     import hashlib
-    import importlib.util
 
-    spec = importlib.util.spec_from_file_location("runner", Path(__file__).parent.parent / "src/rcx/remote/runner.py")
-    runner = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(runner)
+    runner = conftest.load_runner()
     for i, evil in enumerate(("../escape.txt", "/abs.txt", "link")):
         base = tmp_path / f"case{i}"
         base.mkdir()
@@ -185,7 +187,9 @@ def test_rolled_back_grant_file_cannot_replay_a_used_grant(no_keychain_no_dialog
 def test_guard_refuses_stop_all(monkeypatch):
     from rcx import guard
 
-    monkeypatch.setattr(os, "execve", lambda *a: (_ for _ in ()).throw(AssertionError("must not exec")))
+    from rcx.platform import host
+
+    monkeypatch.setattr(host, "exec_replace", lambda *a: (_ for _ in ()).throw(AssertionError("must not exec")))
     with pytest.raises(SystemExit) as e:
         guard.main(["stop", "--all"])
     assert e.value.code == 2
@@ -348,6 +352,7 @@ def test_json_output_is_clean_on_stdout(capsys):
     assert h100["eligible"] == {"primary": False, "secondary": False}
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="checks the macOS `security` call")
 def test_token_presence_check_uses_real_home_and_never_reads_the_secret(monkeypatch):
     """An agent wrapper may run with another HOME; the login keychain must still be found, without reading the token."""
     import pwd
@@ -559,7 +564,7 @@ def test_no_capacity_gives_up_at_the_deadline(repo, inline, monkeypatch):
     monkeypatch.setenv("FAKE_RATES", REAL_RATES)
     monkeypatch.setitem(config.load()["capacity"], "retry_minutes", 0.005)
     monkeypatch.setenv("FAKE_503", "G4")
-    jid = jobs.submit([_spec(repo, "python src/train.py", acc="G4", budget_cu=20, capacity_wait_minutes=0.02)])[0]
+    jid = jobs.submit([_spec(repo, "python src/train.py", acc="G4", budget_cu=20, capacity_wait_minutes=0.25)])[0]
     j = ledger.get_job(jid)
     assert j["state"] == "unavailable" and "could not allocate G4" in j["result"]["error"]
     assert "Colab returned HTTP 503" in j["result"]["error"]

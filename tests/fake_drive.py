@@ -20,6 +20,8 @@ import os
 import re
 from pathlib import Path
 
+from conftest import link_dir
+
 FOLDER = "application/vnd.google-apps.folder"
 SHORTCUT = "application/vnd.google-apps.shortcut"
 FULL = "https://www.googleapis.com/auth/drive"
@@ -219,7 +221,7 @@ class FakeSession:
                 link = d.path_in_mydrive(fid, self.email)
                 link.parent.mkdir(parents=True, exist_ok=True)
                 owner = d.files[extra["shortcutDetails"]["targetId"]]["owner"]
-                os.symlink(d.path_in_mydrive(extra["shortcutDetails"]["targetId"], owner), link)
+                link_dir(link, d.path_in_mydrive(extra["shortcutDetails"]["targetId"], owner))
             elif json["mimeType"] == FOLDER:
                 d.path_in_mydrive(fid, self.email).mkdir(parents=True, exist_ok=True)
             return Resp(200, self._pub(d.files[fid]))
@@ -237,7 +239,7 @@ class FakeSession:
                     return Resp(403, {"error": {"message": "Insufficient permissions"}})
                 d.files[fid]["trashed"] = True
                 link = d.path_in_mydrive(fid, self.email) if d.files[fid]["owner"] == self.email else None
-                if link is not None and link.is_symlink():
+                if link is not None and (link.is_symlink() or os.path.isjunction(link)):
                     link.unlink()
                 return Resp(204)
         return Resp(400, {"error": {"message": f"fake drive: unsupported {method} {path}"}})

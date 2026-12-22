@@ -156,6 +156,7 @@ def test_cli_json_always_emits_one_object_on_unexpected_errors(monkeypatch, caps
 def test_restart_during_a_slow_launch_never_starts_a_second_runner(repo, monkeypatch):
     """The engine dies right after starting the detached launcher, before the runner wrote status.json (cold
     kernel). The restarted engine must wait for that runner instead of launching a second one."""
+    import shutil
     import subprocess
     import time
 
@@ -173,7 +174,7 @@ def test_restart_during_a_slow_launch_never_starts_a_second_runner(repo, monkeyp
 
     def slow_popen(account, args, *, log_path):        # cold kernel: the runner starts ~3 s after `colab exec`
         with open(log_path, "ab") as log:
-            return subprocess.Popen(["/bin/bash", "-c", "sleep 3; exec \"$@\"", "x", *colabcli.base_cmd(account),
+            return subprocess.Popen([shutil.which("bash"), "-c", "sleep 3; exec \"$@\"", "x", *colabcli.base_cmd(account),
                                      *args], env=colabcli.colab_env(account), stdin=subprocess.DEVNULL, stdout=log,
                                     stderr=subprocess.STDOUT, start_new_session=True)
 

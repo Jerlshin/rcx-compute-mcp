@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import time
 from pathlib import Path
 
 import pytest
+from rcx.platform import host
 
 
 @pytest.fixture
@@ -36,7 +36,7 @@ priority = 10
 max_concurrent = 2
 reserve_cu = 15
 drive_root = "ResearchCompute"
-local_drive_mount = "{mount}"
+local_drive_mount = '{mount}'
 [accounts.secondary]
 email = "s@example.com"
 role = "secondary"
@@ -210,14 +210,14 @@ def test_reaper_respects_engine_lock_and_does_not_clobber_pid(repo, env, monkeyp
     monkeypatch.setattr(jobs, "spawn_engine", lambda j: spawned.append(j) or 0)
 
     lock_f = open(jd / "engine.lock", "a")
-    fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert host.lock(lock_f, blocking=False)
     try:
         assert jobs.engine_lock_held(jid) is True
         actions = reaper.reap(quiet=True)
         assert not spawned, spawned
         assert not any(f"restart engine for {jid}" in a for a in actions), actions
     finally:
-        fcntl.flock(lock_f, fcntl.LOCK_UN)
+        host.unlock(lock_f)
         lock_f.close()
 
     # Once lock is released and PID is dead, reaper DOES restart it.

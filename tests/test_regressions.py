@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import os
 import shutil
@@ -13,16 +12,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import conftest
 import pytest
 from rcx.colabcli import signed_in as _REAL_SIGNED_IN
 
 
-def _load_runner():
-    spec = importlib.util.spec_from_file_location("runner", Path(__file__).parent.parent / "src/rcx/remote/runner.py")
-    mod = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(mod)
-    return mod
+_load_runner = conftest.load_runner
 
 
 def _commit(repo: Path, msg: str = "update") -> None:
@@ -191,7 +186,7 @@ def test_api_upload_handles_live_metadata_and_zero_byte_and_setup_log(tmp_path):
         (base / "run" / "r0" / "outputs").mkdir(parents=True)
         (base / "run" / "r0" / "outputs" / "empty.txt").write_bytes(b"")
         (base / "run" / "r0" / "outputs" / "data.bin").write_bytes(b"abc" * 1000)
-        (base / "setup.log").write_text("installed ok\n")
+        (base / "setup.log").write_bytes(b"installed ok\n")
         (base / "runner.log").write_text("line 1\n")
         folder_id = drive.new({"name": "job", "mimeType": "application/vnd.google-apps.folder", "parents": ["root"]})
         (base / "drive_api.json").write_text(json.dumps({"folder_id": folder_id, "base": drive.url}))
@@ -432,11 +427,9 @@ def test_colabcli_direct_contents_api_and_signed_in_retry(monkeypatch, tmp_path)
 def test_gpu_snapshot_handles_na_values(tmp_path, monkeypatch):
     runner = _load_runner()
     fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    smi = fake_bin / "nvidia-smi"
-    smi.write_text("#!/bin/sh\necho 'NVIDIA A100, 40960, [N/A], [Not Supported], 550.0'\n")
-    smi.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+    conftest.shell_tool(fake_bin, "nvidia-smi",
+                        "#!/bin/sh\necho 'NVIDIA A100, 40960, [N/A], [Not Supported], 550.0'\n")
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
     base = tmp_path / "j"
     base.mkdir()
     (base / "job.json").write_text(json.dumps({"job_id": "j", "remote_dir": str(base), "runs": []}))

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import gzip
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -15,6 +14,7 @@ import threading
 import time
 from pathlib import Path
 
+import conftest
 import pytest
 from fake_drive_http import FakeDrive
 
@@ -25,9 +25,7 @@ RATE_LIMIT = {"error": {"code": 403, "message": "User Rate Limit Exceeded",
 
 @pytest.fixture
 def runner():
-    spec = importlib.util.spec_from_file_location("runner", Path(__file__).parent.parent / "src/rcx/remote/runner.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = conftest.load_runner()
     return mod
 
 
@@ -94,7 +92,7 @@ def test_package_keeps_every_file_without_a_verified_drive_copy(runner, drive, t
     r = runner.Runner(str(base / "job.json"))
     for p in (sent, last, out):
         st = p.stat()
-        r.api_sent[str(p.relative_to(r.run_root))] = [st.st_size, st.st_mtime_ns]
+        r.api_sent[p.relative_to(r.run_root).as_posix()] = [st.st_size, st.st_mtime_ns]
     _put(last, b"D" * 101, age=300)                          # rewritten after its last verified upload
     r.package()
     idx, members = _package_members(base)
@@ -293,7 +291,7 @@ def test_relay_bundle_hashes_exactly_the_bytes_it_ships(runner, tmp_path, monkey
 
     def read(self, n=-1):
         data = orig_read(self, n)
-        if str(self.f.name) == str(moving) and not hit:
+        if Path(self.f.name) == moving and not hit:
             hit.append(1)
             with open(moving, "wb") as f:                     # the workload rewrites it while it is archived
                 f.write(b"new")
@@ -392,6 +390,7 @@ def test_final_sync_never_overlaps_a_periodic_pass(runner, tmp_path, monkeypatch
 
 # ------------------------------------------------------------------------ 8. HF cache ----
 
+@conftest.needs_symlinks
 def test_hf_cache_persists_real_files_once_and_restores_snapshot_links(runner, drive, tmp_path, monkeypatch):
     hub = tmp_path / "hf" / "hub"
     m = hub / "models--org--tiny"

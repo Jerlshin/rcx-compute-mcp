@@ -13,23 +13,43 @@ concurrency:
   cancel-in-progress: true
 jobs:
   tests:
-    runs-on: macos-latest          # rcx targets macOS (Keychain paths, osascript); tests use fakes only
-    timeout-minutes: 20
+    # The same suite on every host. Tests use fakes only; the remote runner (Linux code) runs natively on ubuntu/macos.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     env:
       RCX_NO_GUI: "1"
+      PYTHONUTF8: "1"
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - name: Install locked dependencies
         run: |
           uv venv --python 3.12 venv
-          uv pip sync --python venv/bin/python requirements.lock
-          uv pip install --python venv/bin/python "pytest>=8"
+          bin=$PWD/venv/bin; [ "$RUNNER_OS" = Windows ] && bin=$PWD/venv/Scripts
+          uv pip sync --python "$bin/python" requirements.lock
+          uv pip install --python "$bin/python" "pytest>=8" "pytest-xdist>=3.6"
           # tests/fake_colab.py (the fake Colab CLI and VM) runs via `python3` from PATH: use the 3.12 venv,
           # as Colab runtimes do, not the runner image's system Python
-          echo "$PWD/venv/bin" >> "$GITHUB_PATH"
+          if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$bin" >> "$GITHUB_PATH"; else echo "$bin" >> "$GITHUB_PATH"; fi
       - name: Test suite
-        run: venv/bin/python -m pytest -q -p no:cacheprovider tests
+        run: python -m pytest -q -p no:cacheprovider -n 3 --durations=10 tests
+  windows-install:
+    # install.ps1 in a folder with spaces and non-ASCII characters: install, update, use, uninstall.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install, re-install, check, uninstall
+        shell: powershell
+        run: ./scripts/test_windows_install.ps1
   lint-and-privacy:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -42,6 +62,14 @@ jobs:
         run: python3 scripts/privacy_check.py
       - name: Shell syntax
         run: for f in install.sh bin/rcx bin/colab scripts/build_release.sh; do sh -n "$f"; done
+      - name: PowerShell syntax
+        shell: pwsh
+        run: |
+          foreach ($f in 'install.ps1', 'scripts/test_windows_install.ps1') {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errors)
+            if ($errors) { $errors; exit 1 }
+          }
   secret-scan:
     runs-on: ubuntu-latest
     permissions:
