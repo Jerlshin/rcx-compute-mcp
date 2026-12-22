@@ -431,7 +431,7 @@ def serve(stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
     inp = stdin or sys.stdin
     out = stdout or sys.stdout
     for line in inp:
-        line = line.strip()
+        line = line.strip().removeprefix("\ufeff")     # PowerShell may send a byte order mark first
         if not line:
             continue
         try:
