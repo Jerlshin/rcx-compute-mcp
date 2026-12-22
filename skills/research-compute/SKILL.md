@@ -1,12 +1,12 @@
 ---
 name: research-compute
-description: Run research/ML workloads from any local repository on this Mac's shared multi-account hybrid compute layer (`rcx`) - local Apple Silicon CPU/MPS/MLX or Google Colab GPUs/TPUs (T4, L4, A100, G4, H100, v5e1, v6e1) across any number of configured Google accounts with one authoritative primary Drive store - with routing, explainable scheduling, atomic reservations, persistent priority queues, failure classification, circuit breakers, cost estimates, automatic approval within budget limits, repo snapshots, checkpoints and verified artifact retrieval. Use whenever a task needs a GPU/TPU, CUDA-only libraries (bitsandbytes, unsloth, flash-attn, vllm), model training/fine-tuning (LoRA, QLoRA, SFT, DPO, distillation), large evaluation or batch inference, sweeps / multi-seed / ablations, Google Colab, or when local hardware is too small or slow. Also use for questions about compute units, accounts, capacity, queues, Colab runtimes or research storage.
+description: Run research/ML workloads from any local repository on this machine's shared multi-account hybrid compute layer (`rcx`) - local Apple Silicon CPU/MPS/MLX or Google Colab GPUs/TPUs (T4, L4, A100, G4, H100, v5e1, v6e1) across any number of configured Google accounts with one authoritative primary Drive store - with routing, explainable scheduling, atomic reservations, persistent priority queues, failure classification, circuit breakers, cost estimates, automatic approval within budget limits, repo snapshots, checkpoints and verified artifact retrieval. Use whenever a task needs a GPU/TPU, CUDA-only libraries (bitsandbytes, unsloth, flash-attn, vllm), model training/fine-tuning (LoRA, QLoRA, SFT, DPO, distillation), large evaluation or batch inference, sweeps / multi-seed / ablations, Google Colab, or when local hardware is too small or slow. Also use for questions about compute units, accounts, capacity, queues, Colab runtimes or research storage.
 ---
 
 # research-compute (`rcx`)
 
 `rcx` is installed system-wide (`~/.research-compute`, on PATH via `~/.local/bin`). Every repo uses it
-with zero per-repo setup. It supports **local Apple Silicon (CPU / MPS / MLX)** plus **any number of
+with zero per-repo setup. It supports **local compute (Apple Silicon CPU / MPS / MLX, or CPU / CUDA on Windows; `rcx host` lists the devices)** plus **any number of
 configured cloud accounts** (`1, 2, 3, 4, ...` with arbitrary aliases) backed by one designated
 `role = "primary"` Google Drive storage account. It wraps the **official Google Colab CLI** (`colab` on
 PATH is behind the same policy guard). Prefer `rcx` for experiments: it adds snapshots, explainable
