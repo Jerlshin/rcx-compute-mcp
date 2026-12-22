@@ -32,6 +32,9 @@ _k32.CloseHandle.argtypes = [w.HANDLE]
 _k32.GetCurrentProcess.restype = w.HANDLE
 _k32.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
 _k32.LocalFree.argtypes = [ctypes.c_void_p]
+_k32.CreateFileW.restype = w.HANDLE
+_k32.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p, w.DWORD, w.DWORD, w.HANDLE]
+_k32.SetFileInformationByHandle.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
 
 PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE = 0x1000, 0x00100000
 WAIT_TIMEOUT = 0x102
@@ -187,6 +190,26 @@ def dacl(path: str) -> str:
         _k32.LocalFree(sd)
 
 
+def _posix_rename(src: str, dst: str) -> bool:
+    """Rename over `dst` even while readers that allow it have it open (NTFS, Windows 10 1709 or later). False: this
+    volume or system cannot; the caller uses the classic call."""
+    target = os.path.abspath(dst)
+    name = target.encode("utf-16-le")
+
+    class Info(ctypes.Structure):
+        _fields_ = [("Flags", w.DWORD), ("RootDirectory", w.HANDLE), ("FileNameLength", w.DWORD),
+                    ("FileName", ctypes.c_ubyte * (len(name) + 2))]      # not c_char: that stops at a zero byte
+
+    h = _k32.CreateFileW(src, 0x00010000 | 0x00100000, 0x7, None, 3, 0x02000080, None)       # DELETE | SYNCHRONIZE
+    if h is None or h == w.HANDLE(-1).value:
+        return False
+    try:
+        info = Info(0x3, None, len(name), (ctypes.c_ubyte * (len(name) + 2)).from_buffer_copy(name + b"\0\0"))  # REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        return bool(_k32.SetFileInformationByHandle(h, 22, ctypes.byref(info), ctypes.sizeof(info)))
+    finally:
+        _k32.CloseHandle(h)
+
+
 def _is_sid(text: str, sid: str) -> bool:
     """SDDL abbreviates well-known accounts (the built-in administrator is "LA"): compare the full SIDs."""
     if text == sid:
@@ -277,12 +300,23 @@ class WindowsHost(Host):
         if mode & 0o077 == 0 and not self.is_private(path):    # files inherit the ACL of rcx's own folders
             self.restrict(path)
 
+    def read_bytes(self, path):
+        # Python's open() forbids others to replace the file meanwhile; FILE_SHARE_DELETE allows it.
+        h = _k32.CreateFileW(str(path), 0x80000000, 0x7, None, 3, 0x80, None)
+        if h is None or h == w.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        import msvcrt
+
+        with os.fdopen(msvcrt.open_osfhandle(h, os.O_RDONLY | os.O_BINARY), "rb") as f:
+            return f.read()
+
     def replace(self, src, dst):
         # Virus scanners, indexers and concurrent readers hold files open for milliseconds; Windows then refuses to
         # replace them. Retry for about two seconds, then report the real error.
         for i in range(12):
             try:
-                os.replace(src, dst)
+                if not _posix_rename(str(src), str(dst)):
+                    os.replace(src, dst)
                 return
             except PermissionError:
                 if i == 11 or os.path.isdir(dst):

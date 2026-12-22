@@ -60,6 +60,10 @@ class Host:
         """Apply a POSIX mode where it means something; on other hosts an owner-only mode maps to `restrict`."""
         os.chmod(path, mode)
 
+    def read_bytes(self, path: Path) -> bytes:
+        """Read a small file without ever standing in the way of a writer that replaces it."""
+        return Path(path).read_bytes()
+
     def replace(self, src: Path | str, dst: Path | str) -> None:
         os.replace(src, dst)
 
