@@ -18,6 +18,7 @@ ALLOWED_EMAIL_DOMAINS = ("example.com", "example.org", "users.noreply.github.com
 PATTERNS = {
     "email address": re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}"),
     "home directory path": re.compile(r"/(?:Users|home)/(?!you\b|USER\b|runner\b|\$)[A-Za-z0-9._-]+/"),
+    "Windows home directory path": re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+(?!you\b|USER\b|Public\b|runneradmin\b|\$|%|<)[A-Za-z0-9._-]+[\\/]", re.I),
     "OAuth client id": re.compile(r"\b\d{10,}-[a-z0-9]{24,}\.apps\.googleusercontent\.com"),
     "OAuth client secret": re.compile(r"GOCSPX-[A-Za-z0-9_-]{10,}"),
     "OAuth access token": re.compile(r"\bya29\.[A-Za-z0-9_-]{20,}"),
@@ -52,7 +53,8 @@ def scan_text(where: str, text: str) -> int:
 
 
 def git(*args: str) -> str:
-    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
+    return subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          check=True).stdout
 
 
 def main() -> int:
