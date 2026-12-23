@@ -224,10 +224,18 @@ def _api_read_registry(s) -> None:
 
     top = gdrive.find_path(s, gdrive._get(s, "root", "id")["id"],
                            [config.account(config.primary_account()).drive_root, "registry"])
-    found = gdrive._list(s, gdrive._q(parent=top), fields="name") if top else []
-    names = {f["name"] for f in found if f["name"] == BASE_REGISTRY or _SHARD_RE.match(f["name"])}
-    for name in sorted(names):
-        _api_read(s, f"registry/{name}")
+    found = gdrive._list(s, gdrive._q(parent=top), fields="id,name,sha256Checksum") if top else []
+    names: set[str] = set()
+    for f in found:         # one listing serves every file; only changed ones are downloaded
+        name = f["name"]
+        if name != BASE_REGISTRY and not _SHARD_RE.match(name):
+            continue
+        if name in names:
+            raise gdrive.DriveError(f"several files named registry/{name} in the primary storage; keep one")
+        names.add(name)
+        dst, sha = _api_cache() / "registry" / name, f.get("sha256Checksum")
+        if not (sha and dst.is_file() and gdrive._file_sha256(dst) == sha):
+            gdrive.download_file(s, f["id"], dst, expected_sha256=sha)
     for p in _registry_files(_api_cache()):
         if p.name not in names:
             p.unlink(missing_ok=True)
