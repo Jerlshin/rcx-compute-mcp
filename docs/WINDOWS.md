@@ -87,8 +87,11 @@ replaces it. `rcx reaper status` and `uninstall` manage it. The installer does n
 
 - Each machine stops, restarts and adopts only what its own ledger knows. A runtime started by rcx elsewhere is reported
   as unmanaged and never touched; adopting one that runs another machine's job is refused.
-- One machine writes the dataset registry. The other can run jobs, verify and restore; to move the role, let uploads
-  finish and run `rcx host claim --registry`. A machine with rcx 1.2.0 or older does not know this rule: update it first.
+- Both machines can register datasets (`rcx data add`, or a job with new `--data`). Each writes only its own file in
+  `registry/` and reads all of them, so neither can overwrite the other. No claim is needed. Update every machine: an
+  older rcx does not see the other files. A dataset registered elsewhere appears once Drive has synced it.
+- Do not register the same content under the same name on both machines at the same moment: Drive can then hold two
+  folders of that name.
 - **Budgets and concurrency limits are per machine.** Two machines can together spend up to the sum of both budgets, and
   can
   try to allocate on one account at the same moment. A runtime that the other machine created seconds ago shows no job

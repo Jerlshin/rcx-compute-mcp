@@ -25,7 +25,7 @@ EPILOG = """examples:
   rcx sweep --grid lr=1e-4,3e-4 --seeds 1,2,3 -- python train.py --lr {lr} --seed {seed}
   rcx queue | rcx jobs | rcx status | rcx logs JOB | rcx wait JOB | rcx stop JOB | rcx resume JOB
   rcx data add PATH --name N | rcx data restore N DEST     archive to / restore from the primary Drive (verified)
-  rcx host                                    this machine: devices, storage mode, registry writer
+  rcx host                                    this machine: devices, storage mode, registry file
   rcx config validate | rcx config migrate    validate or migrate schema v1 -> v2
 docs: """ + str(paths.ROOT / "docs" / "README.md")
 
@@ -1176,7 +1176,7 @@ def cmd_host(args) -> int:
     if args.action == "claim":
         if args.registry:
             storage.claim_registry()
-            print("this machine now writes the dataset registry of the primary Drive")
+            print("this machine now owns registry/datasets.json in the primary Drive")
         else:
             hostid.claim()
             print(f"{paths.STATE} now belongs to this machine")
@@ -1200,9 +1200,9 @@ def cmd_host(args) -> int:
     print(f"secrets in: {info['credential_store']}")
     print(f"storage:    {({'mount': 'Drive for desktop mount', 'api': 'Google Drive API'}).get(how, 'not reachable')}"
           + (f" ({info['mount']})" if info["mount"] else ""))
-    who = "unknown (" + writer["error"] + ")" if writer.get("error") else "this machine" if writer.get("this_machine") \
-        else "another machine" if writer.get("host") else "nobody yet"
-    print(f"registry:   written by {who}")
+    who = "unknown (" + writer["error"] + ")" if writer.get("error") else \
+        f"any machine can register datasets; this one writes registry/{writer['writes']}" if writer else "not reachable"
+    print(f"registry:   {who}")
     return 0
 
 
@@ -1449,10 +1449,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--interval", type=int, default=900)
     s.set_defaults(func=cmd_reaper)
 
-    s = sub.add_parser("host", help="this machine: devices, credential store, storage mode, registry writer")
+    s = sub.add_parser("host", help="this machine: devices, credential store, storage mode, registry file")
     s.add_argument("action", nargs="?", default="show", choices=["show", "claim"])
     s.add_argument("--registry", action="store_true",
-                   help="(claim) make this machine the writer of the shared dataset registry")
+                   help="(claim) own registry/datasets.json; not needed to register datasets")
     s.set_defaults(func=cmd_host)
 
     s = sub.add_parser("colab", help="run the guarded official colab CLI for an account")

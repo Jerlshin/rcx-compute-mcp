@@ -182,7 +182,7 @@ Nothing is ever installed globally on the Mac.
 ```
 My Drive/ResearchCompute/
   datasets/<name>/<hash12>/       content-addressed versions (dedup by tree hash)
-  registry/datasets.json          names, versions, sizes, hashes, provenance (APFS-locked writes)
+  registry/datasets*.json         names, versions, sizes, hashes, provenance (one file per writing machine)
   runs/<repo>/<experiment>/<job>/ outputs, checkpoints, logs, metrics, _rcx/ (status, env, manifest, files.json)
   checkpoints/                    shared / promoted checkpoint hierarchy
   models/   hf-cache/hub/   exports/<project>/   archives/   exchange/secondary/

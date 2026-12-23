@@ -73,7 +73,7 @@ Status:
 
 | spec item | location (primary `My Drive/ResearchCompute/`) |
 |---|---|
-| registry | `registry/datasets.json` |
+| registry | `registry/datasets*.json` |
 | datasets | `datasets/<name>/<hash12>/` (immutable, content-addressed, deduplicated) |
 | pretrained weights | `models/` |
 | HF cache | `hf-cache/hub/` (`--hf-cache stage\|persist\|both`) |
