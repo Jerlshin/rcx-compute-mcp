@@ -34,11 +34,15 @@ re-verified on every use), and an ``appProperties`` tag on every folder rcx crea
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import random
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -275,7 +279,7 @@ def _call(s, method: str, path: str, *, params: dict | None = None, body: dict |
             msg = ("the Google Drive API is not enabled in rcx's Google Cloud project: enable "
                    "drive.googleapis.com there (it is free; no billing needed)")
         last_err = DriveError(f"Drive API {method} {path.split('?')[0]}: HTTP {r.status_code}: {msg}", r.status_code)
-        if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+        if (r.status_code in (429, 500, 502, 503, 504) or _rate_limited(r)) and attempt < 2:
             time.sleep(2 ** attempt)
             continue
         raise last_err
@@ -332,7 +336,48 @@ def quota(account: str) -> dict | None:
 
 # ---------------------------------------------------- uploads from this machine ----
 
-UPLOAD_CHUNK = 16 * 1024 * 1024        # a multiple of 256 KiB, as resumable uploads require
+UPLOAD_CHUNK = 256 * 1024 * 1024       # most bytes per request (a multiple of 256 KiB, as Google requires)
+# Every upload request uses its own connection. On a link that corrupted packets (Google answered bad_record_mac, Windows
+# reported WSAECONNABORTED), data sent on a kept-alive connection failed far more often than on a new one, and with
+# requests this large one more handshake costs nothing.
+_CLOSE = {"Connection": "close"}
+
+
+class Cancelled(DriveError):
+    """The caller asked a running transfer to stop. What Google already holds stays usable."""
+
+
+class _Body:
+    """Bytes [pos, end) of an open file as a request body: streamed in small reads, never held in memory."""
+
+    def __init__(self, f, pos: int, end: int, name: str, stop=None):
+        f.seek(pos)
+        self.f, self.left, self.name, self.stop = f, end - pos, name, stop
+
+    def __len__(self) -> int:
+        return self.left
+
+    def __iter__(self):                 # requests streams a body only if it can be iterated
+        while data := self.read(1 << 16):
+            yield data
+
+    def read(self, n: int = -1) -> bytes:
+        if self.stop is not None and self.stop.is_set():
+            raise Cancelled(f"upload of {self.name} was stopped")
+        data = self.f.read(self.left if n is None or n < 0 else min(n, self.left))
+        if not data and self.left:
+            raise DriveError(f"{self.name} became shorter while it was being uploaded")
+        self.left -= len(data)
+        return data
+
+
+def _backoff(errors: int, stop=None) -> None:
+    """Wait before try number `errors` + 1; jitter keeps parallel transfers from retrying in step."""
+    wait = min(30.0, RETRY_BASE_S * 2 ** errors) * random.uniform(0.5, 1.0)
+    if stop is None:
+        time.sleep(wait)
+    elif stop.wait(wait):
+        raise Cancelled("transfer was stopped")
 
 
 def _upload_state(parent: str, name: str, sha256: str) -> Path:
@@ -341,12 +386,15 @@ def _upload_state(parent: str, name: str, sha256: str) -> Path:
 
 
 def upload_file(s, parent: str, src: Path, name: str, *, sha256: str | None = None, replace: bool = True,
-                attempts: int = 6) -> dict:
+                attempts: int = 10, stop=None) -> dict:
     """Upload one file into a Drive folder and check the SHA-256 Google computed for it.
 
     A file that is already there with the same hash is reused. The upload is resumable: after a dropped connection,
     or a restart of rcx within Google's one-week session lifetime, it continues from the byte Google holds. The
-    session address is kept in the owner-only state directory and removed when the upload ends."""
+    session address is kept in the owner-only state directory and removed when the upload ends.
+
+    `attempts` failures in a row without Google holding one more byte end the upload. `stop` (a threading.Event)
+    ends it early with `Cancelled`."""
     size, sha256 = src.stat().st_size, sha256 or _file_sha256(src)
     fields = "id,name,size,sha256Checksum"
     found = _list(s, _q(parent=parent, name=name), fields=fields)
@@ -359,28 +407,31 @@ def upload_file(s, parent: str, src: Path, name: str, *, sha256: str | None = No
     state = _upload_state(parent, name, sha256)
     base = API.rsplit("/drive/v3", 1)[0] + "/upload/drive/v3/files"
     uri = (util.read_json(state, None) or {}).get("uri")
-    pos: int | None = None if uri else 0
-    errors = 0
+    pos: int | None = None if uri else 0        # next byte to send; None = ask Google how much it holds
+    held = errors = 0                           # most bytes Google confirmed; failures since that last grew
     with open(src, "rb") as f:
         while True:
+            if stop is not None and stop.is_set():
+                raise Cancelled(f"upload of {name} was stopped")
             try:
                 if not uri:
                     meta = {} if found else {"name": name, "parents": [parent]}
                     r = s.request("PATCH" if found else "POST", base + (f"/{found[0]['id']}" if found else ""),
                                   params={"uploadType": "resumable", "fields": fields}, json=meta, timeout=60,
                                   headers={"X-Upload-Content-Length": str(size),
-                                           "X-Upload-Content-Type": "application/octet-stream"})
+                                           "X-Upload-Content-Type": "application/octet-stream", **_CLOSE})
                     if r.status_code != 200 or not r.headers.get("Location"):
                         raise _UploadError(r)
-                    uri, pos = r.headers["Location"], 0
+                    uri, pos, held = r.headers["Location"], 0, 0
                     util.write_json(state, {"uri": uri, "name": name, "size": size, "ts": time.time()})
-                if pos is None:         # ask Google how much it already holds
-                    r = s.request("PUT", uri, headers={"Content-Range": f"bytes */{size}"}, timeout=60)
+                if pos is None:
+                    r = s.request("PUT", uri, headers={"Content-Range": f"bytes */{size}", **_CLOSE}, timeout=60)
+                elif not size:
+                    r = s.request("PUT", uri, data=b"", headers=_CLOSE, timeout=60)
                 else:
-                    f.seek(pos)
-                    data = f.read(UPLOAD_CHUNK)
-                    rng = {"Content-Range": f"bytes {pos}-{pos + len(data) - 1}/{size}"} if size else {}
-                    r = s.request("PUT", uri, data=data, headers=rng, timeout=600)
+                    end = min(size, pos + UPLOAD_CHUNK)
+                    r = s.request("PUT", uri, data=_Body(f, pos, end, name, stop), timeout=(60, 300),
+                                  headers={"Content-Range": f"bytes {pos}-{end - 1}/{size}", **_CLOSE})
                 if r.status_code in (200, 201):
                     done = r.json()
                     state.unlink(missing_ok=True)
@@ -390,14 +441,16 @@ def upload_file(s, parent: str, src: Path, name: str, *, sha256: str | None = No
                         raise DriveError(f"{name}: Google holds different content than this machine sent (sha256)")
                     return done | {"reused": False}
                 if r.status_code == 308:
-                    held = re.fullmatch(r"bytes=0-(\d+)", r.headers.get("Range") or "")
-                    new = int(held.group(1)) + 1 if held else 0
-                    if pos is not None and new <= pos:
+                    m = re.fullmatch(r"bytes=0-(\d+)", r.headers.get("Range") or "")
+                    new, asked = int(m.group(1)) + 1 if m else 0, pos is None
+                    pos = new
+                    if new > held:                      # only real progress clears the failure count: an answered
+                        held, errors = new, 0           # status query alone must not, or a dead link loops forever
+                    elif not asked:
                         raise _UploadError(r)
-                    pos, errors = new, 0
                     continue
                 if r.status_code in (404, 410):         # the session expired: start this file again
-                    uri, pos = None, 0
+                    uri, pos, held = None, 0, 0
                     state.unlink(missing_ok=True)
                 raise _UploadError(r)
             except DriveError as e:
@@ -410,23 +463,28 @@ def upload_file(s, parent: str, src: Path, name: str, *, sha256: str | None = No
             except OSError as e:                        # requests' errors are OSErrors
                 last = f"{type(e).__name__}: {str(e)[:200]}"
             errors += 1
+            util.log(f"Drive upload of {name}: failure {errors} of {attempts} in a row at byte {held}/{size}: {last}",
+                     level="warning", component="gdrive")
             if errors >= attempts:
                 raise DriveError(f"Drive upload of {name} did not finish ({last}); run the same command again to "
                                  "continue where it stopped")
             if uri:
                 pos = None
-            time.sleep(min(30.0, RETRY_BASE_S * 2 ** errors))
+            _backoff(errors, stop)
 
 
 RETRY_BASE_S = 0.5
+
+
+def _rate_limited(r) -> bool:
+    return r.status_code == 403 and bool(re.search(r"rateLimitExceeded|userRateLimitExceeded", r.text or ""))
 
 
 class _UploadError(DriveError):
     def __init__(self, r):
         body = (r.text or "")[:300]
         super().__init__(f"HTTP {r.status_code}: {body}", r.status_code)
-        rate = r.status_code == 403 and re.search(r"rateLimitExceeded|userRateLimitExceeded", body)
-        self.fatal = r.status_code in (400, 401, 403, 413) and not rate
+        self.fatal = r.status_code in (400, 401, 403, 413) and not _rate_limited(r)
 
 
 # ------------------------------------------------- runtime upload support ----
@@ -487,59 +545,99 @@ def _file_sha256(path: Path) -> str:
 
 
 def download_file(s, fid: str, dst: Path, *, expected_sha256: str | None = None,
-                  timeout: float = 900) -> int:
-    """Stream one Drive file to `dst` in 1 MiB chunks, verifying sha256 if given."""
+                  timeout: float = 300, attempts: int = 6, stop=None) -> int:
+    """Stream one Drive file to `dst`, verifying sha256 if given. A dropped connection continues from the byte already
+    on disk. `attempts` failures in a row without a new byte (or 3 wrong hashes) end it; `stop` cancels it."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.rcx-part")
-    last_err: DriveError | None = None
-    for attempt in range(3):
+    h, n, errors, wrong = hashlib.sha256(), 0, 0, 0
+    try:
+        with open(tmp, "wb") as f:
+            while True:
+                before = n
+                try:
+                    r = s.request("GET", f"{API}/files/{fid}", params={"alt": "media"}, stream=True,
+                                  timeout=(30, timeout), headers={"Accept-Encoding": "identity"} |
+                                  ({"Range": f"bytes={n}-"} if n else {}))
+                    try:
+                        if r.status_code not in (200, 206):
+                            err = DriveError(f"HTTP {r.status_code}: {(r.text or '')[:200]}", r.status_code)
+                            if r.status_code not in (429, 500, 502, 503, 504) and not _rate_limited(r):
+                                raise err
+                            raise OSError(str(err))
+                        got = re.match(r"bytes (\d+)-", r.headers.get("Content-Range") or "") if n else None
+                        if n and (r.status_code != 206 or not got or int(got.group(1)) != n):
+                            h, n = hashlib.sha256(), 0          # not the part that was asked for: start over
+                            before = 0
+                            f.seek(0)
+                            f.truncate()
+                            if r.status_code != 200:
+                                raise OSError("unexpected byte range")
+                        for chunk in r.iter_content(chunk_size=1 << 16):    # a drop loses the unfinished chunk
+                            if stop is not None and stop.is_set():
+                                raise Cancelled("transfer was stopped")
+                            f.write(chunk)
+                            h.update(chunk)
+                            n += len(chunk)
+                    finally:
+                        r.close()
+                    if not expected_sha256 or h.hexdigest() == expected_sha256:
+                        break
+                    wrong += 1
+                    if wrong >= 3:
+                        raise DriveError("sha256 mismatch")
+                    h, n = hashlib.sha256(), 0
+                    f.seek(0)
+                    f.truncate()
+                    raise OSError("sha256 mismatch")
+                except DriveError as e:
+                    raise type(e)(f"Drive download {fid}: {e}", e.status) from None
+                except OSError as e:                            # requests' errors are OSErrors
+                    if e.errno == errno.ENOSPC:
+                        raise DriveError(f"Drive download {fid}: the disk is full") from None
+                    errors = 1 if n > before else errors + 1
+                    util.log(f"Drive download {fid}: failure {errors} of {attempts} in a row at byte {n}: "
+                             f"{str(e)[:200]}", level="warning", component="gdrive")
+                    if errors >= attempts:
+                        raise DriveError(f"Drive download {fid}: {e}") from None
+                    _backoff(errors, stop)
+        host.replace(tmp, dst)
+        return n
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def parallel(items: list, work, workers: int) -> None:
+    """Run `work(session, item, stop)` for every item on up to `workers` threads, each with its own session.
+    The first failure (or Ctrl-C) stops the running transfers and is raised; nothing keeps running afterwards."""
+    if not items:
+        return
+    account, stop, local = config.primary_account(), threading.Event(), threading.local()
+    failed: list[BaseException] = []
+
+    def one(item):
+        if stop.is_set():
+            return
         try:
-            r = s.request("GET", f"{API}/files/{fid}", params={"alt": "media"},
-                          stream=True, timeout=(30, timeout))
-        except Exception as e:
-            last_err = DriveError(f"Drive download {fid}: {e}")
-            if attempt < 2:
-                time.sleep(2 ** attempt)
-                continue
-            raise last_err from None
-        try:
-            if r.status_code != 200:
-                last_err = DriveError(f"Drive download {fid}: HTTP {r.status_code}: {(r.text or '')[:200]}",
-                                      r.status_code)
-                if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-                    time.sleep(2 ** attempt)
-                    continue
-                raise last_err
-            h, n = hashlib.sha256(), 0
-            with open(tmp, "wb") as f:
-                for chunk in r.iter_content(chunk_size=1 << 20):
-                    if chunk:
-                        f.write(chunk)
-                        h.update(chunk)
-                        n += len(chunk)
-            if expected_sha256 and h.hexdigest() != expected_sha256:
-                tmp.unlink(missing_ok=True)
-                last_err = DriveError(f"Drive download {fid}: sha256 mismatch")
-                if attempt < 2:
-                    time.sleep(2 ** attempt)
-                    continue
-                raise last_err
-            host.replace(tmp, dst)
-            return n
-        except DriveError:
+            if not hasattr(local, "s"):
+                local.s = session(account)
+            work(local.s, item, stop)
+        except BaseException as e:
+            failed.append(e)
+            stop.set()                  # here, not only in the caller: this thread takes the next item at once
             raise
-        except Exception as e:
-            tmp.unlink(missing_ok=True)
-            last_err = DriveError(f"Drive download {fid}: {e}")
-            if attempt < 2:
-                time.sleep(2 ** attempt)
-                continue
-            raise last_err from None
-        finally:
-            if hasattr(r, "close"):
-                r.close()
-    assert last_err is not None
-    raise last_err
+
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(items))), thread_name_prefix="rcx-drive") as pool:
+        futures = [pool.submit(one, i) for i in items]
+        try:
+            for fut in as_completed(futures):
+                if fut.exception():
+                    raise failed[0]     # the cause, not the "stopped" of a transfer it ended
+        except BaseException:
+            stop.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
 
 
 def _case_clash(names) -> tuple[str, str] | None:

@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- Drive uploads no longer retry for ever in silence. An answered status query cleared the failure count, so a link that
+  broke every data request never reached the limit. Only bytes Google confirms clear it now, and failures are in `rcx.log`.
+- Drive downloads continue from the last byte after a dropped connection instead of starting again.
+- `rcx data add` no longer blocks every other dataset registration while it uploads.
+- Drive metadata calls retry when Google answers 403 rateLimitExceeded.
 - Without a Drive mount, the dataset registry is read with one folder listing, and unchanged files are not downloaded
   again.
 - `rcx doctor` no longer fails on the skill folder of an agent that is not installed.
@@ -26,6 +31,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - CI runs the suite on macOS, Windows and Ubuntu, and tests the Windows installer.
 
 ### Changed
+- `rcx data add` and `rcx data restore` move `[storage] transfer_workers` files at the same time (default 4). Uploads are
+  streamed in requests of up to 256 MB (was 16 MB held in memory per request), each on its own connection.
 - Several machines can use the same accounts safely: a runtime running another machine's job is not adopted, a copied state
   directory manages nothing.
 - **Every machine can register datasets.** Each writes only its own registry file (`registry/datasets.json` for an

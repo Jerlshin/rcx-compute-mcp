@@ -136,6 +136,7 @@ dataset_sync_wait_minutes = 30 # wait this long for a dataset upload to finish b
 persist_verify_minutes = 5     # before release, wait up to this long (and the job budget) for Google Drive
                                # to hold every run file with the runtime's sha256
 max_fetch_mb = 0               # local output fetch ceiling in MB (0 = unlimited; checkpoints stay on Drive unless --fetch-checkpoints)
+transfer_workers = 4           # files `rcx data add` / `restore` move at the same time (1-32); more is not faster on a poor link
 verify_max_gb = 20             # sha256 verify files up to this size (larger files are size-checked)
 
 [capacity]

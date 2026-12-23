@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -396,22 +397,14 @@ def dataset_add(src: str, name: str, *, note: str = "", move: bool = False, clas
     util.eprint(f"rcx: hashing {srcp} ...")
     man = manifest or _tree_manifest(srcp)
     version = man["hash"][:12]
-    with _registry_lock():
-        root = _meta_root() if mode() == "api" else root
-        reg = _registry(root)
-        own_name, own = _own_registry(root)
-        have = reg["datasets"].get(name, {}).get("versions", {}).get(version)
-        if have and have["hash"] == man["hash"]:
-            util.eprint(f"rcx: identical content already registered as {name}@{version}; not copying again")
-            return {"name": name, "version": version, "dedup": True, **have}
-        for other, e in reg["datasets"].items():
-            for v, info in e["versions"].items():
-                if info["hash"] == man["hash"]:
-                    util.eprint(f"rcx: identical content already registered as {other}@{v}; not copying again")
-                    own["datasets"].setdefault(name, {"versions": {}})["versions"][v] = dict(
-                        info, alias_of=f"{other}@{v}")
-                    _save_registry(root, own_name, own)
-                    return {"name": name, "version": v, "dedup": True, **info}
+    known = _known_version(root, name, version, man)
+    if known:
+        return known
+    # The transfer can take hours: hold a lock for this content only, so other datasets can be registered meanwhile.
+    with util.file_lock(paths.STATE / "uploads" / f"dataset-{version}.lock"):
+        known = _known_version(root, name, version, man)        # another process may have just finished it
+        if known:
+            return known
         _require_quota(account, man["bytes"])
         base = srcp if srcp.is_dir() else srcp.parent
         if mode() == "api":
@@ -421,14 +414,43 @@ def dataset_add(src: str, name: str, *, note: str = "", move: bool = False, clas
         info = {"hash": man["hash"], "bytes": man["bytes"], "files": len(man["files"]), "created": time.time(),
                 "source": str(srcp), "path": f"datasets/{name}/{version}", "note": note,
                 "classification": classification}
-        entry = own["datasets"].setdefault(name, {"versions": {}})
-        entry["versions"][version] = info
-        entry["latest"] = version
-        _save_registry(root, own_name, own)
+        with _registry_lock():
+            root = _meta_root() if mode() == "api" else root
+            own_name, own = _own_registry(root)
+            entry = own["datasets"].setdefault(name, {"versions": {}})
+            entry["versions"][version] = info
+            entry["latest"] = version
+            _save_registry(root, own_name, own)
     if move:
         util.eprint("rcx: --move was given but rcx never deletes your source data; remove it yourself once "
                     "Drive shows the upload as complete.")
     return {"name": name, "version": version, "dedup": False, **info}
+
+
+def _known_version(root: Path, name: str, version: str, man: dict) -> dict | None:
+    """The registered dataset with exactly this content, if any (recorded under `name` too when it has another name)."""
+    with _registry_lock():
+        root = _meta_root() if mode() == "api" else root
+        reg = _registry(root)
+        have = reg["datasets"].get(name, {}).get("versions", {}).get(version)
+        if have and have["hash"] == man["hash"]:
+            util.eprint(f"rcx: identical content already registered as {name}@{version}; not copying again")
+            return {"name": name, "version": version, "dedup": True, **have}
+        own_name, own = _own_registry(root)
+        for other, e in reg["datasets"].items():
+            for v, info in e["versions"].items():
+                if info["hash"] == man["hash"]:
+                    util.eprint(f"rcx: identical content already registered as {other}@{v}; not copying again")
+                    own["datasets"].setdefault(name, {"versions": {}})["versions"][v] = dict(
+                        info, alias_of=f"{other}@{v}")
+                    _save_registry(root, own_name, own)
+                    return {"name": name, "version": v, "dedup": True, **info}
+    return None
+
+
+def _transfer_workers() -> int:
+    """Files moved to or from Google Drive at the same time ([storage] transfer_workers)."""
+    return min(32, max(1, int((config.load().get("storage") or {}).get("transfer_workers", 4))))
 
 
 def _require_quota(account: str, need: int) -> None:
@@ -466,17 +488,27 @@ def _api_upload_dataset(base: Path, name: str, version: str, man: dict) -> None:
     top = _api_folder(s, "datasets", name, version)
     util.eprint(f"rcx: uploading {man['bytes']/1e6:.1f} MB to Google Drive (datasets/{name}/{version})")
     folders = {"": top}
+    lock, done = threading.Lock(), [0, 0]
+
+    def send(session, f: dict, stop) -> None:
+        d, _, leaf = f["path"].rpartition("/")
+        src = host.long_path(base / f["path"])
+        if src.stat().st_size != f["size"]:
+            raise SystemExit(f"rcx: {base / f['path']} changed while it was being registered; try again")
+        gdrive.upload_file(session, folders[d], src, leaf, sha256=f["sha256"], stop=stop)
+        with lock:
+            done[0] += 1
+            done[1] += f["size"]
+            if done[0] % 50 == 0 or f["size"] > 100e6:
+                util.eprint(f"rcx: {done[0]}/{len(todo)} file(s), {util.human_mb(done[1])} uploaded")
+
     try:
-        for i, f in enumerate(man["files"], 1):
-            d, _, leaf = f["path"].rpartition("/")
-            if d not in folders:
-                folders[d] = gdrive.ensure_path(s, top, d.split("/"))
-            src = host.long_path(base / f["path"])
-            if src.stat().st_size != f["size"]:
-                raise SystemExit(f"rcx: {base / f['path']} changed while it was being registered; try again")
-            gdrive.upload_file(s, folders[d], src, leaf, sha256=f["sha256"])
-            if i % 50 == 0 or f["size"] > 100e6:
-                util.eprint(f"rcx: {i}/{len(man['files'])} file(s) uploaded")
+        there = gdrive.walk(s, top)             # one listing instead of one lookup per finished file on a repeat
+        todo = [f for f in man["files"] if there.get(f["path"], {}).get("sha256Checksum") != f["sha256"]]
+        for d in sorted({f["path"].rpartition("/")[0] for f in todo} - {""}):
+            folders[d] = gdrive.ensure_path(s, top, d.split("/"))
+        # Largest first, so that no single big file is left for the end.
+        gdrive.parallel(sorted(todo, key=lambda f: -f["size"]), send, _transfer_workers())
         deadline = time.time() + 120
         while True:                       # Google computes checksums a moment after an upload
             st = gdrive.verify_files(s, top, man["files"])
@@ -536,13 +568,19 @@ def restore(ref: str, dest: str | Path) -> dict:
             found = gdrive.walk(s, gdrive.dataset_folder(s, gdrive.primary_tree(s), d["name"], d["version"])["id"])
         except gdrive.DriveError as e:
             raise SystemExit(f"rcx: {e}") from None
-        for f, p in todo:
+
+        def fetch(session, item: tuple[dict, Path], stop) -> None:
+            f, p = item
             try:
                 if f["path"] not in found:
                     raise gdrive.Missing("not on Google Drive")
-                gdrive.download_file(s, found[f["path"]]["id"], p, expected_sha256=f["sha256"])
-            except gdrive.DriveError as e:
+                gdrive.download_file(session, found[f["path"]]["id"], p, expected_sha256=f["sha256"], stop=stop)
+            except gdrive.Cancelled:
+                raise
+            except gdrive.DriveError as e:      # one bad file does not stop the others; the count below reports it
                 bad.append(f"{f['path']}: {e}")
+
+        gdrive.parallel(sorted(todo, key=lambda i: -i[0]["size"]), fetch, _transfer_workers())
     elif todo and mode() == "mount":
         for f, p in todo:
             try:
