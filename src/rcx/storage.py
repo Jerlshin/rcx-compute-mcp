@@ -12,7 +12,7 @@ On a Colab runtime the tree is at /content/drive/MyDrive after `colab drivemount
   <drive_root>/                       (default "ResearchCompute")
     README.md
     datasets/<name>/<hash12>/...      immutable, content-addressed versions
-    registry/datasets.json            name -> versions (hash, size, files, created)
+    registry/datasets*.json           name -> versions (hash, size, files, created), one file per writing machine
     models/                           exported/fine-tuned model weights
     hf-cache/hub/                     optional Hugging Face hub cache (models--*)
     runs/<repo>/<experiment>/<job>/   outputs, checkpoints, logs, metrics, _rcx/ metadata
@@ -43,7 +43,7 @@ README = """# ResearchCompute (managed by research-compute / rcx)
 Authoritative persistent storage for experiments run from the laptop's repositories
 across any number of configured compute accounts.
 
-- datasets/<name>/<hash12>/  immutable dataset versions (content-hashed; see registry/datasets.json)
+- datasets/<name>/<hash12>/  immutable dataset versions (content-hashed; see registry/*.json)
 - runs/<repo>/<experiment>/<job_id>/  outputs, checkpoints, logs, metrics (+ _rcx/ provenance)
 - checkpoints/  promoted or shared cross-run checkpoints
 - models/, hf-cache/hub/  model weights and cached Hugging Face downloads
@@ -53,6 +53,10 @@ across any number of configured compute accounts.
 
 Do not rename folders by hand; rcx records paths in its ledger.
 """
+
+
+BASE_REGISTRY = "datasets.json"
+_SHARD_RE = re.compile(r"^datasets-[A-Za-z0-9_-]+\.json$")
 
 
 def _registry_lock():
@@ -214,6 +218,21 @@ def _api_write(s, rel: str, text: str) -> None:
     gdrive.upload_file(s, _api_folder(s, *dirs), dst, name)
 
 
+def _api_read_registry(s) -> None:
+    """Refresh every registry file (one per writing machine) into the cache; drop files Drive no longer has."""
+    from rcx import gdrive
+
+    top = gdrive.find_path(s, gdrive._get(s, "root", "id")["id"],
+                           [config.account(config.primary_account()).drive_root, "registry"])
+    found = gdrive._list(s, gdrive._q(parent=top), fields="name") if top else []
+    names = {f["name"] for f in found if f["name"] == BASE_REGISTRY or _SHARD_RE.match(f["name"])}
+    for name in sorted(names):
+        _api_read(s, f"registry/{name}")
+    for p in _registry_files(_api_cache()):
+        if p.name not in names:
+            p.unlink(missing_ok=True)
+
+
 def _meta_root() -> Path | None:
     """Where registry and manifests can be read: the mounted tree, or the cache just refreshed from the Drive API."""
     from rcx import gdrive
@@ -222,49 +241,74 @@ def _meta_root() -> Path | None:
     if how != "api":
         return local_root(config.primary_account())
     try:
-        _api_read(gdrive.session(config.primary_account()), "registry/datasets.json")
+        _api_read_registry(gdrive.session(config.primary_account()))
     except gdrive.DriveError as e:
         raise SystemExit(f"rcx: cannot read the dataset registry on Google Drive: {e}") from None
     return _api_cache()
 
 
-def _save_registry(root: Path, reg: dict) -> None:
+def _registry_files(root: Path) -> list[Path]:
+    d = root / "registry"
+    return [d / BASE_REGISTRY, *sorted(p for p in d.glob("datasets-*.json") if _SHARD_RE.match(p.name))]
+
+
+def _read_registry_file(path: Path) -> dict:
+    reg = util.read_json(path, None)
+    if reg is None:
+        if path.exists():       # never treat a damaged file as empty: the next save would erase its datasets
+            raise SystemExit(f"rcx: the dataset registry file {path} is not valid JSON; restore it (Drive keeps "
+                             "earlier versions) before using datasets")
+        return {"schema": 1, "datasets": {}}
+    return reg
+
+
+def _own_name(base: dict) -> str:
+    """The one registry file this machine writes. Drive has no locks, so no two machines ever write the same file:
+    datasets.json belongs to the machine named in it (or an installation older than host ids), every other machine
+    writes datasets-<host id>.json."""
+    me, w = hostid.host_id(), (base.get("writer") or {}).get("host")
+    if w == me or (not w and hostid.record().get("legacy")):
+        return BASE_REGISTRY
+    return f"datasets-{me}.json"
+
+
+def _own_registry(root: Path) -> tuple[str, dict]:
+    base = _read_registry_file(root / "registry" / BASE_REGISTRY)
+    name = _own_name(base)
+    if name != BASE_REGISTRY:
+        return name, _read_registry_file(root / "registry" / name)
+    if (base.get("writer") or {}).get("host") != hostid.host_id():
+        base["writer"] = {"host": hostid.host_id(), "since": time.time()}
+    return name, base
+
+
+def _save_registry(root: Path, name: str, reg: dict) -> None:
     from rcx import gdrive
 
     if mode() == "api":
         text = json.dumps(reg, indent=2, sort_keys=True, default=str) + "\n"
-        _api_write(gdrive.session(config.primary_account()), "registry/datasets.json", text)
+        _api_write(gdrive.session(config.primary_account()), f"registry/{name}", text)
     else:
-        util.write_json(root / "registry" / "datasets.json", reg, mode=0o644)
+        util.write_json(root / "registry" / name, reg, mode=0o644)
 
 
 def registry_writer() -> dict:
-    """Which machine may change the shared dataset registry? Drive has no locks, so there is exactly one writer."""
+    """Which machine owns datasets.json, and which registry file this machine writes."""
     root = _meta_root()
-    c = (_registry(root) if root else {}).get("writer") or {}
-    return {"host": c.get("host"), "since": c.get("since"), "this_machine": c.get("host") == hostid.host_id()}
-
-
-def _claim_registry(reg: dict) -> None:
-    """Refuse to change a registry another machine writes: two writers would silently lose each other's datasets.
-    An installation older than host ids keeps writing (it was the only writer); a new one asks for `rcx host claim`."""
-    me, w = hostid.host_id(), reg.get("writer") or {}
-    if w.get("host") == me:
-        return
-    if w.get("host") or (any(d["versions"] for d in reg["datasets"].values()) and not hostid.record().get("legacy")):
-        raise SystemExit("rcx: the dataset registry in the primary Drive is written by another machine. Jobs, "
-                         "verification and restore work from here; to register datasets from this machine instead, let "
-                         "the other machine's uploads finish and run `rcx host claim --registry` here")
-    reg["writer"] = {"host": me, "since": time.time()}
+    base = _read_registry_file(root / "registry" / BASE_REGISTRY) if root else {}
+    c = base.get("writer") or {}
+    return {"host": c.get("host"), "since": c.get("since"), "this_machine": c.get("host") == hostid.host_id(),
+            "writes": _own_name(base)}
 
 
 def claim_registry() -> None:
+    """Make this machine the owner of datasets.json. Not needed to register datasets."""
     init()
     with _registry_lock():
         root = _meta_root()
-        reg = _registry(root)
+        reg = _read_registry_file(root / "registry" / BASE_REGISTRY)
         reg["writer"] = {"host": hostid.host_id(), "since": time.time()}
-        _save_registry(root, reg)
+        _save_registry(root, BASE_REGISTRY, reg)
 
 
 # ------------------------------------------------------------- datasets ----
@@ -296,8 +340,33 @@ def _tree_manifest(path: Path) -> dict:
     return {"hash": h.hexdigest(), "files": files, "bytes": sum(f["size"] for f in files)}
 
 
+def _merge_version(a: dict, b: dict) -> dict:
+    """One version as recorded by two machines: a real upload beats an alias, the newest share record wins."""
+    out = dict(b if a.get("alias_of") and not b.get("alias_of") else a)
+    shares = dict(a.get("shared_with") or {})
+    for account, rec in (b.get("shared_with") or {}).items():
+        if rec.get("ts", 0) >= shares.get(account, {}).get("ts", 0):
+            shares[account] = rec
+    if shares:
+        out["shared_with"] = shares
+    return out
+
+
 def _registry(root: Path) -> dict:
-    return util.read_json(root / "registry" / "datasets.json", {"schema": 1, "datasets": {}})
+    """The registry as everyone sees it: all machines' files merged. Read only; see `_own_registry` for writing."""
+    datasets: dict = {}
+    for path in _registry_files(root):
+        for name, e in _read_registry_file(path)["datasets"].items():
+            for v, info in e["versions"].items():
+                versions = datasets.setdefault(name, {"versions": {}})["versions"]
+                versions[v] = _merge_version(versions[v], info) if v in versions else dict(info)
+    for e in datasets.values():
+        for info in e["versions"].values():
+            if "shared_with" in info:
+                info["shared_with"] = {k: r for k, r in info["shared_with"].items() if not r.get("removed")}
+        real = [v for v, i in e["versions"].items() if not i.get("alias_of")] or list(e["versions"])
+        e["latest"] = max(real, key=lambda v: e["versions"][v].get("created", 0))
+    return {"schema": 1, "datasets": datasets}
 
 
 SHAREABLE = ("personal", "research", "open-source")
@@ -320,20 +389,21 @@ def dataset_add(src: str, name: str, *, note: str = "", move: bool = False, clas
     man = manifest or _tree_manifest(srcp)
     version = man["hash"][:12]
     with _registry_lock():
-        if mode() == "api":
-            root = _meta_root()
+        root = _meta_root() if mode() == "api" else root
         reg = _registry(root)
-        entry = reg["datasets"].setdefault(name, {"versions": {}})
+        own_name, own = _own_registry(root)
+        have = reg["datasets"].get(name, {}).get("versions", {}).get(version)
+        if have and have["hash"] == man["hash"]:
+            util.eprint(f"rcx: identical content already registered as {name}@{version}; not copying again")
+            return {"name": name, "version": version, "dedup": True, **have}
         for other, e in reg["datasets"].items():
             for v, info in e["versions"].items():
                 if info["hash"] == man["hash"]:
                     util.eprint(f"rcx: identical content already registered as {other}@{v}; not copying again")
-                    if other != name:
-                        _claim_registry(reg)
-                        entry["versions"][v] = dict(info, alias_of=f"{other}@{v}")
-                        _save_registry(root, reg)
+                    own["datasets"].setdefault(name, {"versions": {}})["versions"][v] = dict(
+                        info, alias_of=f"{other}@{v}")
+                    _save_registry(root, own_name, own)
                     return {"name": name, "version": v, "dedup": True, **info}
-        _claim_registry(reg)
         _require_quota(account, man["bytes"])
         base = srcp if srcp.is_dir() else srcp.parent
         if mode() == "api":
@@ -343,9 +413,10 @@ def dataset_add(src: str, name: str, *, note: str = "", move: bool = False, clas
         info = {"hash": man["hash"], "bytes": man["bytes"], "files": len(man["files"]), "created": time.time(),
                 "source": str(srcp), "path": f"datasets/{name}/{version}", "note": note,
                 "classification": classification}
+        entry = own["datasets"].setdefault(name, {"versions": {}})
         entry["versions"][version] = info
         entry["latest"] = version
-        _save_registry(root, reg)
+        _save_registry(root, own_name, own)
     if move:
         util.eprint("rcx: --move was given but rcx never deletes your source data; remove it yourself once "
                     "Drive shows the upload as complete.")
@@ -364,12 +435,11 @@ def _copy_into_mount(root: Path, base: Path, name: str, version: str, man: dict)
     dst = root / "datasets" / name / version
     # Drive for desktop keeps every new file in its local cache until it is uploaded, so the disk needs the room.
     util.require_space(host.drivefs_dir() or dst, man["bytes"], "copying the dataset into Drive for desktop")
-    if dst.exists():
-        shutil.rmtree(dst)
     util.eprint(f"rcx: copying {man['bytes']/1e6:.1f} MB into Drive ({dst}); Drive for desktop uploads it "
                 "in the background")
-    # Copy exactly the files that were hashed (never a symlinked directory's contents or other extras).
-    dst.mkdir(parents=True)
+    # Copy exactly the files that were hashed (never a symlinked directory's contents or other extras). An existing
+    # folder is filled in, never deleted: it may be the same version another machine is uploading right now.
+    dst.mkdir(parents=True, exist_ok=True)
     for f in man["files"]:
         out = dst / f["path"]
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -482,7 +552,7 @@ def restore(ref: str, dest: str | Path) -> dict:
 
 def dataset_list() -> list[dict]:
     root = _meta_root()
-    if not root or not (root / "registry" / "datasets.json").exists():
+    if not root:
         return []
     out = []
     for name, e in _registry(root)["datasets"].items():
@@ -531,27 +601,24 @@ def dataset_resolve(ref: str) -> dict:
             "classification": info.get("classification", "research"), "root": root}
 
 
-def _edit_shares(name: str, version: str, change) -> None:
-    root = _meta_root()
+def _set_share(name: str, version: str, account: str, rec: dict) -> None:
     with _registry_lock():
-        reg = _registry(root)
-        try:
-            _claim_registry(reg)
-        except SystemExit:          # Google holds the permission itself; the registry only remembers it
-            util.log(f"share of {name}@{version} not recorded: another machine writes the registry", level="warn")
-            return
-        change(reg["datasets"][name]["versions"][version])
-        _save_registry(root, reg)
+        root = _meta_root()
+        own_name, own = _own_registry(root)
+        info = _registry(root)["datasets"][name]["versions"][version]
+        mine = own["datasets"].setdefault(name, {"versions": {}})["versions"].setdefault(
+            version, {k: v for k, v in info.items() if k != "shared_with"})
+        mine.setdefault("shared_with", {})[account] = rec | {"ts": time.time()}
+        _save_registry(root, own_name, own)
 
 
 def record_share(name: str, version: str, account: str, rec: dict) -> None:
-    keep = {k: rec.get(k) for k in ("email", "folder_id", "permission_id", "role", "shortcut_id", "ok")}
-    _edit_shares(name, version,
-                 lambda info: info.setdefault("shared_with", {}).update({account: keep | {"ts": time.time()}}))
+    _set_share(name, version, account,
+               {k: rec.get(k) for k in ("email", "folder_id", "permission_id", "role", "shortcut_id", "ok")})
 
 
 def forget_share(name: str, version: str, account: str) -> None:
-    _edit_shares(name, version, lambda info: info.get("shared_with", {}).pop(account, None))
+    _set_share(name, version, account, {"removed": True})   # another machine's file may still hold the record
 
 
 def cloud_copy_state(ref: str) -> dict:

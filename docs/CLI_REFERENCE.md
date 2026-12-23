@@ -109,7 +109,7 @@ and scrubbed through `util.redact_obj()` to prevent accidental secret exposure.
 | `rcx data share NAME --to ACCOUNT` | Grant least-privilege Viewer share on one dataset version + verified shortcut on target secondary account | — |
 | `rcx data unshare NAME --to ACCOUNT` | Revoke Viewer share and delete shortcut on target secondary account | — |
 | `rcx data restore NAME[@VERSION] DEST` | Download a registered dataset and verify count, size and SHA-256; resumable; never overwrites other content | `--json` |
-| `rcx host [claim [--registry]]` | This machine: devices, credential store, storage mode, registry writer; `claim` takes over a moved state directory or the registry | `--json` |
+| `rcx host [claim [--registry]]` | This machine: devices, credential store, storage mode, registry file; `claim` takes over a moved state directory or `registry/datasets.json` | `--json` |
 | `rcx drive setup\|login\|logout\|status` | Configure per-account Personal-mode Drive API OAuth client and token in Keychain | `--json` |
 
 ---

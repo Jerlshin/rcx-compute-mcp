@@ -21,7 +21,8 @@ could not be imported on Windows. The code that runs on Colab (`remote/runner.py
 5. **Storage without a mount.** The Drive API, already used for verification, also serves the registry, manifests,
    uploads and restores. It is the same tree and the same `rcx data` / `rcx storage` commands, not a second archive tool.
 6. **Machines are independent controllers.** Each has its own ledger. Google Drive has no locks or transactions, so rcx
-   does not pretend to coordinate through it: the dataset registry has one named writer, runtimes of another machine are
+   does not pretend to coordinate through it: each machine writes only its own registry file and reads all of them merged,
+   runtimes of another machine are
    never stopped or adopted, a copied state directory manages nothing. Budgets are per machine, and documented as such.
 
 ## Alternatives
@@ -31,5 +32,6 @@ could not be imported on Windows. The code that runs on Colab (`remote/runner.py
 
 ## Consequences
 - macOS behaviour is unchanged; CI runs one suite on macOS, Windows and Ubuntu.
-- An existing installation keeps writing the registry it created. A second machine must claim it explicitly.
+- An existing installation keeps writing `registry/datasets.json`; every other machine writes
+  `registry/datasets-<host id>.json`. rcx versions that know only one file do not see the other machines' datasets.
 - Linux as a host works in tests with a Secret Service, but is not a supported desktop target yet.

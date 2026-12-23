@@ -453,25 +453,73 @@ def test_quota_and_disk_space_are_checked_before_any_transfer(api_storage, tmp_p
 
 # ------------------------------------------------------------------- two machines ----
 
-def test_two_machines_never_overwrite_each_others_registry(api_storage, tmp_path, monkeypatch):
-    from rcx import hostid, storage
+def _as_host(monkeypatch, name):
+    from rcx import hostid
 
-    storage.dataset_add(str(_data(tmp_path)), "corpus")
-    other = tmp_path / "other"
-    other.mkdir()
-    (other / "x").write_bytes(b"x")
-    monkeypatch.setattr(hostid, "host_id", lambda: "host-b")
-    monkeypatch.setattr(hostid, "record", lambda: {"id": "host-b", "legacy": False})
-    with pytest.raises(SystemExit, match="another machine"):
-        storage.dataset_add(str(other), "second")
-    assert storage.restore("corpus", tmp_path / "b")["ok"]   # reading works from every machine
+    monkeypatch.setattr(hostid, "host_id", lambda: name)
+    monkeypatch.setattr(hostid, "record", lambda: {"id": name, "legacy": False})
+
+
+def _folder(tmp_path, name, content):
+    d = tmp_path / name
+    d.mkdir(exist_ok=True)
+    (d / "x").write_bytes(content)
+    return str(d)
+
+
+def test_two_machines_register_without_overwriting_each_other(api_storage, tmp_path, monkeypatch):
+    from rcx import storage
+
+    def registry(name):
+        return json.loads(next(v for k, v in api_storage.files().items() if k.endswith(f"registry/{name}")))
+
+    _as_host(monkeypatch, "host-a")
     storage.claim_registry()
-    storage.dataset_add(str(other), "second")
-    assert {d["name"] for d in storage.dataset_list()} == {"corpus", "second"}
-    monkeypatch.setattr(hostid, "host_id", lambda: "host-a")
-    (other / "y").write_bytes(b"y")
-    with pytest.raises(SystemExit, match="another machine"):
-        storage.dataset_add(str(other), "third")
+    a = storage.dataset_add(_folder(tmp_path, "one", b"1"), "one")
+    base = registry("datasets.json")
+
+    _as_host(monkeypatch, "host-b")
+    storage.dataset_add(_folder(tmp_path, "two", b"2"), "two")
+    assert registry("datasets.json") == base                          # B never writes A's file
+    assert set(registry("datasets-host-b.json")["datasets"]) == {"two"}
+    assert storage.dataset_add(_folder(tmp_path, "one", b"1"), "one")["dedup"]
+    assert storage.dataset_add(_folder(tmp_path, "one", b"1"), "one-again")["dedup"]
+    assert storage.dataset_resolve("one-again")["version"] == a["version"]
+    newer = storage.dataset_add(_folder(tmp_path, "one", b"1b"), "one")
+    assert storage.restore("one", tmp_path / "back")["ok"]
+
+    _as_host(monkeypatch, "host-a")
+    assert {d["name"] for d in storage.dataset_list()} == {"one", "two", "one-again"}
+    assert storage.dataset_resolve("one")["version"] == newer["version"]        # B's newer version is latest
+    assert storage.dataset_resolve(f"one@{a['version']}")["files"]
+    storage.record_share("two", storage.dataset_resolve("two")["version"], "secondary", {"ok": True})
+    _as_host(monkeypatch, "host-b")
+    assert storage.dataset_resolve("two")["info"]["shared_with"]["secondary"]["ok"]
+    storage.forget_share("two", storage.dataset_resolve("two")["version"], "secondary")
+    _as_host(monkeypatch, "host-a")
+    assert not storage.dataset_resolve("two")["info"].get("shared_with")
+
+
+def test_damaged_registry_file_is_not_read_as_empty(monkeypatch, tmp_path):
+    from rcx import storage
+
+    (tmp_path / "registry").mkdir()
+    (tmp_path / "registry" / "datasets-host-b.json").write_text("{half", encoding="utf-8")
+    with pytest.raises(SystemExit, match="not valid JSON"):
+        storage._registry(tmp_path)
+
+
+def test_existing_dataset_folder_is_filled_in_not_deleted(monkeypatch, tmp_path):
+    from rcx import storage, util
+
+    monkeypatch.setattr(util, "require_space", lambda *a, **k: None)
+    src = Path(_folder(tmp_path, "src", b"1"))
+    man = storage._tree_manifest(src)
+    other = tmp_path / "root" / "datasets" / "n" / "v" / "from-the-other-machine"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"keep")
+    storage._copy_into_mount(tmp_path / "root", src, "n", "v", man)
+    assert other.read_bytes() == b"keep" and (other.parent / "x").read_bytes() == b"1"
 
 
 def test_mounted_drive_of_another_account_is_refused(monkeypatch, tmp_path):
