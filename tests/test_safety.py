@@ -282,7 +282,7 @@ def test_drive_consent_is_requested_once_then_mount_retries_silently(repo, inlin
 
     def human_clicks_approve():
         asked = consent.with_suffix(".asked")
-        for _ in range(200):
+        for _ in range(1200):           # up to 60 s: provisioning alone can take over 10 s on a busy Windows PC
             if asked.exists():
                 time.sleep(0.5)
                 consent.write_text("granted")
@@ -604,10 +604,11 @@ def test_stopping_a_job_that_waits_for_capacity(repo, inline, monkeypatch):
     approval.authorize_repo(str(repo), "research")
     monkeypatch.setenv("FAKE_RATES", REAL_RATES)
     monkeypatch.setitem(config.load()["capacity"], "retry_minutes", 0.02)
+    monkeypatch.setitem(config.load()["capacity"], "wait_minutes", 2)    # one slow round must not use up the wait
     monkeypatch.setenv("FAKE_503", "G4")
 
     def stop_when_waiting():
-        for _ in range(400):
+        for _ in range(1200):
             w = [j for j in ledger.list_jobs(states=("waiting",))]
             if w:
                 jobs.stop(w[0]["id"])
