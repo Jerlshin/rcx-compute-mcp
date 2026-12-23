@@ -207,11 +207,11 @@ def _bg_engine(job_id):
 
 
 def _wait_remote_running(job_id, timeout=90):
-    from rcx import paths
+    from rcx import paths, util
 
     t0 = time.time()
     while time.time() - t0 < timeout:
-        st = json.loads((paths.RUNS / job_id / "status.json").read_text()) if (paths.RUNS / job_id / "status.json").exists() else {}
+        st = util.read_json(paths.RUNS / job_id / "status.json", {})     # the engine may be replacing it right now
         if st.get("state") == "running" and st.get("runs", {}).get("r0", {}).get("state") == "running":
             return True
         time.sleep(0.2)
@@ -282,6 +282,10 @@ def test_engine_recovers_after_process_death_without_duplicating_work(repo, monk
     assert _wait_remote_running(jid)
     p.kill()   # engine dies hard: no finally, no release
     p.wait()
+    for _ in range(300):    # a Windows venv's python.exe is a launcher: the real interpreter ends a moment later
+        if not jobs.engine_lock_held(jid):
+            break
+        time.sleep(0.1)
     assert ledger.get_job(jid)["state"] == "running"
     jobs.Engine(jid).run()          # what `rcx reap` / `rcx monitor` would do
     j = ledger.get_job(jid)

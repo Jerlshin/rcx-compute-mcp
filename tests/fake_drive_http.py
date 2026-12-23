@@ -23,6 +23,9 @@ class FakeDrive:
         self.ids = itertools.count(1)
         self.lock = threading.Lock()
         self.faults: list[dict] = []
+        self.put_cuts: list[int] = []      # drop the next data PUTs / downloads after this many bytes
+        self.get_cuts: list[int] = []
+        self.received = self.served = 0    # file bytes that crossed the wire
         fake = self
 
         class H(BaseHTTPRequestHandler):
@@ -73,10 +76,16 @@ class FakeDrive:
                             return self._send(404, {"error": {"message": "nf"}})
                         if qs.get("alt") == "media":
                             raw = fake.blobs.get(fid, b"")
-                            self.send_response(200)
-                            self.send_header("Content-Length", str(len(raw)))
+                            off = re.fullmatch(r"bytes=(\d+)-", self.headers.get("Range") or "")
+                            off = int(off.group(1)) if off else 0
+                            self.send_response(206 if off else 200)
+                            if off:
+                                self.send_header("Content-Range", f"bytes {off}-{len(raw) - 1}/{len(raw)}")
+                            self.send_header("Content-Length", str(len(raw) - off))
                             self.end_headers()
-                            self.wfile.write(raw)
+                            part = raw[off:off + fake.get_cuts.pop(0)] if fake.get_cuts else raw[off:]
+                            fake.served += len(part)
+                            self.wfile.write(part)
                             return
                         return self._send(200, it)
                     if u.path == "/drive/v3/files":
@@ -124,7 +133,18 @@ class FakeDrive:
                 if not self._auth():
                     return
                 sid = urlparse(self.path).path.rsplit("/", 1)[-1]
+                if int(self.headers.get("Content-Length") or 0) and fake.put_cuts:
+                    with fake.lock:             # like Google: whole 256 KiB blocks that arrived are kept
+                        data = self.rfile.read(fake.put_cuts.pop(0))
+                        fake.received += len(data)
+                        s = fake.sessions[sid]
+                        if int(re.match(r"bytes (\d+)-", self.headers["Content-Range"]).group(1)) == len(s["data"]):
+                            s["data"] += data[:len(data) // 262144 * 262144]
+                    self.connection.close()     # no answer: the client sees a broken connection
+                    return
                 data = self._body()
+                with fake.lock:
+                    fake.received += len(data)
                 with fake.lock:
                     s = fake.sessions.get(sid)
                     if not s:

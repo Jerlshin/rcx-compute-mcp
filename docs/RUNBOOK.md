@@ -299,6 +299,7 @@ Run it manually with `rcx reap --dry-run`. Logs go to `state/logs/reaper.*.log`.
 | `RELEASE NOT VERIFIED` in a job log / notification | `rcx auth status` (runtimes, burn rate), then `rcx reap`. The ledger row stays open until the provider no longer lists the runtime. |
 | `resume requested but … holds no checkpoint files` | The source job never wrote checkpoints, so rcx refuses to restart silently from step 0. Fix the checkpointing and start a new run. |
 | `dataset … sha256 mismatch after staging` | The Drive copy differs from the registered version (corruption, or an edit by hand). Re-register it with `rcx data add`. |
+| `Drive upload of … did not finish`, `ConnectionAbortedError 10053`, `bad record mac` in `rcx.log` | The network damages or drops the data (seen on a phone hotspot). Nothing wrong is stored: TLS and Google's SHA-256 reject it. Change the network, or lower `[storage] transfer_workers`, then run the same command; it continues. |
 | `Drive consent for … did not complete` / Google shows `client_user_mismatch` | That account's client belongs to another account's Personal-mode project. Create the client while signed in as this account (§5 steps 1–3) and run `rcx drive setup ACCOUNT --client-json …` again. |
 | `that client already belongs to primary` | You imported the primary's client for the secondary. Each account needs its own Personal-mode project and client. |
 | `Drive access for ACCOUNT expired or was revoked` | Run `rcx drive login ACCOUNT`. If Google deleted the client after six months without use, re-create it first (§5). |

@@ -421,6 +421,104 @@ def test_interrupted_upload_continues_where_google_stopped(api_storage, tmp_path
     assert len(api_storage.named("big.bin")) == 1
 
 
+def test_upload_survives_many_drops_while_it_makes_progress(api_storage, tmp_path):
+    from rcx import gdrive
+
+    f = tmp_path / "big.bin"
+    f.write_bytes(os.urandom(5_000_000))
+    api_storage.put_cuts = [300_000] * 12                   # more drops than `attempts`, each after some progress
+    done = gdrive.upload_file(gdrive.session("primary"), "root", f, "big.bin", attempts=3)
+    assert done["sha256Checksum"] == hashlib.sha256(f.read_bytes()).hexdigest()
+    assert api_storage.received <= 5_000_000 + 12 * 256 * 1024          # only unconfirmed blocks are sent again
+
+
+def test_upload_gives_up_when_data_never_arrives_but_status_queries_answer(api_storage, tmp_path, monkeypatch):
+    """The status query after a failure used to clear the failure count, so a dead link retried for ever in silence."""
+    from rcx import gdrive, util
+
+    f = tmp_path / "big.bin"
+    f.write_bytes(os.urandom(1_000_000))
+    api_storage.put_cuts = [1000] * 60
+    logged = []
+    monkeypatch.setattr(util, "log", lambda m, **k: logged.append(m))
+    with pytest.raises(gdrive.DriveError, match="did not finish"):
+        gdrive.upload_file(gdrive.session("primary"), "root", f, "big.bin", attempts=4)
+    assert len(api_storage.put_cuts) == 60 - 4 and len(logged) == 4
+    api_storage.put_cuts.clear()
+    assert gdrive.upload_file(gdrive.session("primary"), "root", f, "big.bin")["reused"] is False
+
+
+def test_upload_of_a_shrinking_file_fails_instead_of_hanging(api_storage, tmp_path):
+    from rcx import gdrive
+
+    f = tmp_path / "x.bin"
+    f.write_bytes(b"x" * 1000)
+    with open(f, "rb") as h, pytest.raises(gdrive.DriveError, match="shorter"):
+        b"".join(gdrive._Body(h, 0, 2000, "x.bin"))
+
+
+def test_download_continues_after_drops_and_checks_the_hash(api_storage, tmp_path):
+    from rcx import gdrive
+
+    raw = os.urandom(3_000_000)
+    src, out = tmp_path / "a.bin", tmp_path / "b.bin"
+    src.write_bytes(raw)
+    s = gdrive.session("primary")
+    fid, sha = gdrive.upload_file(s, "root", src, "a.bin")["id"], hashlib.sha256(raw).hexdigest()
+    api_storage.get_cuts = [200_000] * 8
+    assert gdrive.download_file(s, fid, out, expected_sha256=sha, attempts=3) == len(raw)
+    assert out.read_bytes() == raw
+    assert api_storage.served < len(raw) + 8 * 65536         # only the chunk that was cut is fetched again
+    with pytest.raises(gdrive.DriveError, match="mismatch"):
+        gdrive.download_file(s, fid, tmp_path / "c.bin", expected_sha256="0" * 64)
+    api_storage.get_cuts = [0] * 10
+    with pytest.raises(gdrive.DriveError):
+        gdrive.download_file(s, fid, tmp_path / "c.bin", expected_sha256=sha, attempts=3)
+    assert len(api_storage.get_cuts) == 7 and sorted(p.name for p in tmp_path.glob("*c.bin*")) == []
+
+
+def test_transfers_run_in_parallel_and_the_registry_stays_free(api_storage, tmp_path, monkeypatch):
+    import threading
+
+    from rcx import gdrive, storage
+
+    big = tmp_path / "big"
+    big.mkdir()
+    for i in range(4):
+        (big / f"{i}.bin").write_bytes(os.urandom(1000))
+    real, together, other = gdrive.upload_file, threading.Barrier(4, timeout=20), []
+
+    def upload(s, parent, src, name, **kw):
+        if name.endswith(".bin"):
+            if together.wait() == 0:            # passes only when four uploads run at the same time
+                small = _folder(tmp_path, "small", b"y")
+                monkeypatch.setattr(gdrive, "upload_file", real)
+                other.append(storage.dataset_add(small, "small"))       # would deadlock under one registry lock
+        return real(s, parent, src, name, **kw)
+
+    monkeypatch.setattr(gdrive, "upload_file", upload)
+    storage.dataset_add(str(big), "big")
+    assert other and {d["name"] for d in storage.dataset_list()} == {"big", "small"}
+    assert storage.restore("big", tmp_path / "back")["ok"]
+
+
+def test_first_failure_stops_the_other_transfers(api_storage):
+    from rcx import gdrive
+
+    ended = []
+
+    def work(_s, item, stop):
+        if item == "bad":
+            raise gdrive.DriveError("boom")
+        assert stop.wait(20)
+        ended.append(item)
+        raise gdrive.Cancelled("stopped")
+
+    with pytest.raises(gdrive.DriveError, match="boom"):
+        gdrive.parallel(["a", "b", "bad", *range(50)], work, 3)
+    assert set(ended) <= {"a", "b"}             # queued ones never started, running ones were told to stop
+
+
 def test_corrupted_upload_is_never_registered(api_storage, tmp_path, monkeypatch):
     from rcx import gdrive, storage
 
