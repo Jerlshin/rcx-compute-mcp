@@ -7,6 +7,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Without a Drive mount, the dataset registry is read with one folder listing, and unchanged files are not downloaded
+  again.
+- `rcx doctor` no longer fails on the skill folder of an agent that is not installed.
+
 ### Added
 - **Native Windows support (ADR-008, [docs/WINDOWS.md](docs/WINDOWS.md)).** `install.ps1`, `rcx.exe` and the guarded
   `colab.exe`, tokens in Windows Credential Manager, Task Scheduler reaper, owner-only ACLs. No WSL, no admin rights.

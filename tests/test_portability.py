@@ -634,3 +634,25 @@ def test_file_links_out_of_a_dataset_are_refused(tmp_path):
     (tmp_path / "d" / "l").symlink_to(tmp_path / "secret")
     with pytest.raises(SystemExit, match="outside the dataset"):
         storage._tree_manifest(tmp_path / "d")
+
+
+def test_registry_read_downloads_only_changed_files(api_storage, tmp_path, monkeypatch):
+    from rcx import gdrive, storage
+
+    real, got = gdrive.download_file, []
+    storage.dataset_add(str(_data(tmp_path)), "corpus")
+    monkeypatch.setattr(gdrive, "download_file", lambda s, fid, dst, **kw: (got.append(dst.name), real(s, fid, dst, **kw))[1])
+    assert storage.dataset_list() and not got                       # the cache already matches Drive
+    for p in storage._registry_files(storage._api_cache()):
+        if p.exists():
+            p.write_text("stale", encoding="utf-8")
+    assert [d["name"] for d in storage.dataset_list()] == ["corpus"] and got
+
+
+def test_skill_status_ignores_agents_that_are_not_installed(monkeypatch, tmp_path):
+    from rcx import skills
+
+    (tmp_path / "here").mkdir()
+    monkeypatch.setattr(skills, "targets", lambda: {"here": tmp_path / "here" / "skills",
+                                                    "gone": tmp_path / "gone" / "skills"})
+    assert {line.split()[1] for line in skills.status()} == {"here"}

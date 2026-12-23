@@ -364,3 +364,18 @@ HOME=~/.agy2 rcx auth status   # both identities verified under agy2's HOME
 rcx storage init && rcx data add <dir> --name rcx-acc-synth
 rcx doctor
 ```
+
+## 11. Windows live checks (2026-12-23)
+
+One Windows 11 laptop without Drive for desktop, sharing the primary Drive with the Mac. Primary account only.
+
+| check | result |
+|---|---|
+| Colab CLI sign-in, `rcx doctor --live` | **LIVE**: verified |
+| Drive API sign-in with the user's own Desktop OAuth client, stored in Credential Manager | **LIVE**: verified. With the Drive API not yet enabled, the login stopped with a message naming it. |
+| `rcx data add`, `verify`, `restore` of synthetic data (3 files, 5.2 MB, one non-ASCII name) | **LIVE**: SHA-256 verified, restored bytes identical |
+| Restore of a dataset the Mac registered | **LIVE**: verified |
+| Two writers | **LIVE**: Windows wrote only its own registry file; `datasets.json` kept the same SHA-256 |
+| Local CPU job; MCP server start and tool list | **LIVE** |
+| Mac reading a dataset registered from Windows | **PENDING** |
+| Colab allocation from Windows; local PyTorch CUDA job | **PENDING**: not run |

@@ -66,6 +66,7 @@ Windows 11 x64 laptop, 12 GB NVIDIA GPU, ordinary user, no symlink privilege, no
 
 ## Not covered
 
-Live Colab and Drive results on Windows are recorded in [VERIFICATION.md](VERIFICATION.md) once an account is signed in.
+Live Drive results on Windows are in [VERIFICATION.md](VERIFICATION.md) section 11. No Colab runtime has been
+allocated from Windows.
 Drive for desktop discovery on Windows follows Google's documented registry settings and its local account database; it is
 tested with fakes only. A race of two machines allocating on one account is limited by Google, not by rcx.

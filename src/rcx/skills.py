@@ -152,6 +152,8 @@ def install(quiet: bool = False) -> list[str]:
 def status() -> list[str]:
     lines = []
     for label, tdir in targets().items():
+        if not tdir.parent.exists():    # that agent is not installed: `install` skips it too
+            continue
         for name in NAMES:
             link = tdir / name
             ok = (link.is_symlink() and link.resolve() == (paths.SKILLS / name).resolve()) or (

@@ -67,7 +67,7 @@ cannot hold (`a:b`, `aux.txt`) percent-escaped and tells you.
 ## Agents (MCP)
 
 ```powershell
-claude mcp add rcx --scope user -- "$HOME\.research-compute\bin\rcx.exe" mcp serve
+claude mcp add rcx --scope user -- "$HOME\.local\bin\rcx.exe" mcp serve
 ```
 
 For other agents, `rcx mcp info` prints the launch command. Use `rcx.exe` or that command, not a `.cmd` wrapper: MCP
